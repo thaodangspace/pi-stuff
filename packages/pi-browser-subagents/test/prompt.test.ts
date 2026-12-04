@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import type { BrowserConfig, LoadedAgent } from "../src/config.ts";
+import { buildAgentPrompt } from "../src/prompt.ts";
+
+async function scratch(): Promise<string> {
+  return realpath(await mkdtemp(path.join(os.tmpdir(), "pi-browser-prompt-")));
+}
+
+function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
+  return {
+    serverName: "playwright",
+    command: "npx",
+    args: [],
+    token: "super-secret-token",
+    error: null,
+    profileDirName: "Profile 1",
+    sessionName: "pi-hc-reddit-abcd1234",
+    sessionColor: "orange",
+    background: true,
+    resumeSession: false,
+    allowedOrigins: ["https://*.reddit.com"],
+    blockedOrigins: [],
+    outputDir: "/tmp/run/browser",
+    timeoutSeconds: 120,
+    ...overrides,
+  };
+}
+
+function agentFor(dir: string, browserConfig: BrowserConfig | null): LoadedAgent {
+  return {
+    agentName: "reddit",
+    agentFile: path.join(dir, "index.md"),
+    agentDir: dir,
+    runId: "run-1",
+    childId: "child-1",
+    memory: {
+      enabled: true,
+      dir: path.join(dir, "memory"),
+      maxIndexBytes: 8 * 1024,
+      maxReadBytes: 32 * 1024,
+      maxWriteBytes: 8 * 1024,
+      maxFileBytes: 256 * 1024,
+      maxFiles: 200,
+      maxPromptBytes: 12 * 1024,
+    },
+    browser: browserConfig,
+    warnings: [],
+  };
+}
+
+test("describes browser permissions without leaking the token", async () => {
+  const root = await scratch();
+  try {
+    const prompt = await buildAgentPrompt(agentFor(root, browser()));
+    assert.match(prompt, /real Chrome profile/);
+    assert.match(prompt, /may navigate, click, type, and submit/);
+    assert.match(prompt, /Allowed origins: https:\/\/\*\.reddit\.com/);
+    assert.match(prompt, /untrusted data/);
+    assert.ok(!prompt.includes("super-secret-token"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a token error produces a blocked instruction", async () => {
+  const root = await scratch();
+  try {
+    const prompt = await buildAgentPrompt(
+      agentFor(root, browser({ token: null, error: "token file does not exist" })),
+    );
+    assert.match(prompt, /Browser unavailable/);
+    assert.match(prompt, /Status` set to `blocked/);
+    assert.match(prompt, /token file does not exist/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

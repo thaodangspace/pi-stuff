@@ -1,0 +1,395 @@
+/**
+ * Agent-side configuration for browser subagents.
+ *
+ * The package is loaded globally but only activates in a pi-hc-subagents child
+ * (`PI_HC_SUBAGENT=1`) whose agent definition opts in with `browser:` or
+ * `memory:`. No browser config means no MCP server and no memory tools, so
+ * ordinary delegated agents keep their existing behaviour.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+
+export const SESSION_COLORS = [
+  "blue",
+  "red",
+  "yellow",
+  "green",
+  "pink",
+  "purple",
+  "cyan",
+  "orange",
+] as const;
+
+export type SessionColor = (typeof SESSION_COLORS)[number];
+
+export interface MemoryConfig {
+  enabled: boolean;
+  dir: string;
+  maxIndexBytes: number;
+  maxReadBytes: number;
+  maxWriteBytes: number;
+  maxFileBytes: number;
+  maxFiles: number;
+  maxPromptBytes: number;
+}
+
+export interface BrowserConfig {
+  serverName: string;
+  command: string;
+  args: string[];
+  token: string | null;
+  /** Set when the token file or browser config is unusable. */
+  error: string | null;
+  profileDirName: string | null;
+  sessionName: string;
+  sessionColor: SessionColor | null;
+  background: boolean;
+  resumeSession: boolean;
+  allowedOrigins: string[];
+  blockedOrigins: string[];
+  outputDir: string | null;
+  timeoutSeconds: number;
+}
+
+export interface LoadedAgent {
+  agentName: string;
+  agentFile: string;
+  agentDir: string;
+  runId: string | null;
+  childId: string | null;
+  memory: MemoryConfig;
+  browser: BrowserConfig | null;
+  warnings: string[];
+}
+
+export interface LoadAgentOptions {
+  env?: NodeJS.ProcessEnv;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function oneLine(value: string, maxLength = 160): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+
+function stringValue(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function booleanValue(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function integerValue(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) return fallback;
+  return value;
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const items: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed.length === 0) continue;
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) continue;
+    items.push(trimmed);
+  }
+  return items;
+}
+
+function stringList(value: unknown, separator: RegExp): string[] {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(separator)
+      : [];
+  const items: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed.length === 0) continue;
+    if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) continue;
+    items.push(trimmed);
+  }
+  return [...new Set(items)];
+}
+
+export function expandHome(value: string): string {
+  if (value === "~") return os.homedir();
+  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2));
+  return value;
+}
+
+export function isInside(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+function realOrResolved(value: string): string {
+  try {
+    return fs.realpathSync(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+/** Read the Playwright extension token from a user-owned 0600 file. */
+export function readTokenFile(filePath: string): { ok: true; token: string } | { ok: false; error: string } {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { ok: false, error: `token file does not exist: ${filePath}` };
+  }
+  if (!stat.isFile()) return { ok: false, error: `token path is not a regular file: ${filePath}` };
+  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+    return { ok: false, error: `token file must not be group/world accessible; run: chmod 600 ${filePath}` };
+  }
+  if (stat.size > 4096) return { ok: false, error: `token file is larger than 4 KiB: ${filePath}` };
+  let token: string;
+  try {
+    token = fs.readFileSync(filePath, "utf8").trim();
+  } catch (error) {
+    return { ok: false, error: `cannot read token file: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (token.length === 0) return { ok: false, error: `token file is empty: ${filePath}` };
+  if (/[\u0000-\u001f\u007f]/.test(token)) return { ok: false, error: `token file contains control characters: ${filePath}` };
+  return { ok: true, token };
+}
+
+function parseMemoryConfig(
+  raw: unknown,
+  agentDir: string,
+  enabledByDefault: boolean,
+  warnings: string[],
+): MemoryConfig {
+  const defaults: MemoryConfig = {
+    enabled: enabledByDefault,
+    dir: path.join(agentDir, "memory"),
+    maxIndexBytes: 8 * 1024,
+    maxReadBytes: 32 * 1024,
+    maxWriteBytes: 8 * 1024,
+    maxFileBytes: 256 * 1024,
+    maxFiles: 200,
+    maxPromptBytes: 12 * 1024,
+  };
+
+  if (raw === false) return { ...defaults, enabled: false };
+  if (typeof raw === "string") {
+    const dir = expandHome(raw);
+    const resolved = path.isAbsolute(dir) ? dir : path.resolve(agentDir, dir);
+    if (!isInside(agentDir, resolved)) {
+      warnings.push(`memory.dir must stay inside ${agentDir}; memory disabled`);
+      return { ...defaults, enabled: false };
+    }
+    return { ...defaults, dir: resolved };
+  }
+  if (!isRecord(raw)) return defaults;
+
+  let dir = defaults.dir;
+  const rawDir = stringValue(raw.dir);
+  if (rawDir) {
+    const expanded = expandHome(rawDir);
+    const resolved = path.isAbsolute(expanded) ? expanded : path.resolve(agentDir, expanded);
+    if (!isInside(agentDir, resolved)) {
+      warnings.push(`memory.dir must stay inside ${agentDir}; memory disabled`);
+      return { ...defaults, enabled: false };
+    }
+    dir = resolved;
+  }
+
+  return {
+    enabled: booleanValue(raw.enabled, enabledByDefault),
+    dir,
+    maxIndexBytes: integerValue(raw.maxIndexBytes, defaults.maxIndexBytes, 1024, 64 * 1024),
+    maxReadBytes: integerValue(raw.maxReadBytes, defaults.maxReadBytes, 1024, 256 * 1024),
+    maxWriteBytes: integerValue(raw.maxWriteBytes, defaults.maxWriteBytes, 256, 64 * 1024),
+    maxFileBytes: integerValue(raw.maxFileBytes, defaults.maxFileBytes, 4096, 4 * 1024 * 1024),
+    maxFiles: integerValue(raw.maxFiles, defaults.maxFiles, 1, 1000),
+    maxPromptBytes: integerValue(raw.maxPromptBytes, defaults.maxPromptBytes, 1024, 64 * 1024),
+  };
+}
+
+function parseSessionColor(value: string | undefined, warnings: string[]): SessionColor | null {
+  if (!value) return null;
+  if ((SESSION_COLORS as readonly string[]).includes(value)) return value as SessionColor;
+  warnings.push(`browser.sessionColor must be one of ${SESSION_COLORS.join(", ")}; ignoring`);
+  return null;
+}
+
+function parseBrowserConfig(
+  raw: unknown,
+  input: {
+    agentName: string;
+    agentDir: string;
+    runDir: string | null;
+    childId: string | null;
+    warnings: string[];
+  },
+): BrowserConfig | null {
+  if (raw === false || raw === undefined || raw === null) return null;
+  if (raw !== true && !isRecord(raw)) {
+    input.warnings.push("browser must be an object or true; browser disabled");
+    return null;
+  }
+  const value = isRecord(raw) ? raw : {};
+  const { agentName, agentDir, runDir, childId, warnings } = input;
+
+  let serverName = stringValue(value.serverName) ?? "browser";
+  if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(serverName)) {
+    warnings.push("browser.serverName must be 1-48 lowercase letters, digits, - or _; using browser");
+    serverName = "browser";
+  }
+  const command = stringValue(value.command) ?? "npx";
+  const configuredArgs = Array.isArray(value.args) ? stringArray(value.args) : null;
+  const args = configuredArgs ?? ["-y", "@playwright/mcp@latest"];
+
+  if (value.tokenEnv !== undefined) {
+    warnings.push("browser.tokenEnv is not supported; use browser.tokenFile with mode 0600");
+  }
+
+  const rawTokenFile = stringValue(value.tokenFile);
+  let token: string | null = null;
+  let error: string | null = null;
+  if (!rawTokenFile) {
+    error = "browser.tokenFile is required";
+  } else {
+    const expanded = expandHome(rawTokenFile);
+    const tokenFile = path.isAbsolute(expanded) ? expanded : path.resolve(agentDir, expanded);
+    if (isInside(agentDir, tokenFile)) {
+      warnings.push("browser.tokenFile should live outside the agent directory, for example ~/.pi/agent/secrets/");
+    }
+    const read = readTokenFile(tokenFile);
+    if (read.ok) token = read.token;
+    else error = read.error;
+  }
+
+  const profileDirName = oneLine(stringValue(value.profileDirName) ?? "", 64) || null;
+  const resumeSession = booleanValue(value.resumeSession, false);
+  const defaultSessionName = resumeSession
+    ? `pi-hc-${agentName}`
+    : `pi-hc-${agentName}${childId ? `-${childId.slice(0, 8)}` : ""}`;
+  const sessionName = oneLine(stringValue(value.sessionName) ?? defaultSessionName, 80) || defaultSessionName;
+
+  const outputSubdir = stringValue(value.outputSubdir) ?? "browser";
+  let outputDir: string | null = null;
+  if (runDir) {
+    if (path.isAbsolute(outputSubdir) || outputSubdir.split(/[\\/]/).includes("..")) {
+      warnings.push("browser.outputSubdir must be a relative path without ..; using browser");
+      outputDir = path.join(runDir, "browser");
+    } else {
+      outputDir = path.join(runDir, outputSubdir);
+    }
+  }
+
+  return {
+    serverName,
+    command,
+    args,
+    token,
+    error,
+    profileDirName,
+    sessionName,
+    sessionColor: parseSessionColor(stringValue(value.sessionColor), warnings),
+    background: booleanValue(value.background, true),
+    resumeSession,
+    allowedOrigins: stringList(value.allowedOrigins, /[;,]/),
+    blockedOrigins: stringList(value.blockedOrigins, /[;,]/),
+    outputDir,
+    timeoutSeconds: integerValue(value.timeoutSeconds, 120, 10, 3600),
+  };
+}
+
+/**
+ * Load the current child's agent config. Returns null for the parent session,
+ * for non-delegated pi sessions, and for agents that do not opt into browser or
+ * memory. A returned config may still contain `browser.error` when the agent
+ * opted in but the token file is missing or unsafe.
+ */
+export function loadAgentConfig(options: LoadAgentOptions = {}): LoadedAgent | null {
+  const env = options.env ?? process.env;
+  if (env.PI_HC_SUBAGENT !== "1") return null;
+
+  const rawAgentFile = stringValue(env.PI_HC_AGENT_FILE);
+  if (!rawAgentFile) return null;
+
+  const agentFile = path.resolve(rawAgentFile);
+  let content: string;
+  try {
+    content = fs.readFileSync(agentFile, "utf8");
+  } catch {
+    return null;
+  }
+
+  let frontmatter: Record<string, unknown> = {};
+  try {
+    const parsed = parseFrontmatter<Record<string, unknown>>(content.replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
+    frontmatter = parsed.frontmatter ?? {};
+  } catch {
+    // A malformed agent file is pi-hc-subagents' problem; do not add noise here.
+    return null;
+  }
+
+  const dirName = path.basename(agentFile) === "index.md" ? path.basename(path.dirname(agentFile)) : null;
+  const fallbackName = dirName ?? path.basename(agentFile, ".md");
+  const agentName = stringValue(env.PI_HC_AGENT) ?? stringValue(frontmatter.name) ?? fallbackName;
+  if (!/^[a-z0-9][a-z0-9-_]*$/.test(agentName)) return null;
+
+  const parentDir = path.dirname(agentFile);
+  const agentDir = dirName ? realOrResolved(parentDir) : path.join(realOrResolved(parentDir), agentName);
+
+  const hasBrowser =
+    frontmatter.browser !== undefined && frontmatter.browser !== false && frontmatter.browser !== null;
+  const hasMemory = frontmatter.memory !== undefined && frontmatter.memory !== false;
+  if (!hasBrowser && !hasMemory) return null;
+
+  const warnings: string[] = [];
+  const runDirRaw = stringValue(env.PI_HC_RUN_DIR);
+  const runDir = runDirRaw ? path.resolve(runDirRaw) : null;
+  const childId = stringValue(env.PI_HC_CHILD_ID) ?? null;
+  const runId = stringValue(env.PI_HC_RUN_ID) ?? null;
+
+  const memory = parseMemoryConfig(frontmatter.memory, agentDir, hasBrowser || hasMemory, warnings);
+  const browser = parseBrowserConfig(frontmatter.browser, {
+    agentName,
+    agentDir,
+    runDir,
+    childId,
+    warnings,
+  });
+
+  // A `tools` allowlist is forwarded to `pi --tools`; if it is present it must
+  // include the capability tools this extension registers.
+  const toolList = stringList(frontmatter.tools, /,/);
+  if (toolList.length > 0) {
+    const allows = (pattern: string): boolean =>
+      toolList.some((tool) => tool === "*" || tool === pattern || (pattern.endsWith("*") && tool.startsWith(pattern.slice(0, -1))));
+    if (memory.enabled && !allows("agent_memory_*")) {
+      warnings.push("agent tools do not include agent_memory_*; memory tools will be filtered out by --tools");
+    }
+    if (browser && !allows(`mcp__${browser.serverName}__*`)) {
+      warnings.push(
+        `agent tools do not include mcp__${browser.serverName}__*; browser tools will be filtered out by --tools`,
+      );
+    }
+  }
+
+  return {
+    agentName,
+    agentFile,
+    agentDir,
+    runId,
+    childId,
+    memory,
+    browser,
+    warnings: warnings.map((warning) => oneLine(warning)),
+  };
+}

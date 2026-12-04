@@ -3,8 +3,9 @@
 # Quick setup for pi (a fresh VM/VPS included).
 #
 #   skills        -> ~/.pi/agent/skills
-#   prompts       -> ~/.pi/agent/prompts
+#   agents/*      -> ~/.pi/agent/agents (flat <name>.md or <name>/index.md)
 #   packages/*    -> registered as local pi packages in ~/.pi/agent/settings.json
+#   NPM_PACKAGES  -> registered as npm pi packages in the same settings file
 #
 # Packages are pi packages (package.json `pi` manifest). They are referenced in
 # place, so their own dependencies must be present; declare runtime deps in
@@ -15,15 +16,27 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PI_AGENT_DIR="${PI_AGENT_DIR:-$HOME/.pi/agent}"
 PI_SKILLS_DIR="${PI_SKILLS_DIR:-$PI_AGENT_DIR/skills}"
-PI_PROMPTS_DIR="${PI_PROMPTS_DIR:-$PI_AGENT_DIR/prompts}"
+PI_AGENTS_DIR="${PI_AGENTS_DIR:-$PI_AGENT_DIR/agents}"
 PI_SETTINGS_FILE="${PI_SETTINGS_FILE:-$PI_AGENT_DIR/settings.json}"
 PACKAGES_DIR="${PACKAGES_DIR:-$ROOT_DIR/packages}"
+
+# Third-party pi packages published on npm, registered next to packages/*.
+# Skip one with PI_STUFF_NPM_PACKAGES="" (empty) or point it elsewhere.
+NPM_PACKAGES=(
+  "npm:@commandcode/pi-commandcode-provider"
+)
+if [[ -n "${PI_STUFF_NPM_PACKAGES+set}" ]]; then
+  NPM_PACKAGES=()
+  if [[ -n "${PI_STUFF_NPM_PACKAGES:-}" ]]; then
+    IFS=' ' read -r -a NPM_PACKAGES <<<"$PI_STUFF_NPM_PACKAGES"
+  fi
+fi
 
 info() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-mkdir -p "$PI_SKILLS_DIR" "$PI_PROMPTS_DIR"
+mkdir -p "$PI_SKILLS_DIR" "$PI_AGENTS_DIR"
 
 initialize_submodules() {
   if [[ "${PI_STUFF_SKIP_SUBMODULES:-0}" == "1" ]]; then
@@ -76,31 +89,80 @@ install_skills() {
   done
 }
 
-install_prompts() {
-  local source_dir="$ROOT_DIR/prompts"
-  local prompt_file name
+# hc-subagents user agents: ~/.pi/agent/agents/<name>.md
+install_agent() {
+  local file="$1"
+  local name
+
+  [[ -f "$file" ]] || return 0
+
+  name="$(basename "$file")"
+  # Replace existing files or symlinks instead of following them.
+  rm -f "$PI_AGENTS_DIR/$name"
+  cp "$file" "$PI_AGENTS_DIR/$name"
+  info "Installed agent: $PI_AGENTS_DIR/$name"
+}
+
+# Directory-defined agent: ~/.pi/agent/agents/<name>/index.md
+#
+# The definition is replaced on every setup run, but an existing memory/
+# directory is never overwritten: accumulated notes belong to the user. The
+# seed memory is copied only when the target does not have one yet.
+install_agent_dir() {
+  local source_dir="$1"
+  local name target
+
+  [[ -f "$source_dir/index.md" ]] || return 0
+
+  name="$(basename "$source_dir")"
+  target="$PI_AGENTS_DIR/$name"
+
+  if [[ -L "$target" ]]; then
+    warn "refusing to install agent into symlink: $target"
+    return 0
+  fi
+  if [[ -e "$target" && ! -d "$target" ]]; then
+    warn "refusing to replace non-directory agent path: $target"
+    return 0
+  fi
+
+  mkdir -p "$target"
+  rm -f "$target/index.md"
+  cp "$source_dir/index.md" "$target/index.md"
+
+  if [[ -d "$source_dir/memory" && ! -e "$target/memory" ]]; then
+    cp -R "$source_dir/memory" "$target/memory"
+    info "Seeded agent memory: $target/memory"
+  fi
+
+  info "Installed agent: $target/index.md"
+}
+
+install_agents() {
+  local source_dir="$ROOT_DIR/agents"
+  local entry
 
   [[ -d "$source_dir" ]] || return 0
 
-  for prompt_file in "$source_dir"/*.md; do
-    [[ -f "$prompt_file" ]] || continue
-
-    name="$(basename "$prompt_file")"
-    # Replace existing files or symlinks instead of following them.
-    rm -f "$PI_PROMPTS_DIR/$name"
-    cp "$prompt_file" "$PI_PROMPTS_DIR/$name"
-    info "Installed prompt: $PI_PROMPTS_DIR/$name"
+  for entry in "$source_dir"/*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    if [[ -d "$entry" ]]; then
+      install_agent_dir "$entry"
+    elif [[ "$entry" == *.md ]]; then
+      install_agent "$entry"
+    fi
   done
 }
 
-# Register every pi package in packages/ with the user settings file.
-# Existing entries for the same package name are replaced, so re-running setup
-# never double-loads an extension that was also added by hand or via `pi install`.
+# Register every pi package in packages/ plus NPM_PACKAGES with the user settings
+# file. Existing entries for the same package name are replaced, so re-running
+# setup never double-loads an extension that was also added by hand or via
+# `pi install`.
 register_packages() {
   local package_dirs=() dir entry
 
   # Point pi at working copies instead of the submodules, e.g. while hacking on
-  # an extension: PI_STUFF_PACKAGE_PATHS=$HOME/code/pi-loop:$HOME/code/pi-hc-subagents
+  # an extension: PI_STUFF_PACKAGE_PATHS=$HOME/code/pi-hc-subagents
   if [[ -n "${PI_STUFF_PACKAGE_PATHS:-}" ]]; then
     IFS=':' read -r -a package_dirs <<<"$PI_STUFF_PACKAGE_PATHS"
   elif [[ -d "$PACKAGES_DIR" ]]; then
@@ -120,17 +182,22 @@ register_packages() {
   done
   package_dirs=(${resolved[@]+"${resolved[@]}"})
 
-  if [[ ${#package_dirs[@]} -eq 0 ]]; then
+  if [[ ${#package_dirs[@]} -eq 0 && ${#NPM_PACKAGES[@]} -eq 0 ]]; then
     return 0
   fi
 
   command -v node >/dev/null 2>&1 || die "node is required to update $PI_SETTINGS_FILE"
 
-  node - "$PI_SETTINGS_FILE" "${package_dirs[@]}" <<'NODE'
+  # `--` separates local package dirs from npm sources (which contain colons
+  # and slashes, but no whitespace).
+  node - "$PI_SETTINGS_FILE" ${package_dirs[@]+"${package_dirs[@]}"} -- ${NPM_PACKAGES[@]+"${NPM_PACKAGES[@]}"} <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
 
-const [settingsFile, ...dirs] = process.argv.slice(2);
+const [settingsFile, ...rest] = process.argv.slice(2);
+const separator = rest.indexOf("--");
+const dirs = separator === -1 ? rest : rest.slice(0, separator);
+const npmSources = separator === -1 ? [] : rest.slice(separator + 1);
 const options = { space: 2 };
 let settings = {};
 let existed = false;
@@ -172,17 +239,23 @@ const nameOfSource = (source) => {
 
 const newNames = new Set(dirs.map(readName).filter(Boolean));
 const newDirs = new Set(dirs);
+const newNpmSources = new Set(npmSources);
+for (const source of npmSources) {
+  const name = nameOfSource(source);
+  if (name) newNames.add(name);
+}
 
 const current = Array.isArray(settings.packages) ? settings.packages : [];
 const kept = current.filter((entry) => {
   const source = sourceOf(entry);
+  if (typeof source === "string" && newNpmSources.has(source)) return false;
   if (typeof source === "string" && newDirs.has(path.resolve(source))) return false;
   const name = nameOfSource(source);
   return !(name && newNames.has(name));
 });
 
 const removed = current.length - kept.length;
-settings.packages = [...kept, ...dirs];
+settings.packages = [...kept, ...dirs, ...npmSources];
 
 if (existed && removed === 0 && JSON.stringify(current) === JSON.stringify(settings.packages)) {
   process.exit(0);
@@ -191,6 +264,7 @@ if (existed && removed === 0 && JSON.stringify(current) === JSON.stringify(setti
 fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
 fs.writeFileSync(settingsFile, `${JSON.stringify(settings, null, 2)}\n`);
 for (const dir of dirs) process.stdout.write(`Registered package: ${dir}\n`);
+for (const source of npmSources) process.stdout.write(`Registered package: ${source}\n`);
 if (removed > 0) process.stdout.write(`Replaced ${removed} stale package entr${removed === 1 ? "y" : "ies"}.\n`);
 NODE
 }
@@ -207,7 +281,7 @@ check_environment() {
 
 initialize_submodules
 install_skills
-install_prompts
+install_agents
 register_packages
 check_environment
 

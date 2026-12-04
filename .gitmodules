@@ -1,6 +1,3 @@
-[submodule "packages/pi-loop"]
-	path = packages/pi-loop
-	url = git@github.com:thaodangspace/pi-loop.git
 [submodule "packages/pi-hc-subagents"]
 	path = packages/pi-hc-subagents
 	url = git@github.com:thaodangspace/pi-hc-subagents.git
