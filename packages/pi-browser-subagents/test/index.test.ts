@@ -78,10 +78,16 @@ test("a browser child registers the MCP server, memory tools, and prompt", async
 
     const server = servers.get("browser");
     assert.ok(server);
-    assert.deepEqual(server.env, { PLAYWRIGHT_MCP_EXTENSION_TOKEN: "secret-token" });
-    assert.ok(server.args.includes("--extension"));
-    assert.ok(server.args.includes("--session-color"));
-    assert.ok(!server.args.includes("secret-token"));
+    // closeOnSettle is on by default: the server is reached through the proxy.
+    assert.equal(server.command, process.execPath);
+    assert.equal(server.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, "secret-token");
+    assert.equal(server.env.PI_BROWSER_CONTROL_FILE, path.join(root, "run", "browser-control", "close.request"));
+    const target = JSON.parse(server.env.PI_BROWSER_MCP_TARGET);
+    assert.ok(target.args.includes("--extension"));
+    assert.ok(target.args.includes("--session-color"));
+    assert.ok(!JSON.stringify(target).includes("secret-token"));
+    assert.ok(handlers.has("agent_settled"), "tabs are closed when the turn settles");
+    assert.ok(handlers.has("session_shutdown"));
 
     assert.deepEqual(
       [...tools.keys()].sort(),

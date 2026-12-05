@@ -82,6 +82,28 @@ tabs you already have open. Drag a tab into the agent's tab group if you want it
 to work on that existing tab. Each client gets its own tab group, so parallel
 browser agents do not share tabs.
 
+## Running the MCP server somewhere else
+
+`browser.command` and `browser.args` replace the default `npx -y
+@playwright/mcp@latest`, so the server can live in another machine and still be
+spoken to over stdio — extension mode's relay must sit next to the browser,
+because it hands the extension a `localhost` URL:
+
+```yaml
+browser:
+  tokenFile: ~/.pi/agent/secrets/playwright-browser.token
+  command: /Users/dt/.local/bin/pw-mcp-browser   # exec env ORBENV=… orb -m browser -u dt /usr/local/bin/pw-mcp "$@"
+  args: []                                      # the wrapper already names the pinned package
+  profileDirName: "Default"
+```
+
+`args: []` is required in that layout: the default `["-y",
+"@playwright/mcp@latest"]` are `npx` flags, not `cli.js` flags. Everything else
+(`--extension`, `--session-color`, `--allowed-origins`, `--output-dir`, …) is
+appended to `args` exactly as before. The Playwright Extension token still
+travels in the MCP server's environment; the wrapper forwards it across the
+`orb`/`ssh` boundary (`ORBENV=PLAYWRIGHT_MCP_EXTENSION_TOKEN`).
+
 ## Agent definition
 
 The repository example is [`agents/reddit`](../../agents/reddit); `setup.sh`
@@ -103,7 +125,10 @@ tools:
   - read
   - grep
   - agent_memory_*
-  - mcp__browser__*
+  - mcp__browser__browser_navigate
+  - mcp__browser__browser_snapshot
+  - mcp__browser__browser_click
+  - mcp__browser__browser_type
 access: read-only
 
 browser:
@@ -124,9 +149,40 @@ You are the Reddit research agent...
 ```
 
 `access: read-only` is about repository write tools, not the browser. The agent
-can still click, type, and submit through `mcp__browser__*`. It also keeps
-the scheduler free to run several browser agents in parallel. Memory writes are
-separate and locked.
+can still click, type, and submit through its `mcp__browser__*` tools. It also
+keeps the scheduler free to run several browser agents in parallel. Memory
+writes are separate and locked.
+
+### List browser tools, do not glob them
+
+`mcp__browser__*` declares all 25 Playwright MCP tools to the model, which is
+~4.7k tokens of schema in **every** browser child — three times the agent's own
+instructions. pi filters MCP tools as soon as one `tools:` entry starts with
+`mcp__`, so naming the handful a task needs is free context:
+
+```yaml
+  - mcp__browser__browser_navigate
+  - mcp__browser__browser_navigate_back
+  - mcp__browser__browser_snapshot
+  - mcp__browser__browser_find
+  - mcp__browser__browser_click
+  - mcp__browser__browser_type
+  - mcp__browser__browser_press_key
+  - mcp__browser__browser_hover
+  - mcp__browser__browser_wait_for
+  - mcp__browser__browser_evaluate
+  - mcp__browser__browser_tabs
+  - mcp__browser__browser_close
+```
+
+That list costs ~1.9k tokens instead of 4.7k. Add `browser_select_option`,
+`browser_fill_form`, `browser_file_upload`, `browser_handle_dialog` and
+`browser_take_screenshot` only for agents that fill real forms or hand a page
+back to a human (`agents/appstoreconnect`, `agents/browser-vm`).
+`browser_network_requests`, `browser_console_messages`, `browser_drag`,
+`browser_drop`, `browser_emulate_media`, `browser_resize` and
+`browser_run_code_unsafe` are dead weight for research agents. Measure the
+result with the [init-context bench](#bench-init-context).
 
 ## Browser options
 
@@ -137,10 +193,11 @@ separate and locked.
 | `sessionName` | `pi-hc-<agent>-<child>` | Playwright extension tab-group name |
 | `sessionColor` | extension choice | `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange` |
 | `background` | `true` | Keep Chrome behind the terminal |
-| `resumeSession` | `false` | Reuse a free tab group with the same stable name |
+| `resumeSession` | `false` | Reuse a free tab group with the same stable name (the flag exists in newer `@playwright/mcp` only; 0.0.86 rejects it) |
 | `allowedOrigins` | none | Semicolon-separated origin guardrail passed to Playwright MCP |
 | `blockedOrigins` | none | Origins to block before the allowlist is evaluated |
 | `outputSubdir` | `browser` | Screenshot/PDF output under the run directory |
+| `closeOnSettle` | `true` | Close the Chrome tabs opened by the run when the turn settles (needs `PI_HC_RUN_DIR`) |
 | `serverName` | `browser` | MCP server name; tools are `mcp__<name>__*`. Change it if `browser` collides |
 | `command` | `npx` | MCP server executable; pin a global binary if you prefer |
 | `args` | `["-y", "@playwright/mcp@latest"]` | Base MCP server arguments |
@@ -152,6 +209,45 @@ needs `mcp__foo__*` in its `tools` list. The default `browser` avoids the common
 
 The extension always adds `--extension` and the token env. The token is never
 placed in argv, run metadata, the system prompt, or tool results.
+
+## Closing tabs
+
+In extension mode Playwright MCP never closes the user's Chrome tabs by itself:
+`browser_close` only detaches the relay, and the extension then leaves the tab
+group — with a fresh about:blank tab in it — behind. Tabs therefore pile up run
+after run unless the agent closes them while its session is still live.
+
+With `closeOnSettle` (default) the registered server is reached through
+[`src/mcp-proxy.mjs`](src/mcp-proxy.mjs). The proxy forwards every JSON-RPC
+frame untouched and, when the extension writes a request into
+`$PI_HC_RUN_DIR/browser-control/`, injects the one sequence that works:
+
+```text
+tools/call browser_tabs {"action":"close","index":0}   (repeated until "No open tabs")
+```
+
+The explicit index matters: `close` without one fails with
+`Error: Tab undefined not found` as soon as the client has no current tab left,
+and on `@playwright/mcp` 0.0.86 the proxy then used to report that error as
+success — which is how every run left one blank tab behind. The proxy also never
+calls `browser_tabs list` (it creates an about:blank tab when none is open) nor
+`browser_close` (detaching is what orphans the group).
+
+The extension asks for it on `agent_settled` and again, with a shorter timeout,
+on `session_shutdown` (8 s and 2 s, bounded; failures are reported, never
+raised). Requests and answers are files in the run directory, so no socket,
+port, or extra credential is involved. Set `browser.closeOnSettle: false` to
+keep the old direct-`npx` behaviour.
+
+The proxy also watches its parent: a hard-killed pi reparents it, and it shuts
+the MCP server down instead of leaving the last tab and the process running.
+
+Killing the run (`hc kill`, a closed terminal, a killed parent) sends `SIGHUP`
+to the terminal's whole process group, so pi and this proxy are hit at the same
+instant — too early for `session_shutdown` to ask for the close. The proxy
+spawns the MCP server in its own process group and runs the same close sequence
+itself before exiting (budget `PI_BROWSER_SHUTDOWN_CLOSE_TIMEOUT_MS`, default
+2.5 s), so a killed run does not leave its Playwright tab open in Chrome.
 
 ## Memory
 
@@ -215,7 +311,74 @@ npm test
 
 The tests use no real Chrome, token, or network. They cover config/token
 validation, Playwright argv construction, memory locking/bounds/redaction, tool
-registration, and prompt injection.
+registration, prompt injection, and the context bench's estimator.
+
+## Bench: init context
+
+`bench/context.ts` reads real session files — the `sections` and `toolsAdded`
+pi records, plus the billed `usage.input` of the first request — so the cost of
+an agent is measured, not guessed:
+
+```bash
+node bench/context.ts                       # per-agent init cost, last 30 days
+node bench/context.ts --tools               # per-tool schema cost
+node bench/context.ts --agents-dir ~/.pi/agent/agents   # price every agent file
+node bench/context.ts --agent ~/.pi/agent/agents/reddit/index.md
+node bench/context.ts --save before.json    # then, after a change:
+node bench/context.ts --baseline before.json
+```
+
+```text
+agent            mcp tools  builtin   mcp  body  projected  measured
+reddit                  12      849  1945   486       3280      7100
+appstoreconnect         17      849  2996  2091       5936      8704
+architect                0        -     -   636          -     33164
+```
+
+`system` + `builtin` + `mcp:<server>` = `init` (estimated at chars/4), and
+`measured` is the real first-request token count, so the estimator's error stays
+visible. `--agent`/`--agents-dir` price an agent file that has never run by
+reusing the largest observed declaration per tool: that is the number to check
+before adding a browser agent or a new MCP server. A file without a `tools:`
+list shows `-` instead of a projection, because assuming every tool makes a
+child look bigger than it is.
+
+Measured on this machine after the curated lists above (system and built-in
+schema measured, MCP schema projected from the new `tools:` entries):
+
+| agent | before | after | |
+|---|---|---|---|
+| `x` | 7.644 | 4.888 | −36% |
+| `reddit` | 7.101 | 4.345 | −39% |
+| `threads` | 7.948 | 5.192 | −35% |
+| `appstoreconnect` | 8.704 | 6.999 | −20% |
+| `browser-vm` | 6.795 | 5.090 | −25% |
+
+To verify a change against live sessions instead of a projection:
+
+```bash
+node bench/context.ts --save before.json
+# run the agent(s) that changed, then:
+node bench/context.ts --baseline before.json
+```
+
+## Troubleshooting
+
+Most "the browser agent is broken" reports come from the VM, Chrome, or the
+extension token, in that order. Check them bottom-up (OrbStack's CLI takes no
+`--` separator: `orb -m browser -- true` fails with `unknown flag --` and looks
+like a dead machine):
+
+```bash
+orb list | grep browser                        # running, not stopped
+orb -m browser pgrep -af 'google-chrome --password-store'   # a real Chrome
+orb -m browser journalctl -b -p err --no-pager | tail        # guest errors
+ls -l ~/.pi/agent/secrets/playwright-browser.token          # -rw------- , 44 bytes
+```
+
+If all four pass, the extension link itself is fine: a child that can call
+`browser_navigate` proves the whole chain. Anthropic-side page walls
+(Cloudflare, DataDome) are not a broken setup — see [Limitations](#limitations).
 
 ## Limitations
 

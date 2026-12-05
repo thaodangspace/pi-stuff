@@ -73,6 +73,8 @@ test("loads browser config, token, memory, and per-run session name", async () =
     assert.equal(loaded.browser.profileDirName, "Profile 1");
     assert.deepEqual(loaded.browser.allowedOrigins, ["https://*.reddit.com"]);
     assert.equal(loaded.browser.outputDir, "/tmp/hc-runs/20261204T000000Z-abcdef/browser");
+    assert.equal(loaded.browser.closeOnSettle, true);
+    assert.equal(loaded.browser.controlDir, "/tmp/hc-runs/20261204T000000Z-abcdef/browser-control");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

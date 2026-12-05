@@ -6,9 +6,12 @@
  * `memory:`. The parent orchestrator therefore never gets Playwright tools and
  * never sees the Chrome token.
  */
+import path from "node:path";
+
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { buildPlaywrightServer } from "./src/browser-mcp.ts";
+import { requestTabClose } from "./src/close-tabs.ts";
 import { loadAgentConfig } from "./src/config.ts";
 import { buildAgentPrompt } from "./src/prompt.ts";
 import { registerMemoryTools } from "./src/tools.ts";
@@ -35,6 +38,19 @@ export default function browserSubagentsExtension(pi: ExtensionAPI): void {
   }
 
   registerMemoryTools(pi, agent);
+
+  // Close the tabs this run opened once the turn is over. Only the proxy holds
+  // the MCP connection that can call `browser_tabs`, so the extension asks it
+  // through a control file. Timeouts keep settle and shutdown fast.
+  if (agent.browser?.closeOnSettle && agent.browser.controlDir) {
+    const controlFile = path.join(agent.browser.controlDir, "close.request");
+    pi.on("agent_settled", async () => {
+      await requestTabClose({ controlFile });
+    });
+    pi.on("session_shutdown", async () => {
+      await requestTabClose({ controlFile, timeoutMs: 2_000 });
+    });
+  }
 
   pi.on("session_start", (_event, ctx) => {
     if (!ctx.hasUI) return;

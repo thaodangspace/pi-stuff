@@ -43,6 +43,11 @@ function browserPrompt(browser: BrowserConfig): string {
     "",
     "The tab group belongs to this run. If a page needs the user's attention, stop and state exactly what is needed.",
   );
+  if (browser.closeOnSettle && browser.controlDir) {
+    lines.push(
+      "Tabs you open are closed automatically when the turn ends. Do not ask the user to close them, and say so if the task was meant to leave a page open for them to look at.",
+    );
+  }
   return lines.join("\n");
 }
 

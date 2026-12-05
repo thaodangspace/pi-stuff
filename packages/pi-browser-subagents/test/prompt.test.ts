@@ -26,6 +26,8 @@ function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
     allowedOrigins: ["https://*.reddit.com"],
     blockedOrigins: [],
     outputDir: "/tmp/run/browser",
+    closeOnSettle: true,
+    controlDir: "/tmp/run/browser-control",
     timeoutSeconds: 120,
     ...overrides,
   };

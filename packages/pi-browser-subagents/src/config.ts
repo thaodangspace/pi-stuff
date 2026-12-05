@@ -44,6 +44,8 @@ export interface BrowserConfig {
   /** Set when the token file or browser config is unusable. */
   error: string | null;
   profileDirName: string | null;
+  /** User data dir of a Chrome instance this agent must start before connecting. */
+  chromeUserDataDir: string | null;
   sessionName: string;
   sessionColor: SessionColor | null;
   background: boolean;
@@ -51,6 +53,10 @@ export interface BrowserConfig {
   allowedOrigins: string[];
   blockedOrigins: string[];
   outputDir: string | null;
+  /** Close the Chrome tabs opened by this run when the turn settles. */
+  closeOnSettle: boolean;
+  /** Directory the proxy watches for close requests; null without a run dir. */
+  controlDir: string | null;
   timeoutSeconds: number;
 }
 
@@ -225,6 +231,21 @@ function parseSessionColor(value: string | undefined, warnings: string[]): Sessi
   return null;
 }
 
+function parseChromeUserDataDir(value: unknown, warnings: string[]): string | null {
+  const raw = stringValue(value);
+  if (!raw) return null;
+  const expanded = expandHome(raw);
+  if (/[\u0000-\u001f\u007f]/.test(expanded)) {
+    warnings.push("browser.chromeUserDataDir contains control characters; ignoring");
+    return null;
+  }
+  if (!path.isAbsolute(expanded)) {
+    warnings.push("browser.chromeUserDataDir must be an absolute path or start with ~/; ignoring");
+    return null;
+  }
+  return expanded;
+}
+
 function parseBrowserConfig(
   raw: unknown,
   input: {
@@ -273,6 +294,7 @@ function parseBrowserConfig(
   }
 
   const profileDirName = oneLine(stringValue(value.profileDirName) ?? "", 64) || null;
+  const chromeUserDataDir = parseChromeUserDataDir(value.chromeUserDataDir, warnings);
   const resumeSession = booleanValue(value.resumeSession, false);
   const defaultSessionName = resumeSession
     ? `pi-hc-${agentName}`
@@ -290,6 +312,18 @@ function parseBrowserConfig(
     }
   }
 
+  if (resumeSession) {
+    warnings.push(
+      "browser.resumeSession needs a @playwright/mcp that supports --resume-session; 0.0.86 rejects the flag",
+    );
+  }
+
+  const closeOnSettle = booleanValue(value.closeOnSettle, true);
+  const controlDir = runDir ? path.join(runDir, "browser-control") : null;
+  if (closeOnSettle && !controlDir) {
+    warnings.push("browser.closeOnSettle needs PI_HC_RUN_DIR; tabs are not closed when the turn settles");
+  }
+
   return {
     serverName,
     command,
@@ -297,6 +331,7 @@ function parseBrowserConfig(
     token,
     error,
     profileDirName,
+    chromeUserDataDir,
     sessionName,
     sessionColor: parseSessionColor(stringValue(value.sessionColor), warnings),
     background: booleanValue(value.background, true),
@@ -304,6 +339,8 @@ function parseBrowserConfig(
     allowedOrigins: stringList(value.allowedOrigins, /[;,]/),
     blockedOrigins: stringList(value.blockedOrigins, /[;,]/),
     outputDir,
+    closeOnSettle,
+    controlDir,
     timeoutSeconds: integerValue(value.timeoutSeconds, 120, 10, 3600),
   };
 }

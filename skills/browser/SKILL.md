@@ -39,8 +39,14 @@ using curl and switch to a browser subagent.
 Look at the `<hc-subagents-agents>` catalog (or the available agent list) for an agent whose
 description mentions browser, Chrome, Playwright, or a specific site.
 
-- The pi-stuff example is `reddit` after `./setup.sh`, installed at
-  `~/.pi/agent/agents/reddit/index.md`.
+- The pi-stuff examples are `reddit`, `x` (X.com/Twitter), `threads` (Threads /
+  Meta), `appstoreconnect`, and `browser-vm` (general browsing) after
+  `./setup.sh`, installed at `~/.pi/agent/agents/<name>/index.md`.
+- `browser-vm`, `reddit`, `x`, `threads` and `appstoreconnect` all drive the
+  Chrome inside the `browser` OrbStack machine (real Chrome stable + Playwright
+  Extension, its own profile), through `~/.local/bin/pw-mcp-browser`. Nothing
+  here touches the user's Mac Chrome profile: logins in it are separate, and a
+  captcha is solved by the user in the VM over VNC.
 - A user agent in `~/.pi/agent/agents/<name>/index.md` needs no extra scope.
 - A project agent in `.pi/agents/<name>/index.md` needs `agentScope: "project"` or `"both"`, a
   trusted project, and confirmation.
@@ -129,5 +135,7 @@ large; the handoff must stay compact.
 | "Tìm package X dùng thế nào" | web search, then curl the best docs |
 | "Vào Reddit của tôi xem inbox" | browser subagent |
 | "Đăng comment này lên thread đó" | browser subagent, only with explicit confirmation |
+| "Xem Threads đang nói gì về X" | `threads` browser agent |
 | "Check trang checkout trông thế nào" | browser subagent with screenshot |
 | "Trang này bị Cloudflare, lấy nội dung giúp" | browser subagent |
+| "Sửa metadata / thêm tester trên App Store Connect" | `appstoreconnect` browser agent |

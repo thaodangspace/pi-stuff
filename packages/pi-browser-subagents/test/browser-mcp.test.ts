@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildPlaywrightServer } from "../src/browser-mcp.ts";
+import { MCP_PROXY_PATH, buildPlaywrightServer } from "../src/browser-mcp.ts";
 import type { BrowserConfig } from "../src/config.ts";
 
 function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
@@ -12,6 +12,7 @@ function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
     token: "secret-token",
     error: null,
     profileDirName: "Profile 1",
+    chromeUserDataDir: null,
     sessionName: "pi-hc-reddit-abcd1234",
     sessionColor: "orange",
     background: true,
@@ -19,6 +20,8 @@ function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
     allowedOrigins: ["https://*.reddit.com"],
     blockedOrigins: ["https://example.com"],
     outputDir: "/tmp/run/browser",
+    closeOnSettle: false,
+    controlDir: "/tmp/run/browser-control",
     timeoutSeconds: 120,
     ...overrides,
   };
@@ -69,4 +72,45 @@ test("refuses to build without a token", () => {
     () => buildPlaywrightServer(browser({ token: null, error: "token file does not exist" })),
     /token file does not exist/,
   );
+});
+
+test("closeOnSettle goes through the stdio proxy", () => {
+  const server = buildPlaywrightServer(browser({ closeOnSettle: true }));
+  assert.equal(server.config.command, process.execPath);
+  assert.deepEqual(server.config.args, [MCP_PROXY_PATH]);
+
+  const rawTarget = server.config.env.PI_BROWSER_MCP_TARGET;
+  assert.ok(rawTarget, "the proxy target is set");
+  const target = JSON.parse(rawTarget);
+  assert.equal(target.command, "npx");
+  assert.ok((target.args as string[]).includes("--extension"));
+  assert.ok((target.args as string[]).includes("--session-name"));
+  assert.equal(server.config.env.PI_BROWSER_CONTROL_FILE, "/tmp/run/browser-control/close.request");
+  assert.equal(server.config.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, "secret-token");
+
+  // The token still never reaches argv.
+  assert.ok(server.config.args.every((arg) => !arg.includes("secret-token")));
+  assert.ok(JSON.stringify(target).includes("--extension"));
+});
+
+test("closeOnSettle without a run directory stays direct instead of failing", () => {
+  const server = buildPlaywrightServer(browser({ closeOnSettle: true, controlDir: null }));
+  assert.equal(server.config.command, "npx");
+  assert.equal(server.config.env.PI_BROWSER_MCP_TARGET, undefined);
+});
+
+test("a pinned chromeUserDataDir goes through the proxy without closeOnSettle", () => {
+  const server = buildPlaywrightServer(
+    browser({ closeOnSettle: false, chromeUserDataDir: "/Users/example/ChromePlaywright" }),
+  );
+  assert.equal(server.config.command, process.execPath);
+  assert.equal(server.config.env.PI_BROWSER_CHROME_USER_DATA_DIR, "/Users/example/ChromePlaywright");
+  assert.equal(server.config.env.PI_BROWSER_CHROME_PROFILE_DIR, "Profile 1");
+  assert.equal(server.config.env.PI_BROWSER_CONTROL_FILE, undefined);
+  assert.ok(JSON.parse(server.config.env.PI_BROWSER_MCP_TARGET).args.includes("--extension"));
+});
+
+test("no chrome environment without chromeUserDataDir", () => {
+  const server = buildPlaywrightServer(browser({ closeOnSettle: true }));
+  assert.equal(server.config.env.PI_BROWSER_CHROME_USER_DATA_DIR, undefined);
 });

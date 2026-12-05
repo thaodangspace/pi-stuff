@@ -77,7 +77,7 @@ tool names), so Claude Code keeps its own copies in `~/.claude/agents/`.
 
 `packages/pi-browser-subagents` adds two things to delegated pi children:
 
-- a Playwright MCP server attached to your **real Chrome profile** through the
+- a Playwright MCP server attached to a **real Chrome profile** through the
   Playwright extension and `PLAYWRIGHT_MCP_EXTENSION_TOKEN`;
 - per-agent persistent memory under `~/.pi/agent/agents/<name>/memory/`.
 
@@ -91,9 +91,26 @@ for the agent layout, token setup, browser options, and memory tools.
 mkdir -p ~/.pi/agent/secrets
 umask 077
 printf '%s\n' '<token-from-playwright-extension>' \
-  > ~/.pi/agent/secrets/playwright-default.token
-chmod 600 ~/.pi/agent/secrets/playwright-default.token
+  > ~/.pi/agent/secrets/playwright-browser.token
+chmod 600 ~/.pi/agent/secrets/playwright-browser.token
 ```
+
+The installed browser agents (`browser-vm`, `reddit`, `x`, `threads`,
+`appstoreconnect`) point at that token and run Playwright MCP **inside the
+`browser` OrbStack machine** (`~/code/ansible/browser`), not in a Mac profile:
+
+```yaml
+browser:
+  tokenFile: ~/.pi/agent/secrets/playwright-browser.token
+  command: /Users/dt/.local/bin/pw-mcp-browser   # orb -m browser … pw-mcp "$@"
+  args: []
+  profileDirName: "Default"
+```
+
+`browser.sh token` writes that file from the extension's own storage and
+`browser.sh wrapper` writes the wrapper. To use a Mac profile again, put back a
+`tokenFile`/`profileDirName` (and `chromeUserDataDir` for a dedicated profile)
+and drop `command`/`args`.
 
 The `browser` skill (`skills/browser`) tells the main agent when to delegate to a browser
 agent instead of using `curl` or web search. It is installed with the other skills.
@@ -103,6 +120,9 @@ Then run setup; it installs the example agent to the user agent directory:
 ```bash
 ./setup.sh
 # agents/reddit -> ~/.pi/agent/agents/reddit/
+# agents/x      -> ~/.pi/agent/agents/x          (X.com / Twitter scout)
+# agents/threads -> ~/.pi/agent/agents/threads/  (Threads / Meta scout)
+# agents/appstoreconnect -> ~/.pi/agent/agents/appstoreconnect/  (App Store Connect operator)
 # skills/browser -> ~/.pi/agent/skills/browser
 ```
 

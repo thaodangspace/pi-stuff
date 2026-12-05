@@ -19,7 +19,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "bench:context": "node bench/context.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.5.0",
