@@ -48,6 +48,35 @@ const TOOL_PROTOCOL_RULES = [
 		"If no call is needed, reply with normal text and no block.",
 ].join("\n");
 
+/**
+ * Directive passed to Junie as `--system-prompt`, so it lives in the agent's own
+ * system prompt instead of inside the `<issue_description>` wrapper Junie builds
+ * around every ACP prompt.
+ *
+ * Measured reason this exists: with the protocol only inside the prompt, a Junie
+ * model answered "this interface provides no `read` tool" most of the time,
+ * because Junie's harness says it has no tools (`--allowed-tools=`) and injects
+ * its own `PROJECT STRUCTURE` listing. Putting the same rules at system level
+ * moved compliance from ~1/4 turns to ~3/3.
+ */
+export const JUNIE_SYSTEM_PROMPT = [
+	"You are the language model behind pi, another coding agent, and pi owns every function.",
+	"pi's functions are offered either as real tools named `mcp_pi_<function>` or, when the task text contains a `[tools]` section, through the `<tool_calls>` block described there; both are executed by the caller on your behalf.",
+	`For a [tools] call reply with only: ${TOOL_OPEN_TAG}[{"name":"<function>","arguments":{...}}]${TOOL_CLOSE_TAG}`,
+	"Never answer that a listed function is unavailable, unsupported or not provided by this interface.",
+	"Never answer from this interface's own project listing when a listed function can fetch the real data.",
+	"After calling a function, end your turn: the result arrives in the next turn and is not yours to invent.",
+].join(" ");
+
+/**
+ * Last line of a tool-enabled prompt. Junie appends its own instructions after
+ * our text, so the protocol is restated where models look last within the task
+ * itself.
+ */
+export const TOOL_REMINDER =
+	"Reminder: if you need file contents, command output, a web page or a subagent, your whole reply must be one " +
+	`${TOOL_OPEN_TAG} block - do not explain, do not refuse.`;
+
 function collapseWhitespace(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }

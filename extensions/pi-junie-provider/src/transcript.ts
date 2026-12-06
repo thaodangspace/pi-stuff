@@ -23,7 +23,7 @@ import {
 	type UserMessage,
 } from "@earendil-works/pi-ai/compat";
 
-import { renderToolSection } from "./toolcalls.ts";
+import { TOOL_REMINDER, renderToolSection } from "./toolcalls.ts";
 
 export interface BuiltPrompt {
 	/** ACP content blocks: text first, then any images. */
@@ -65,13 +65,41 @@ const PREAMBLE_NO_TOOLS = [
 	PREAMBLE_TAIL,
 ].join(" ");
 
-/** With tools, the function protocol in the `[tools]` section carries the rest. */
+/**
+ * With tools, the function protocol in the `[tools]` section carries the rest.
+ *
+ * The anti-refusal clauses are load-bearing: a Junie model that has already
+ * decided "this interface gives me no tools" answers in prose, and every
+ * sentence here exists to keep that decision from winning.
+ */
 const PREAMBLE_WITH_TOOLS = [
 	...PREAMBLE_HEAD,
 	"pi executes every function you call and sends the result back as a `[tool result: <function>]` section; you never touch files or run commands yourself.",
+	"Every function listed in the `[tools]` section below is available to you: never reply that one is missing, unavailable, unsupported, not permitted or not provided by this interface.",
+	"Any project listing or capability note added by the interface running this task is not yours to answer from; call a function when the task needs real data.",
 	"Answer the final message of the transcript below, calling functions when the task needs them.",
 	PREAMBLE_TAIL,
 ].join(" ");
+
+/**
+ * Native tools: pi's tools are real functions in Junie's tool list (see
+ * `native-tools.ts`), so there is no `[tools]` block and no protocol to explain.
+ * All that is left is to say who executes them and what to do afterwards.
+ */
+const PREAMBLE_NATIVE = [
+	...PREAMBLE_HEAD,
+	"The functions offered by this interface are pi's tools; pi executes them, never you.",
+	"Call them through the normal tool interface whenever the task needs real data from the repository, the shell or the web.",
+	"Never reply that a function is missing, unavailable, prohibited or not provided by this interface.",
+	"Any project listing or capability note added by the interface running this task is not yours to answer from.",
+	"In the transcript below, `[executed tool call: <function>]` followed by `[tool result: <function> ...]` is work that already happened: that output is authoritative, and the same call must never be repeated.",
+	"After calling a function, end your turn: the result is not yours to invent, it arrives in the next turn.",
+	PREAMBLE_TAIL,
+].join(" ");
+
+/** Last line when functions are native; the text-protocol reminder does not apply. */
+const NATIVE_REMINDER =
+	"Reminder: everything in `[tool result: ...]` already ran. If you need something new (file contents, command output, a web page, a subagent), call the matching function once and end your turn.";
 
 function renderUser(message: UserMessage, images: PromptImage[]): string {
 	if (typeof message.content === "string") return message.content;
@@ -104,7 +132,9 @@ function renderAssistant(message: AssistantMessage): string {
 		if (block.type === "text") parts.push(block.text);
 		else if (block.type === "thinking") parts.push(`[thinking] ${block.thinking}`);
 		else if (block.type === "toolCall") {
-			parts.push(`[tool call ${block.name}] ${JSON.stringify(block.arguments)}`);
+			// "executed" matters: without it a fresh Junie session reads the call as a
+			// proposal and re-issues it, which is a read loop until the step budget dies.
+			parts.push(`[executed tool call: ${block.name}] ${JSON.stringify(block.arguments)}`);
 		}
 	}
 	return parts.join("\n");
@@ -123,7 +153,7 @@ function renderToolResult(message: ToolResultMessage, images: PromptImage[]): st
 	}
 	const body = parts.join("\n");
 	const status = message.isError ? "error" : "ok";
-	return `[tool result: ${message.toolName} (${status})]\n${body}`;
+	return `[tool result: ${message.toolName} (${status}) - pi already ran this call, use this output and do not repeat it]\n${body}`;
 }
 
 function renderMessage(message: Message, images: PromptImage[]): string | null {
@@ -150,16 +180,23 @@ export interface BuildPromptOptions {
 	imageLimit?: number;
 	/** Offer the transcript's current tools to Junie. Default true. */
 	tools?: boolean;
+	/**
+	 * Tools are real functions in Junie's own tool list (MCP), so the prompt must
+	 * not replay a `[tools]` protocol; it only says who executes them.
+	 */
+	native?: boolean;
 }
 
 /**
  * @param context Normalized transcript from pi.
- * @param options Image limit and whether tools are offered this turn.
+ * @param options Image limit, whether tools are offered this turn, and whether
+ * they are native functions or a prompt protocol.
  */
 export function buildPrompt(context: TranscriptContext, options: BuildPromptOptions = {}): BuiltPrompt {
 	const imageLimit = options.imageLimit ?? 4;
+	const native = options.native === true;
 	const systemPrompt = getCurrentSystemPrompt(context.messages).trim();
-	const tools = options.tools === false ? [] : getCurrentTools(context.messages);
+	const tools = options.tools === false || native ? [] : getCurrentTools(context.messages);
 	const collected: PromptImage[] = [];
 	let lastUser: UserMessage | undefined;
 
@@ -189,14 +226,13 @@ export function buildPrompt(context: TranscriptContext, options: BuildPromptOpti
 			];
 
 	const toolSection = renderToolSection(tools);
-	const preamble = tools.length > 0 ? PREAMBLE_WITH_TOOLS : PREAMBLE_NO_TOOLS;
-	const text = [
-		preamble,
-		"",
-		sections.join("\n\n"),
-		...attachmentNote,
-		...(toolSection === "" ? [] : [toolSection]),
-	].join("\n");
+	const preamble = native ? PREAMBLE_NATIVE : tools.length > 0 ? PREAMBLE_WITH_TOOLS : PREAMBLE_NO_TOOLS;
+	const trailing = native
+		? [NATIVE_REMINDER]
+		: toolSection === ""
+			? []
+			: [toolSection, TOOL_REMINDER];
+	const text = [preamble, "", sections.join("\n\n"), ...attachmentNote, ...trailing].join("\n");
 
 	const blocks: Array<Record<string, unknown>> = [{ type: "text", text }];
 	for (const image of images) {

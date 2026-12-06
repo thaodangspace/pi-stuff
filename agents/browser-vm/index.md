@@ -6,7 +6,7 @@ tools:
   - grep
   # Curated instead of `mcp__browser__*`: Playwright MCP declares 25 tools
   # (~4.7k tokens of schema). These cover reading and navigating; measure with
-  # `node packages/pi-browser-subagents/bench/context.ts --tools` and add a tool
+  # `node extensions/pi-browser-subagents/bench/context.ts --tools` and add a tool
   # back only when a real task needs it (bench/README.md).
   - mcp__browser__browser_navigate
   - mcp__browser__browser_navigate_back

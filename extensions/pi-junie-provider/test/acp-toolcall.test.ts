@@ -17,7 +17,7 @@ import test from "node:test";
 
 import { normalizeContext, type Api, type AssistantMessageEvent, type Model } from "@earendil-works/pi-ai/compat";
 
-import { streamJunie } from "../index.ts";
+import { streamJunie, resetJunieClient } from "../index.ts";
 
 const readTool = {
 	name: "read",
@@ -119,11 +119,23 @@ async function run(
 	await writeFile(bin, FAKE_JUNIE, "utf8");
 	await chmod(bin, 0o755);
 
-	const previous = { bin: process.env.JUNIE_BIN, chunks: process.env.FAKE_CHUNKS };
+	const previous = {
+		bin: process.env.JUNIE_BIN,
+		chunks: process.env.FAKE_CHUNKS,
+		keep: process.env.JUNIE_ACP_KEEP_SESSIONS,
+		mode: process.env.JUNIE_ACP_TOOLS,
+	};
+	// The provider caches one Junie process per cwd, and the fake reads its
+	// chunks at startup, so every run needs its own child or it replays the
+	// chunks of whichever test ran first.
+	resetJunieClient();
 	process.env.JUNIE_BIN = bin;
 	process.env.FAKE_CHUNKS = JSON.stringify(chunks);
 	process.env.FAKE_STOP_REASON = options.stopReason ?? "end_turn";
 	process.env.JUNIE_ACP_KEEP_SESSIONS = "1"; // the fake exits on session/delete anyway
+	// These tests cover the prompt protocol; native (MCP) tool calls have their
+	// own file and would offer no `[tools]` section at all.
+	process.env.JUNIE_ACP_TOOLS = "text";
 
 	const context = normalizeContext({
 		systemPrompt: "You are pi.",
@@ -139,6 +151,11 @@ async function run(
 	else process.env.JUNIE_BIN = previous.bin;
 	if (previous.chunks === undefined) delete process.env.FAKE_CHUNKS;
 	else process.env.FAKE_CHUNKS = previous.chunks;
+	if (previous.keep === undefined) delete process.env.JUNIE_ACP_KEEP_SESSIONS;
+	else process.env.JUNIE_ACP_KEEP_SESSIONS = previous.keep;
+	if (previous.mode === undefined) delete process.env.JUNIE_ACP_TOOLS;
+	else process.env.JUNIE_ACP_TOOLS = previous.mode;
+	resetJunieClient();
 	await rm(dir, { recursive: true, force: true });
 
 	return {

@@ -10,18 +10,38 @@ Personal pi setup: skills and the pi extensions I use daily
 |---|---|
 | Skills in `skills/` | `~/.pi/agent/skills/<name>` |
 | Agents in `agents/` (flat `<name>.md` or `<name>/index.md`) | `~/.pi/agent/agents/<name>.md` or `.../<name>/index.md` |
-| pi packages in `packages/` (git submodules and local packages) | registered as local paths in `~/.pi/agent/settings.json` → `packages` |
-| npm packages listed in `NPM_PACKAGES` (`setup.sh`) | registered as `npm:` sources in the same `packages` list |
+| Local pi extensions/packages in `extensions/` (incl. the `pi-hc-subagents` git submodule) | symlinked to `~/.pi/agent/extensions/<name>` (hot-reload, source of truth stays in this repo) |
+| npm packages listed in `NPM_PACKAGES` (`setup.sh`) | registered as `npm:` sources in `~/.pi/agent/settings.json` → `packages` |
 
-Packages are listed in place, so pi loads `packages/pi-hc-subagents` and
-`packages/pi-browser-subagents` directly, including the skills/agents they
-bundle. Third-party packages are not
-vendored: they stay npm sources and pi installs them on first load
-(currently `npm:@commandcode/pi-commandcode-provider`).
+Every local extension is a pi package (`package.json` `pi` manifest) referenced
+in place through a symlink, so pi loads `extensions/pi-hc-subagents`,
+`extensions/pi-browser-subagents`, and the rest directly. Third-party packages
+are not vendored: they stay npm sources and pi installs them on first load
+(currently `npm:pi-commandcode-provider`).
 
 Invoke a skill with `/skill:<name>` (e.g. `/skill:spec`, `/skill:grill-me`,
 `/skill:handoff`, `/skill:plan-runner`, `/skill:browser`). Arguments after the command are
 appended to the skill instructions.
+
+## Status bar
+
+`extensions/pi-statusbar` replaces pi's built-in footer and keeps its layout,
+except the left half of the stats line:
+
+```text
+~/code/pi-stuff (main)
+42.3 tok/s | 45.2% CH | 12.4%/200k                 (opencode-go) deepseek-v4.1-flash • high
+opencode: 5h 1% | wk 35% | m 17%
+```
+
+Line 1 (cwd, git branch) and the right column (provider, model, thinking
+level) are unchanged. Line 3 appears when the session uses OpenCode Go or
+Command Code and shows that account's quota windows (`5h`, week, month). The
+trailing line still shows `ctx.ui.setStatus()` entries. The middle column is
+the cache-hit share (`CH`) of the latest prompt. `setup.sh`
+symlinks it to `~/.pi/agent/extensions/pi-statusbar`, so edits are live after
+`/reload`. See
+[`extensions/pi-statusbar/README.md`](extensions/pi-statusbar/README.md).
 
 ## Requirements
 
@@ -50,7 +70,7 @@ Without SSH keys, clone over HTTPS (a token is needed for private repos):
 PI_STUFF_HTTPS=1 ./setup.sh
 ```
 
-Restart pi or run `/reload` afterwards to pick up skills/agents/packages.
+Restart pi or run `/reload` afterwards to pick up skills/agents/extensions.
 
 ## Claude Code
 
@@ -75,7 +95,7 @@ tool names), so Claude Code keeps its own copies in `~/.claude/agents/`.
 
 ## Browser subagents
 
-`packages/pi-browser-subagents` adds two things to delegated pi children:
+`extensions/pi-browser-subagents` adds two things to delegated pi children:
 
 - a Playwright MCP server attached to a **real Chrome profile** through the
   Playwright extension and `PLAYWRIGHT_MCP_EXTENSION_TOKEN`;
@@ -84,7 +104,7 @@ tool names), so Claude Code keeps its own copies in `~/.claude/agents/`.
 The token is read from a `0600` file (never inherited through the child
 environment), the parent session does not get Playwright tools, and browser
 agents are still spawned with the normal `hc_subagent` tools. See
-[`packages/pi-browser-subagents/README.md`](packages/pi-browser-subagents/README.md)
+[`extensions/pi-browser-subagents/README.md`](extensions/pi-browser-subagents/README.md)
 for the agent layout, token setup, browser options, and memory tools.
 
 ```bash
@@ -158,29 +178,31 @@ request, `--allowed-tools=` so Junie cannot touch the repository. See
 | `PI_AGENT_DIR` | `~/.pi/agent` | pi user config dir |
 | `PI_SKILLS_DIR` | `$PI_AGENT_DIR/skills` | skill install target |
 | `PI_AGENTS_DIR` | `$PI_AGENT_DIR/agents` | agent install target |
-| `PI_SETTINGS_FILE` | `$PI_AGENT_DIR/settings.json` | settings file edited for `packages` |
-| `PACKAGES_DIR` | `./packages` | directory scanned for pi packages |
-| `PI_STUFF_PACKAGE_PATHS` | unset | colon-separated package dirs to register instead of `packages/*` |
-| `PI_STUFF_NPM_PACKAGES` | `npm:@commandcode/pi-commandcode-provider` | space-separated npm sources to register instead; empty = none |
+| `PI_EXTENSIONS_DIR` | `$PI_AGENT_DIR/extensions` | extension symlink target |
+| `PI_SETTINGS_FILE` | `$PI_AGENT_DIR/settings.json` | settings file edited for npm `packages` |
+| `PI_STUFF_NPM_PACKAGES` | `npm:pi-commandcode-provider` | space-separated npm sources to register instead; empty = none |
 | `PI_STUFF_HTTPS` | `0` | `1` = clone submodules over https |
 | `PI_STUFF_SKIP_SUBMODULES` | `0` | `1` = do not touch submodules |
 
-Re-running the script is safe: same-name package entries are replaced instead of
-duplicated, so an entry added by `pi install` never double-loads.
+Re-running the script is safe: it re-links every extension and prunes package
+entries that point at the old `packages/` layout (or anywhere under
+`extensions/`), so nothing loads twice.
 
 ### Developing an extension
 
-To run pi against working copies instead of the submodule checkouts:
+Everything under `extensions/` is symlinked into `~/.pi/agent/extensions`, so
+edit the working copy in this repo and run `/reload`; no extra setup command is
+needed. To run a single extension without touching the installed list:
 
 ```bash
-PI_STUFF_PACKAGE_PATHS="$HOME/code/github.com/pi-hc-subagents" ./setup.sh
+pi -e ./extensions/pi-browser-subagents
 ```
 
 ## Notes
 
-- pi does not install dependencies for local packages. Extensions must have their
-  runtime `dependencies` present in the package directory (`npm install` there,
-  or keep them host-provided as `peerDependencies`).
+- pi does not install dependencies for local extensions. Extensions must have
+  their runtime `dependencies` present in the extension directory (`npm
+  install` there, or keep them host-provided as `peerDependencies`).
 - `pi-hc-subagents` needs a reachable herdr-core socket. Inside an `hc` terminal
   it uses `HC_TERMINAL_*` automatically; outside, set `hc.socketPath` in
   `~/.pi/agent/hc-subagents.json` or `PI_HC_SUBAGENTS_SOCKET`.

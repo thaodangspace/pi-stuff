@@ -35,8 +35,8 @@ or web search, and how to brief and follow up with the child.
 
 ## Install
 
-The package lives in `packages/pi-browser-subagents` and is picked up by
-`setup.sh` like every other local package. The same script installs the
+The package lives in `extensions/pi-browser-subagents` and is picked up by
+`setup.sh` like every other local extension. The same script installs the
 repository's example browser agent from `agents/reddit/` to
 `~/.pi/agent/agents/reddit/`:
 
@@ -47,13 +47,11 @@ repository's example browser agent from `agents/reddit/` to
 Re-running setup replaces `index.md` but never overwrites an existing
 `memory/` directory, so accumulated notes survive upgrades.
 
-It is also safe to register it globally:
+It is also safe to link it globally by hand:
 
-```jsonc
-// ~/.pi/agent/settings.json
-{
-  "packages": ["/absolute/path/to/pi-stuff/packages/pi-browser-subagents"]
-}
+```bash
+ln -sfn "$PWD/extensions/pi-browser-subagents" \
+  ~/.pi/agent/extensions/pi-browser-subagents
 ```
 
 The extension loads in every pi process but only activates in a
@@ -303,7 +301,7 @@ between browser delegation and `curl`/web search. The short version:
 ## Development
 
 ```bash
-cd packages/pi-browser-subagents
+cd extensions/pi-browser-subagents
 npm install
 npm run typecheck
 npm test

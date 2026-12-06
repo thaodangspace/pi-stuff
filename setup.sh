@@ -2,14 +2,15 @@
 
 # Quick setup for pi (a fresh VM/VPS included).
 #
-#   skills        -> ~/.pi/agent/skills
+#   skills/*      -> ~/.pi/agent/skills
 #   agents/*      -> ~/.pi/agent/agents (flat <name>.md or <name>/index.md)
-#   packages/*    -> registered as local pi packages in ~/.pi/agent/settings.json
-#   NPM_PACKAGES  -> registered as npm pi packages in the same settings file
+#   extensions/*  -> symlinked into ~/.pi/agent/extensions (one folder for
+#                    every local pi extension/package)
+#   NPM_PACKAGES  -> registered in ~/.pi/agent/settings.json `packages`
 #
-# Packages are pi packages (package.json `pi` manifest). They are referenced in
-# place, so their own dependencies must be present; declare runtime deps in
-# package.json `dependencies` or run `npm install` in the package directory.
+# Every local extension is a pi package (package.json `pi` manifest) referenced
+# by symlink, so its own dependencies must be present; declare runtime deps in
+# package.json `dependencies` or run `npm install` in the extension directory.
 
 set -euo pipefail
 
@@ -17,13 +18,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PI_AGENT_DIR="${PI_AGENT_DIR:-$HOME/.pi/agent}"
 PI_SKILLS_DIR="${PI_SKILLS_DIR:-$PI_AGENT_DIR/skills}"
 PI_AGENTS_DIR="${PI_AGENTS_DIR:-$PI_AGENT_DIR/agents}"
+PI_EXTENSIONS_DIR="${PI_EXTENSIONS_DIR:-$PI_AGENT_DIR/extensions}"
 PI_SETTINGS_FILE="${PI_SETTINGS_FILE:-$PI_AGENT_DIR/settings.json}"
-PACKAGES_DIR="${PACKAGES_DIR:-$ROOT_DIR/packages}"
 
-# Third-party pi packages published on npm, registered next to packages/*.
+# Third-party pi packages published on npm, registered in the settings file.
 # Skip one with PI_STUFF_NPM_PACKAGES="" (empty) or point it elsewhere.
 NPM_PACKAGES=(
-  "npm:@commandcode/pi-commandcode-provider"
+  "npm:pi-commandcode-provider"
 )
 if [[ -n "${PI_STUFF_NPM_PACKAGES+set}" ]]; then
   NPM_PACKAGES=()
@@ -36,7 +37,7 @@ info() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-mkdir -p "$PI_SKILLS_DIR" "$PI_AGENTS_DIR"
+mkdir -p "$PI_SKILLS_DIR" "$PI_AGENTS_DIR" "$PI_EXTENSIONS_DIR"
 
 initialize_submodules() {
   if [[ "${PI_STUFF_SKIP_SUBMODULES:-0}" == "1" ]]; then
@@ -154,51 +155,55 @@ install_agents() {
   done
 }
 
-# Register every pi package in packages/ plus NPM_PACKAGES with the user settings
-# file. Existing entries for the same package name are replaced, so re-running
-# setup never double-loads an extension that was also added by hand or via
-# `pi install`.
-register_packages() {
-  local package_dirs=() dir entry
+# Extensions live in this repository and are symlinked into pi's extension
+# directory, so an edit here is live after /reload. Existing non-symlink paths
+# are never replaced.
+link_extensions() {
+  local source_dir="$ROOT_DIR/extensions"
+  local entry name target
 
-  # Point pi at working copies instead of the submodules, e.g. while hacking on
-  # an extension: PI_STUFF_PACKAGE_PATHS=$HOME/code/pi-hc-subagents
-  if [[ -n "${PI_STUFF_PACKAGE_PATHS:-}" ]]; then
-    IFS=':' read -r -a package_dirs <<<"$PI_STUFF_PACKAGE_PATHS"
-  elif [[ -d "$PACKAGES_DIR" ]]; then
-    for dir in "$PACKAGES_DIR"/*; do
-      [[ -f "$dir/package.json" ]] || continue
-      package_dirs+=("$(cd "$dir" && pwd)")
-    done
-  fi
+  [[ -d "$source_dir" ]] || return 0
 
-  local resolved=()
-  for entry in ${package_dirs[@]+"${package_dirs[@]}"}; do
-    if [[ -f "$entry/package.json" ]]; then
-      resolved+=("$(cd "$entry" && pwd)")
-    else
-      warn "skipping package path without package.json: $entry"
+  for entry in "$source_dir"/*; do
+    [[ -e "$entry" ]] || continue
+    name="$(basename "$entry")"
+    target="$PI_EXTENSIONS_DIR/$name"
+
+    if [[ -e "$target" && ! -L "$target" ]]; then
+      warn "refusing to replace non-symlink extension: $target"
+      continue
     fi
-  done
-  package_dirs=(${resolved[@]+"${resolved[@]}"})
 
-  if [[ ${#package_dirs[@]} -eq 0 && ${#NPM_PACKAGES[@]} -eq 0 ]]; then
-    return 0
-  fi
+    ln -sfn "$(cd "$entry" && pwd)" "$target"
+    info "Linked extension: $target -> $entry"
+  done
+}
+
+# Register NPM_PACKAGES in the user settings file and drop stale local package
+# entries (the old packages/ layout, or paths under extensions/ added by hand),
+# so a moved extension is never loaded twice.
+register_packages() {
+  local extension_dirs=() entry
+
+  for entry in "$ROOT_DIR"/extensions/*; do
+    [[ -f "$entry/package.json" ]] || continue
+    extension_dirs+=("$(cd "$entry" && pwd)")
+  done
 
   command -v node >/dev/null 2>&1 || die "node is required to update $PI_SETTINGS_FILE"
 
-  # `--` separates local package dirs from npm sources (which contain colons
-  # and slashes, but no whitespace).
-  node - "$PI_SETTINGS_FILE" ${package_dirs[@]+"${package_dirs[@]}"} -- ${NPM_PACKAGES[@]+"${NPM_PACKAGES[@]}"} <<'NODE'
+  # `--` separates repo paths from npm sources (which contain colons and
+  # slashes, but no whitespace).
+  node - "$PI_SETTINGS_FILE" "$ROOT_DIR/extensions" "$ROOT_DIR/packages" \
+    ${extension_dirs[@]+"${extension_dirs[@]}"} -- \
+    ${NPM_PACKAGES[@]+"${NPM_PACKAGES[@]}"} <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
 
-const [settingsFile, ...rest] = process.argv.slice(2);
+const [settingsFile, extensionsRoot, legacyPackagesRoot, ...rest] = process.argv.slice(2);
 const separator = rest.indexOf("--");
-const dirs = separator === -1 ? rest : rest.slice(0, separator);
+const extraDirs = separator === -1 ? rest : rest.slice(0, separator);
 const npmSources = separator === -1 ? [] : rest.slice(separator + 1);
-const options = { space: 2 };
 let settings = {};
 let existed = false;
 
@@ -237,35 +242,53 @@ const nameOfSource = (source) => {
   return base || undefined;
 };
 
-const newNames = new Set(dirs.map(readName).filter(Boolean));
-const newDirs = new Set(dirs);
-const newNpmSources = new Set(npmSources);
-for (const source of npmSources) {
-  const name = nameOfSource(source);
-  if (name) newNames.add(name);
+const staleRoots = [extensionsRoot, legacyPackagesRoot].map((root) => path.resolve(root));
+const isUnder = (target, root) =>
+  path.resolve(target) === root || path.resolve(target).startsWith(`${root}${path.sep}`);
+
+// Local extensions are loaded through symlinks, never through settings.packages.
+const extensionNames = new Set();
+for (const dir of [extensionsRoot, ...extraDirs]) {
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const name = readName(path.join(dir, entry.name));
+      if (name) extensionNames.add(name);
+    }
+  } catch {
+    // Missing directory: nothing to scan.
+  }
+  const name = readName(dir);
+  if (name) extensionNames.add(name);
 }
+
+const newNpmSources = new Set(npmSources);
+const newNpmNames = new Set(npmSources.map(nameOfSource).filter(Boolean));
 
 const current = Array.isArray(settings.packages) ? settings.packages : [];
 const kept = current.filter((entry) => {
   const source = sourceOf(entry);
   if (typeof source === "string" && newNpmSources.has(source)) return false;
-  if (typeof source === "string" && newDirs.has(path.resolve(source))) return false;
+  if (typeof source === "string") {
+    if (path.isAbsolute(source) && staleRoots.some((root) => isUnder(source, root))) return false;
+    const relative = path.resolve(path.dirname(settingsFile), source);
+    if (staleRoots.some((root) => isUnder(relative, root))) return false;
+  }
   const name = nameOfSource(source);
-  return !(name && newNames.has(name));
+  return !(name && (extensionNames.has(name) || newNpmNames.has(name)));
 });
 
-const removed = current.length - kept.length;
-settings.packages = [...kept, ...dirs, ...npmSources];
-
-if (existed && removed === 0 && JSON.stringify(current) === JSON.stringify(settings.packages)) {
+const next = [...kept, ...npmSources];
+if (existed && JSON.stringify(current) === JSON.stringify(next)) {
   process.exit(0);
 }
 
+settings.packages = next;
 fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
 fs.writeFileSync(settingsFile, `${JSON.stringify(settings, null, 2)}\n`);
-for (const dir of dirs) process.stdout.write(`Registered package: ${dir}\n`);
 for (const source of npmSources) process.stdout.write(`Registered package: ${source}\n`);
-if (removed > 0) process.stdout.write(`Replaced ${removed} stale package entr${removed === 1 ? "y" : "ies"}.\n`);
+const stale = current.filter((entry) => !next.includes(entry)).length;
+if (stale > 0) process.stdout.write(`Removed ${stale} stale local package entr${stale === 1 ? "y" : "ies"}.\n`);
 NODE
 }
 
@@ -274,7 +297,7 @@ check_environment() {
     warn "pi is not on PATH; install it, then re-run this script"
   fi
   # pi-hc-subagents needs a herdr-core endpoint at runtime.
-  if [[ -f "$PACKAGES_DIR/pi-hc-subagents/package.json" ]] && ! command -v hc >/dev/null 2>&1; then
+  if [[ -f "$ROOT_DIR/extensions/pi-hc-subagents/package.json" ]] && ! command -v hc >/dev/null 2>&1; then
     warn "hc (herdr-core) is not on PATH; pi-hc-subagents needs it to spawn subagents"
   fi
 }
@@ -282,6 +305,7 @@ check_environment() {
 initialize_submodules
 install_skills
 install_agents
+link_extensions
 register_packages
 check_environment
 

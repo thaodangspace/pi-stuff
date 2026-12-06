@@ -38,7 +38,8 @@ process and maps its notifications onto pi's assistant-stream events.
 pi turn ──▶ streamSimple(model, transcript)
               │
               ├─ initialize          { clientCapabilities: {} }
-              ├─ session/new         (+ session/set_model, brave_mode=off)
+              ├─ session/new         (+ session/set_model, brave_mode=off,
+              │                       mcpServers: [pi tools bridge])
               ├─ session/prompt      transcript flattened into one text block,
               │                      attached images as separate `image` blocks
               │     ◀── session/update { agent_message_chunk }  ──▶ text_delta
@@ -57,10 +58,98 @@ Three deliberate choices:
 2. **One Junie session per pi request.** pi's transcript is the only source of
    truth, so compaction, rewind and fork behave normally. The session is
    deleted afterwards (`JUNIE_ACP_KEEP_SESSIONS=1` keeps it for debugging).
-3. **No tool calls.** A Junie model emits text (and thinking, when Junie
-   streams it). It cannot call pi's tools; pi never sees a `toolCall` block. Use
-   a normal provider when you need pi's agent loop, or the `junie` CLI directly
-   when you want Junie's own agent loop.
+3. **Tool calls are native, through an MCP server this provider owns.** Junie
+   has no tool-call channel on the ACP text stream, but `session/new` accepts
+   `mcpServers`, so pi's tools are handed to Junie as real functions (see
+   *Tools* below). `JUNIE_ACP_TOOLS=text` switches to the older prompt protocol,
+   which models follow only about half the time.
+
+## Tools
+
+### Native (default): pi's tools as real functions
+
+```
+provider ──session/new {mcpServers:[pi]}──▶ junie
+                                              │ spawns src/mcp-bridge.mjs
+model ──tools/list──▶ bridge                  │
+model ──tools/call──▶ bridge ──calls.jsonl──▶ provider (polls, 40 ms)
+                          └── stub result ──▶ junie
+provider ──session/cancel──▶ junie            │   (turn ends as `toolUse`)
+pi executes the tool ──▶ next request carries `[tool result: read (ok)]`
+```
+
+What makes it work, and why each part is there:
+
+- `src/mcp-bridge.mjs` is a stdio MCP server that only *records* calls. It never
+  executes anything: it appends `{name, arguments}` to `calls.jsonl` and answers
+  with a stub ("pi accepted the call; the result arrives in the next turn").
+- Junie gates every MCP call behind `session/request_permission`;
+  `approveMcpToolCall` approves exactly `_meta.is_mcp_tool_call` requests whose
+  title is `pi/…`, with `allow_once`. Anything else stays refused, so a future
+  Junie build that asks to write files or run commands still gets nothing.
+- `--allowed-tools` is Junie's allowlist for built-in *and* MCP tools, so it is
+  set to exactly `mcp_pi_<tool>,…`. That both unlocks the MCP tools and keeps
+  Junie's own file/shell tools off. It is a CLI flag, so the process is
+  respawned when a turn offers a tool name it was not started with.
+- The provider polls the call log, waits 150 ms of quiet so parallel calls in
+  one step are not cut off, then sends `session/cancel`. The turn is reported as
+  `toolUse` even though Junie says `cancelled` — the recorded calls are the
+  turn's real output, and pi runs them.
+- Transcript rendering labels finished work as `[executed tool call: read]` and
+  `[tool result: read (ok) - pi already ran this call …]`. Without that, a fresh
+  Junie session reads its own previous call as a proposal and re-issues it: a
+  `read` loop that burns the step budget.
+- `toolChoice: "none"` (summarization and friends) advertises nothing at all: no
+  MCP server, no `--allowed-tools` entries.
+
+Measured with `junie-lite`, `claude-haiku-5-5` and `claude-sonnet-5-5` through a
+full pi session: **4/4 turns** called `read` for a file question (previously
+0–1 of 4), and a two-step "write a file, then read it back" task finished as
+`write → read → answer` every time.
+
+The bridge directory (`$TMPDIR/pi-junie-mcp-*`) holds `config.json` and
+`calls.jsonl`. `JUNIE_ACP_KEEP_SESSIONS=1` keeps it after the turn for
+debugging; otherwise it is removed.
+
+### Prompt protocol (fallback, `JUNIE_ACP_TOOLS=text`)
+
+Still useful when a Junie build rejects `mcpServers`, and it is what the tests
+in `test/acp-toolcall.test.ts` cover. pi's tools are rendered into the prompt:
+
+```
+[tools]
+The caller executes these functions; you cannot run them yourself.
+To call one or more, reply with ONLY this block and no other text:
+<tool_calls>[{"name":"<function>","arguments":{...}}]</tool_calls>
+...
+Functions:
+- read: Read the contents of a file ...
+  parameters: {...}
+```
+
+`src/toolcalls.ts` extracts that block from the text stream (tolerating tags
+split across ACP chunks, a few JSON shapes, and a per-turn cap of 16 calls) and
+`index.ts` turns it into ordinary `toolcall_start` / `toolcall_delta` /
+`toolcall_end` events, so pi executes the tool exactly as it would for any
+native provider.
+
+**The protocol also goes into Junie's own system prompt.** `junie
+--system-prompt` carries the same rules, because a Junie model that reads the
+protocol only inside the task text answers "this interface provides no `read`
+tool" — Junie's harness wraps every ACP prompt in `<issue_description>` and
+injects its own `PROJECT STRUCTURE` listing of the working directory. Moving the
+rules to system level helped, but the mode is still a coin flip: measured ~1 of
+4 turns before the hardening, ~2 of 4 after, independent of the model.
+
+### Both modes
+
+- There is no tool named `browser`. A skill is prose, not a function; a request
+  like "open this URL" only works if a real tool can serve it. With native tools
+  the model picks `hc_subagent` or `bash` on its own; with the prompt protocol
+  it usually answers that it has no such tool.
+- Junie injects its own `PROJECT STRUCTURE` listing of the working directory in
+  both modes, so a model that answers path questions from it is answering from a
+  stale snapshot; the preambles tell it not to.
 
 ## Cost and usage
 
@@ -77,9 +166,9 @@ Two ways an image reaches the model:
    and `@image.png` references. `buildPrompt` mirrors them as ACP `image`
    content blocks after the text, newest four by default, and tells the model in
    the text that they are attached.
-2. **Named by path** — the provider never emits `toolCall` blocks, so pi's
-   `read` tool is never invoked on the model's behalf, and `--allowed-tools=`
-   removes Junie's own file reader. A prompt like "look at ./shot.png" would
+2. **Named by path** — with the prompt protocol the provider cannot rely on the
+   model calling `read`, and `--allowed-tools` removes Junie's own file reader
+   (native mode calls pi's `read` instead). A prompt like "look at ./shot.png" would
    therefore get "no image-reading tool is available". To avoid that,
    `attachReferencedImages` scans the *last user turn* for tokens ending in
    `.png/.jpg/.jpeg/.gif/.webp/.bmp`, resolves them against pi's cwd, reads at
@@ -104,8 +193,9 @@ pi install /path/to/pi-junie-provider
 pi -e /path/to/pi-junie-provider
 ```
 
-In `pi-stuff` this package is registered by `./setup.sh`, which lists every
-directory under `packages/` in `~/.pi/agent/settings.json`.
+In `pi-stuff` this package lives under `extensions/` and is symlinked by
+`./setup.sh` into `~/.pi/agent/extensions/`; there is no `settings.json` entry
+to maintain.
 
 Refresh a running pi with `/reload`.
 
@@ -120,9 +210,11 @@ works locally.
 |---|---|---|
 | `JUNIE_BIN` | `junie` | Junie executable |
 | `JUNIE_ACP_ARGS` | — | Extra CLI args, space separated |
+| `JUNIE_ACP_TOOLS` | `native` | `native` hands pi's tools to Junie over MCP; `text` uses the prompt protocol (see *Tools*) |
 | `JUNIE_ACP_CWD` | pi cwd | Where Junie runs; Junie cannot read it anyway |
 | `JUNIE_ACP_BRAVE` | `off` | `brave_mode` for the session: `off`, `auto`, `on` |
-| `JUNIE_ACP_KEEP_SESSIONS` | unset | `1` keeps Junie sessions instead of deleting them |
+| `JUNIE_ACP_TOOL_AUTHORITY` | unset | `off` drops the tool `--system-prompt` (see *Tools*) |
+| `JUNIE_ACP_KEEP_SESSIONS` | unset | `1` keeps Junie sessions and the MCP bridge directory instead of deleting them |
 | `JUNIE_ACP_ATTACH_IMAGES` | unset | `off` disables reading images named by path in the last user turn |
 | `JUNIE_ACP_DEBUG` | unset | `1` forwards Junie stderr and unexpected ACP updates to stderr |
 | `JUNIE_MODELS` | built-in list | Comma separated model ids to expose |
@@ -146,7 +238,8 @@ grep -o 'available=[^ ]*' ~/.junie/logs/*.log | tail -1                  # full 
 
 ## Commands
 
-`/junie-status` — process state, working directory and exposed model count.
+`/junie-status` — process state, working directory, tool mode (and the MCP
+tools the running process is allowed to call), exposed model count.
 
 ## Tests
 
@@ -154,7 +247,7 @@ grep -o 'available=[^ ]*' ~/.junie/logs/*.log | tail -1                  # full 
 node test/acp-smoke.ts                    # real ACP roundtrip, asserts a reply
 JUNIE_SMOKE_MODEL=claude-sonnet-5-5 node test/acp-smoke.ts
 JUNIE_ACP_DEBUG=1 node test/acp-smoke.ts  # show Junie stderr
-npm test                                  # transcript unit tests, no Junie needed
+npm test                                  # unit, MCP bridge and fake-ACP tests, no Junie needed
 ```
 
 The smoke test exits 0 with `SKIP:` when Junie is missing or not authenticated.
@@ -163,6 +256,10 @@ The smoke test exits 0 with `SKIP:` when Junie is missing or not authenticated.
 
 - Junie pads coding-flavoured answers with `Changes` / `Verification` sections
   in its own TUI; the prompt preamble asks it not to, and it mostly complies.
+- Native tool calls depend on ACP behaviour that Junie does not guarantee: an
+  `mcpServers` entry, a `session/request_permission` before each call, and a
+  `session/cancel` that ends the turn. If a build changes any of that, set
+  `JUNIE_ACP_TOOLS=text` and the provider falls back to the prompt protocol.
 - Thinking blocks appear only if Junie emits `agent_thought_chunk`; current
   builds rarely do, so pi's thinking display stays empty even for reasoning
   models.

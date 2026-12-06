@@ -27,8 +27,31 @@ export interface AcpClientOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Receives child stderr lines (Junie logs there). */
 	onLog?: (line: string) => void;
+	/**
+	 * Answer `session/request_permission`. Return the ACP `result` to send, or
+	 * nothing to refuse. Junie gates every MCP tool call behind this request, so
+	 * a handler doubles as the place where a tool call can be intercepted.
+	 */
+	onPermissionRequest?: (request: PermissionRequest) => unknown;
 	/** Per-request timeout. Default 15 minutes. */
 	requestTimeoutMs?: number;
+}
+
+/** `session/request_permission` payload, as far as this client reads it. */
+export interface PermissionRequest {
+	sessionId: string | undefined;
+	/** ACP `ToolCall`: `toolCallId`, `title`, `kind`, `rawInput`, ... */
+	toolCall: Record<string, unknown>;
+	/** Approval choices Junie offers; each has `optionId` and `kind`. */
+	options: Array<Record<string, unknown>>;
+}
+
+/** A stdio MCP server handed to Junie in `session/new`. */
+export interface AcpMcpServer {
+	name: string;
+	command: string;
+	args?: string[];
+	env?: Array<{ name: string; value: string }>;
 }
 
 export type AcpUpdate = Record<string, unknown> & { sessionUpdate?: string };
@@ -209,16 +232,30 @@ export class JunieAcpClient {
 
 	/**
 	 * The agent asking us to do something (edit files, run commands, approve an
-	 * action). We advertise no client capabilities, so every request is refused.
+	 * action). This client advertises no client capabilities, so `fs/*` and
+	 * `terminal/*` are always refused; permission requests go to the configured
+	 * handler and are refused by default.
 	 */
 	private handleAgentRequest(message: Record<string, unknown>): void {
 		const id = message.id;
 		const method = String(message.method);
 		if (method === "session/request_permission") {
+			const params = (message.params ?? {}) as Record<string, unknown>;
+			const request: PermissionRequest = {
+				sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
+				toolCall: (params.toolCall ?? {}) as Record<string, unknown>,
+				options: Array.isArray(params.options) ? (params.options as Array<Record<string, unknown>>) : [],
+			};
+			let result: unknown;
+			try {
+				result = this.options.onPermissionRequest?.(request);
+			} catch (error) {
+				this.log(`permission handler failed: ${error instanceof Error ? error.message : String(error)}`);
+			}
 			this.write({
 				jsonrpc: "2.0",
 				id,
-				result: { outcome: { outcome: "cancelled" } },
+				result: result ?? { outcome: { outcome: "cancelled" } },
 			});
 			return;
 		}
@@ -327,10 +364,10 @@ export class JunieAcpClient {
 		return this.initPromise;
 	}
 
-	/** Open a fresh conversation in `cwd`. */
-	async newSession(cwd: string): Promise<string> {
+	/** Open a fresh conversation in `cwd`, optionally with MCP servers for this session. */
+	async newSession(cwd: string, mcpServers: AcpMcpServer[] = []): Promise<string> {
 		await this.initialize();
-		const result = (await this.request("session/new", { cwd, mcpServers: [] })) as {
+		const result = (await this.request("session/new", { cwd, mcpServers })) as {
 			sessionId?: string;
 		};
 		if (!result?.sessionId) throw new AcpError("session/new", "no sessionId in response");

@@ -2,3 +2,8 @@
 
 # Local pi state (installed agents, memories) from running setup.sh in the repo.
 /.pi/
+
+# Local tool state
+/.commandcode/
+# Leftover symlink after packages/ -> extensions/ move
+/packages/

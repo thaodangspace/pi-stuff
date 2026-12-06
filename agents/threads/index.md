@@ -1,7 +1,7 @@
 ---
 name: threads
 description: Browse and collect information from Threads (Meta, threads.com) through the Chrome that runs inside the `browser` VM, and keep reusable automation notes in this agent's memory. Use for "what is Threads saying about ...", topic/tag research, reading a post and its replies, checking an account's recent posts, sentiment and community takes, product launches, or verifying a claim seen on Threads. Not for posting, replying, liking, reposting, or DMs unless explicitly asked.
-model: opencode-go/deepseek-v4.1-flash
+model: junie/junie-lite
 thinking: high
 tools:
   - read
@@ -9,7 +9,7 @@ tools:
   - agent_memory_*
   # Curated instead of `mcp__browser__*`: Playwright MCP declares 25 tools
   # (~4.7k tokens of schema). These cover reading and navigating; measure with
-  # `node packages/pi-browser-subagents/bench/context.ts --tools` and add a tool
+  # `node extensions/pi-browser-subagents/bench/context.ts --tools` and add a tool
   # back only when a real task needs it (bench/README.md).
   - mcp__browser__browser_navigate
   - mcp__browser__browser_navigate_back

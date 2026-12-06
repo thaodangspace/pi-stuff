@@ -204,6 +204,21 @@ test("renders assistant tool calls and tool results as sections", () => {
 		]),
 	);
 
-	assert.match(prompt.text, /\[tool call read\] \{"path":"a.ts"\}/);
-	assert.match(prompt.text, /\[tool result: read \(ok\)\]\nhello/);
+	assert.match(prompt.text, /\[executed tool call: read\] \{"path":"a.ts"\}/);
+	// A fresh Junie session re-issues calls it reads as proposals, so results are
+	// labelled as already executed.
+	assert.match(prompt.text, /\[tool result: read \(ok\) - pi already ran this call[^\]]*\]\nhello/);
+});
+
+test("native tools drop the prompt protocol and say who executes them", () => {
+	const prompt = buildPrompt(context([systemWithTools(), { role: "user", content: "open a.ts" }]), {
+		tools: false,
+		native: true,
+	});
+
+	assert.doesNotMatch(prompt.text, /\[tools\]/);
+	assert.doesNotMatch(prompt.text, /<tool_calls>/);
+	assert.match(prompt.text, /pi executes them, never you/);
+	assert.match(prompt.text, /call the matching function once and end your turn/);
+	assert.deepEqual(prompt.toolNames, []);
 });

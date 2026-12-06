@@ -15,16 +15,20 @@
  * - One `session/new` per pi request, deleted afterwards, so Junie never
  *   accumulates a second, drifting copy of the conversation and does not
  *   litter `~/.junie/sessions`.
- * - Junie has no native tool-call channel on this surface, so pi's tools are
- *   offered in the prompt as a `<tool_calls>` protocol and parsed back into real
- *   `toolcall_*` events (see `src/toolcalls.ts`). Junie itself still runs with
- *   an empty tool allowlist: it proposes calls, pi executes them.
+ * - Junie has no *text* tool-call channel, so pi's tools reach it as real
+ *   functions over a stdio MCP server this provider starts and owns
+ *   (`src/native-tools.ts` + `src/mcp-bridge.mjs`). The bridge only records each
+ *   call; pi executes it, and the provider stops the turn as soon as a call is
+ *   recorded. `JUNIE_ACP_TOOLS=text` falls back to the older prompt protocol
+ *   (see `src/toolcalls.ts`), which models follow only about half the time.
  *
  * Environment:
  *   JUNIE_BIN                  executable (default: junie)
  *   JUNIE_ACP_ARGS             extra CLI args, space separated
  *   JUNIE_ACP_CWD              working directory for Junie (default: pi cwd)
  *   JUNIE_ACP_BRAVE            off | auto | on (default: off)
+ *   JUNIE_ACP_TOOLS            native (default) | text
+ *   JUNIE_ACP_TOOL_AUTHORITY   off drops the tool-protocol system prompt
  *   JUNIE_ACP_KEEP_SESSIONS    "1" keeps Junie sessions instead of deleting them
  *   JUNIE_ACP_ATTACH_IMAGES    off disables reading images named by path
  *   JUNIE_MODELS               comma separated model ids
@@ -35,6 +39,7 @@ import { randomUUID } from "node:crypto";
 
 import {
 	createAssistantMessageEventStream,
+	getCurrentTools,
 	parseStreamingJson,
 	parseToolCallArguments,
 	type Api,
@@ -44,20 +49,27 @@ import {
 	type SimpleStreamOptions,
 	type TextContent,
 	type ThinkingContent,
+	type Tool,
 	type ToolCall,
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { AcpError, type AcpUpdate, JunieAcpClient } from "./src/acp.ts";
+import { AcpError, type AcpUpdate, JunieAcpClient, type PermissionRequest } from "./src/acp.ts";
 import { resolveModels } from "./src/models.ts";
+import { allowedToolsValue, MCP_SERVER_NAME, NativeToolBridge } from "./src/native-tools.ts";
 import { attachReferencedImages, buildPrompt, type BuiltPrompt } from "./src/transcript.ts";
-import { type ToolCallRequest, ToolCallExtractor } from "./src/toolcalls.ts";
+import { type ToolCallRequest, JUNIE_SYSTEM_PROMPT, ToolCallExtractor } from "./src/toolcalls.ts";
 
 const PROVIDER_ID = "junie";
 const API_ID = "junie-acp";
 const STATUS_KEY = "junie-provider";
+
+/** How often the bridge's call log is checked while a turn runs. */
+const NATIVE_POLL_MS = 40;
+/** Wait this long after the last call so parallel calls in one step are not cut off. */
+const NATIVE_QUIET_MS = 150;
 
 type BlockKind = "text" | "thinking";
 
@@ -72,15 +84,61 @@ function emptyUsage(): Usage {
 	};
 }
 
-function acpArgs(): string[] {
+function toolAuthorityEnabled(): boolean {
+	return process.env.JUNIE_ACP_TOOL_AUTHORITY?.trim().toLowerCase() !== "off";
+}
+
+/** Native (MCP) tool calls unless explicitly asked for the prompt protocol. */
+export function nativeToolsEnabled(): boolean {
+	return process.env.JUNIE_ACP_TOOLS?.trim().toLowerCase() !== "text";
+}
+
+/**
+ * Junie CLI arguments for one pi process.
+ *
+ * `--allowed-tools` is Junie's allowlist for *everything* — built-in and MCP
+ * alike — so it doubles as the switch that keeps Junie's own file and shell
+ * tools off while unlocking exactly the MCP tools pi exposes.
+ */
+export function acpArgs(toolNames: readonly string[] = []): string[] {
 	const extra = process.env.JUNIE_ACP_ARGS?.trim();
 	return [
 		"--acp=true",
 		"--skip-update-check",
-		// Empty allowlist: Junie keeps no file/shell tools of its own.
-		"--allowed-tools=",
+		// Empty unless native tools are being offered: Junie keeps no file/shell
+		// tools of its own either way.
+		`--allowed-tools=${allowedToolsValue(toolNames)}`,
+		// The function protocol belongs in Junie's own system prompt, not only in
+		// the prompt text Junie wraps in `<issue_description>`: a Junie model that
+		// reads it only there answers "no such tool in this interface" most turns.
+		...(toolAuthorityEnabled() ? [`--system-prompt=${JUNIE_SYSTEM_PROMPT}`] : []),
 		...(extra ? extra.split(/\s+/).filter(Boolean) : []),
 	];
+}
+
+/**
+ * Approve the model's own MCP tool calls and nothing else.
+ *
+ * Junie asks for permission before every MCP call. Approving is safe because the
+ * bridge never executes anything; the tools that would touch the machine are
+ * Junie's own (they are not in the allowlist, so they never reach this point).
+ */
+export function approveMcpToolCall(request: PermissionRequest): unknown {
+	if (request.toolCall._meta === undefined || request.toolCall.title === undefined) return undefined;
+	const meta = request.toolCall._meta as { is_mcp_tool_call?: unknown } | undefined;
+	const title = String(request.toolCall.title ?? "");
+	if (meta?.is_mcp_tool_call !== true || !title.startsWith(`${MCP_SERVER_NAME}/`)) return undefined;
+
+	// Prefer a one-shot approval: pi still owns the decision about running the
+	// tool, so "always allow" would outlive the turn that justified it. Only when
+	// no option declares a kind at all (older builds) fall back to the first one.
+	const allow =
+		request.options.find((option) => option.kind === "allow_once") ??
+		request.options.find((option) => option.kind === "allow_always") ??
+		(request.options.every((option) => typeof option.kind !== "string") ? request.options[0] : undefined);
+	const optionId = allow?.optionId;
+	if (optionId === undefined) return undefined;
+	return { outcome: { outcome: "selected", optionId } };
 }
 
 function acpCwd(): string {
@@ -95,8 +153,11 @@ function acpCwd(): string {
  * Paths are resolved against pi's cwd, not `JUNIE_ACP_CWD`, because that is what
  * the user saw in their message.
  */
-async function buildPromptForTurn(context: TranscriptContext, tools: boolean): Promise<BuiltPrompt> {
-	const built = buildPrompt(context, { tools });
+async function buildPromptForTurn(
+	context: TranscriptContext,
+	mode: { tools: boolean; native?: boolean },
+): Promise<BuiltPrompt> {
+	const built = buildPrompt(context, mode);
 	if (process.env.JUNIE_ACP_ATTACH_IMAGES?.trim().toLowerCase() === "off") return built;
 	const debug = process.env.JUNIE_ACP_DEBUG === "1";
 	try {
@@ -121,21 +182,55 @@ async function buildPromptForTurn(context: TranscriptContext, tools: boolean): P
 /** One Junie process per pi process; spawned on the first request. */
 let client: JunieAcpClient | null = null;
 let clientCwd: string | null = null;
+/** Tools the running process is allowed to call; a superset is always fine. */
+let clientTools: string[] = [];
 
-function getClient(): JunieAcpClient {
+function getClient(toolNames: readonly string[] = []): JunieAcpClient {
 	const cwd = acpCwd();
-	if (client && clientCwd === cwd && client.isRunning) return client;
-	client?.dispose();
+	const missing = toolNames.filter((name) => !clientTools.includes(name));
+	if (client && clientCwd === cwd && missing.length === 0 && client.isRunning) return client;
+
+	resetJunieClient();
+	clientTools = [...clientTools, ...missing];
 	client = new JunieAcpClient({
 		command: process.env.JUNIE_BIN?.trim() || "junie",
-		args: acpArgs(),
+		args: acpArgs(clientTools),
 		cwd,
 		onLog: (line) => {
 			if (process.env.JUNIE_ACP_DEBUG === "1") process.stderr.write(`[junie] ${line}\n`);
 		},
+		onPermissionRequest: approveMcpToolCall,
 	});
 	clientCwd = cwd;
 	return client;
+}
+
+/** Drop the cached Junie process on shutdown, and between tests. */
+export function resetJunieClient(): void {
+	client?.dispose();
+	client = null;
+	clientCwd = null;
+	clientTools = [];
+}
+
+/** Junie appends this to the model's text whenever a turn is cancelled. */
+const INTERRUPT_MARKER = /Task was interrupted\.?\s*$/;
+
+/**
+ * Remove Junie's interruption marker from the assistant text.
+ *
+ * An intercepted native tool call ends with `session/cancel`, and Junie then
+ * appends "Task was interrupted" to whatever text the model wrote. Left in the
+ * transcript it reads as "your last call failed", so the next turn repeats the
+ * same call: a `read` loop until the step budget runs out.
+ */
+function stripInterruptMarker(message: AssistantMessage): void {
+	for (const block of message.content) {
+		// Only touch text that actually carries the marker: ordinary replies keep
+		// their trailing whitespace exactly as the model wrote it.
+		if (block.type !== "text" || !INTERRUPT_MARKER.test(block.text)) continue;
+		block.text = block.text.replace(INTERRUPT_MARKER, "");
+	}
 }
 
 function mapStopReason(stopReason: string): "stop" | "length" | "toolUse" | "aborted" {
@@ -199,6 +294,11 @@ export function streamJunie(
 		let billedCost: number | undefined;
 		let current: { kind: BlockKind; index: number; text: string } | null = null;
 		const toolCalls = new ToolCallExtractor();
+		// Native tool calls: the MCP bridge records what the model asked for, and
+		// pi runs it. Set inside the turn, cleaned up in `finally`.
+		let bridge: NativeToolBridge | null = null;
+		let stopWatching: (() => void) | undefined;
+		const debug = process.env.JUNIE_ACP_DEBUG === "1";
 		// Set once the prompt is built: without advertised tools there is no protocol
 		// to parse, and markup must stay visible text instead of becoming a call pi
 		// never declared.
@@ -325,13 +425,38 @@ export function streamJunie(
 			closeBlock();
 		};
 
+		/**
+		 * Turn the calls the bridge recorded into pi tool-call blocks.
+		 *
+		 * Called once per turn, on both the success and the cancelled path: the
+		 * model's call is the turn's real output, and pi has to run it.
+		 */
+		const emitNativeCalls = async (): Promise<number> => {
+			if (!bridge) return 0;
+			await bridge.poll();
+			for (const call of bridge.collected) {
+				emitToolCall({ name: call.name, argumentsText: JSON.stringify(call.arguments) });
+			}
+			const count = bridge.collected.length;
+			if (debug && count > 0) {
+				process.stderr.write(`[junie] native tool calls: ${count}: ${bridge.collected.map((c) => c.name).join(", ")}\n`);
+			}
+			return count;
+		};
+
 		try {
 			stream.push({ type: "start", partial: message });
 
-			const junie = getClient();
-			// `toolChoice: "none"` (pi summarization and friends) means no tools
-			// may be advertised at all, not just ignored.
-			const built = await buildPromptForTurn(context, options?.toolChoice !== "none");
+			// `toolChoice: "none"` (pi summarization and friends) means no tools may
+			// be offered at all, in either mode — not just ignored.
+			const toolsOff = options?.toolChoice === "none";
+			const turnTools: Tool[] = toolsOff || !nativeToolsEnabled() ? [] : getCurrentTools(context.messages);
+			const native = turnTools.length > 0;
+			const junie = getClient(native ? turnTools.map((tool) => tool.name) : []);
+			const built = await buildPromptForTurn(
+				context,
+				native ? { tools: false, native: true } : { tools: !toolsOff },
+			);
 			toolsAdvertised = built.toolNames.length > 0;
 
 			// pi request inspection hook: let extensions rewrite the prompt.
@@ -347,7 +472,14 @@ export function streamJunie(
 
 			if (signal?.aborted) throw new DOMException("aborted", "AbortError");
 
-			sessionId = await junie.newSession(acpCwd());
+			if (native) {
+				bridge = await NativeToolBridge.create(turnTools);
+				if (debug) {
+					process.stderr.write(`[junie] native tools: ${turnTools.map((tool) => tool.name).join(", ")}\n`);
+				}
+			}
+
+			sessionId = await junie.newSession(acpCwd(), bridge ? [bridge.mcpServer()] : []);
 			await junie.setModel(sessionId, model.id);
 
 			const brave = process.env.JUNIE_ACP_BRAVE?.trim() || "off";
@@ -357,6 +489,36 @@ export function streamJunie(
 				} catch {
 					// Older Junie builds may not expose the option.
 				}
+			}
+
+			const startedAt = Date.now();
+			if (bridge) {
+				// Stop the turn once the model's calls are recorded: the bridge has
+				// already answered each MCP request with a stub, so anything the model
+				// writes from here on is invented and would only waste a step.
+				let lastCallAt = 0;
+				let busy = false;
+				let cancelled = false;
+				const watcher = setInterval(() => {
+					if (busy) return;
+					busy = true;
+					void (async () => {
+						const fresh = await bridge!.poll();
+						if (fresh.length > 0) lastCallAt = Date.now();
+						const enough = bridge!.collected.length > 0 && Date.now() - lastCallAt >= NATIVE_QUIET_MS;
+						if (enough && !cancelled && sessionId) {
+							cancelled = true;
+							clearInterval(watcher);
+							void junie.cancel(sessionId);
+						}
+					})()
+						.catch(() => {})
+						.finally(() => {
+							busy = false;
+						});
+				}, NATIVE_POLL_MS);
+				watcher.unref?.();
+				stopWatching = () => clearInterval(watcher);
 			}
 
 			const result = await junie.prompt(sessionId, blocks, {
@@ -383,8 +545,8 @@ export function streamJunie(
 						}
 						case "tool_call":
 						case "tool_call_update":
-							// Junie acting on its own would mean double agency; surface it as a log only.
-							if (process.env.JUNIE_ACP_DEBUG === "1") {
+							// Expected in native mode: the bridge records the call and pi runs it.
+							if (debug && !native) {
 								process.stderr.write(`[junie] unexpected ${update.sessionUpdate}\n`);
 							}
 							break;
@@ -394,7 +556,11 @@ export function streamJunie(
 				},
 			});
 
+			stopWatching?.();
+			stopWatching = undefined;
 			flushText();
+			stripInterruptMarker(message);
+			const nativeCount = await emitNativeCalls();
 			await deleteJunieSession();
 
 			if (message.content.length === 0) {
@@ -404,15 +570,22 @@ export function streamJunie(
 			message.usage = mapUsage(result.usage as { [key: string]: unknown } | undefined, billedCost);
 			const reason = mapStopReason(result.stopReason);
 			const hasToolCalls = message.content.some((block) => block.type === "toolCall");
-			message.stopReason = reason === "stop" && hasToolCalls ? "toolUse" : reason;
+			// Cancelling our own intercepted turn is not an abort: the calls are the
+			// result pi asked for.
+			message.stopReason = hasToolCalls ? "toolUse" : reason;
 			if (message.stopReason === "aborted") {
 				message.errorMessage = "Junie stopped the turn (cancelled or refused)";
 			}
 
-			if (process.env.JUNIE_ACP_DEBUG === "1" && toolCalls.collected.length > 0) {
+			if (debug && toolCalls.collected.length > 0) {
 				const names = toolCalls.collected.map((call) => call.name).join(", ");
 				const dropped = toolCalls.droppedCount > 0 ? ` (${toolCalls.droppedCount} dropped)` : "";
 				process.stderr.write(`[junie] tool calls: ${toolCalls.collected.length}${dropped}: ${names}\n`);
+			}
+			if (debug) {
+				process.stderr.write(
+					`[junie] turn: mode=${native ? "native" : "text"} calls=${nativeCount} stop=${String(result.stopReason)} in ${Date.now() - startedAt}ms\n`,
+				);
 			}
 
 			if (message.stopReason === "aborted") {
@@ -426,13 +599,29 @@ export function streamJunie(
 			}
 			stream.end();
 		} catch (error) {
+			stopWatching?.();
+			stopWatching = undefined;
 			flushText();
-			await deleteJunieSession();
+			stripInterruptMarker(message);
 			const aborted =
 				signal?.aborted === true ||
 				(error instanceof DOMException && error.name === "AbortError") ||
 				(error instanceof AcpError && error.message === "aborted");
 
+			// Some Junie builds answer an intercepted cancel with an ACP error. If the
+			// bridge already recorded calls, they are pi's to run: report them instead
+			// of failing the turn.
+			const recovered = !signal?.aborted && (await emitNativeCalls().catch(() => 0)) > 0;
+			if (recovered) {
+				message.stopReason = "toolUse";
+				message.usage = mapUsage(undefined, billedCost);
+				await deleteJunieSession();
+				stream.push({ type: "done", reason: "toolUse", message });
+				stream.end();
+				return;
+			}
+
+			await deleteJunieSession();
 			message.stopReason = aborted ? "aborted" : "error";
 			message.errorMessage = aborted
 				? "aborted"
@@ -443,6 +632,8 @@ export function streamJunie(
 			stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: message });
 			stream.end();
 		} finally {
+			stopWatching?.();
+			await bridge?.dispose(process.env.JUNIE_ACP_KEEP_SESSIONS === "1");
 			await deleteJunieSession();
 		}
 	})();
@@ -478,6 +669,7 @@ export default function junieProvider(pi: ExtensionAPI) {
 				`provider: ${PROVIDER_ID} (${API_ID})`,
 				`process: ${running ? "running" : "not started (spawns on first request)"}`,
 				`cwd: ${acpCwd()}`,
+				`tools: ${nativeToolsEnabled() ? "native (MCP)" : "prompt protocol"}${clientTools.length > 0 ? ` - ${clientTools.join(", ")}` : ""}`,
 				`models: ${models.length}`,
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
@@ -485,8 +677,6 @@ export default function junieProvider(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
-		client?.dispose();
-		client = null;
-		clientCwd = null;
+		resetJunieClient();
 	});
 }
