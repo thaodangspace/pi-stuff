@@ -105,12 +105,17 @@ travels in the MCP server's environment; the wrapper forwards it across the
 ## Agent definition
 
 The repository example is [`agents/reddit`](../../agents/reddit); `setup.sh`
-installs it as a user agent. To install it by hand:
+links it into the user agent directory. To install it by hand:
 
 ```bash
-mkdir -p ~/.pi/agent/agents
-cp -R agents/reddit ~/.pi/agent/agents/reddit
+mkdir -p ~/.pi/agent/agents/reddit
+ln -s "$PWD/agents/reddit/index.md" ~/.pi/agent/agents/reddit/index.md
+ln -s "$PWD/agents/reddit/memory"   ~/.pi/agent/agents/reddit/memory
 ```
+
+`index.md` and `memory/` are linked instead of copied so the definitions and
+accumulated notes stay in the repository; the agent directory itself must stay
+a real directory for pi to discover it.
 
 Adjust the profile and origins in `~/.pi/agent/agents/reddit/index.md`, and keep
 the memory directory next to `index.md`.

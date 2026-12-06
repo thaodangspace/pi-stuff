@@ -8,10 +8,23 @@ Personal pi setup: skills and the pi extensions I use daily
 
 | What | Where |
 |---|---|
-| Skills in `skills/` | `~/.pi/agent/skills/<name>` |
-| Agents in `agents/` (flat `<name>.md` or `<name>/index.md`) | `~/.pi/agent/agents/<name>.md` or `.../<name>/index.md` |
+| Skills in `skills/` | symlinked to `~/.pi/agent/skills/<name>` |
+| Agents in `agents/` (flat `<name>.md` or `<name>/index.md`) | symlinked into `~/.pi/agent/agents/`: the file itself, or one link per member of `<name>/` (`index.md`, `memory/`) |
 | Local pi extensions/packages in `extensions/` (incl. the `pi-hc-subagents` git submodule) | symlinked to `~/.pi/agent/extensions/<name>` (hot-reload, source of truth stays in this repo) |
 | npm packages listed in `NPM_PACKAGES` (`setup.sh`) | registered as `npm:` sources in `~/.pi/agent/settings.json` → `packages` |
+
+Skills, agents, and extensions are all referenced in place through symlinks,
+so this repository is the source of truth and an edit here is live after
+`/reload`. Nothing is copied, so there are no stale duplicates. One
+consequence: agent memory (`agents/<name>/memory/`) is written through the
+symlink into the working tree — commit it or ignore it, but it is never lost
+in `~/.pi`, and a copy-installed `memory/` from an older setup run is merged
+back into the repository before the link replaces it (repository files win).
+
+Agent directories are linked member by member (`<name>/index.md`,
+`<name>/memory`) rather than as a whole-directory symlink: `pi-hc-subagents`
+discovers directory agents from a plain `readdir` directory entry, so a
+symlinked agent *directory* would not be listed.
 
 Every local extension is a pi package (`package.json` `pi` manifest) referenced
 in place through a symlink, so pi loads `extensions/pi-hc-subagents`,
@@ -135,23 +148,26 @@ and drop `command`/`args`.
 The `browser` skill (`skills/browser`) tells the main agent when to delegate to a browser
 agent instead of using `curl` or web search. It is installed with the other skills.
 
-Then run setup; it installs the example agent to the user agent directory:
+Then run setup; it links the example agent and the browser skill into pi's
+directories:
 
 ```bash
 ./setup.sh
-# agents/reddit -> ~/.pi/agent/agents/reddit/
-# agents/x      -> ~/.pi/agent/agents/x          (X.com / Twitter scout)
-# agents/threads -> ~/.pi/agent/agents/threads/  (Threads / Meta scout)
+# agents/reddit -> ~/.pi/agent/agents/reddit/{index.md,memory}   (one link per member)
+# agents/x      -> ~/.pi/agent/agents/x                          (X.com / Twitter scout)
+# agents/threads -> ~/.pi/agent/agents/threads/                  (Threads / Meta scout)
 # agents/appstoreconnect -> ~/.pi/agent/agents/appstoreconnect/  (App Store Connect operator)
 # skills/browser -> ~/.pi/agent/skills/browser
 ```
 
-Re-running setup replaces `index.md` but preserves an existing `memory/`
-directory. To install by hand:
+Re-running setup is idempotent: links are re-pointed, and a `memory/`
+directory left by an older copy-based setup is merged into `agents/<name>/memory/`
+first. To install by hand:
 
 ```bash
-mkdir -p ~/.pi/agent/agents
-cp -R agents/reddit ~/.pi/agent/agents/reddit
+mkdir -p ~/.pi/agent/agents/reddit
+ln -s "$PWD/agents/reddit/index.md" ~/.pi/agent/agents/reddit/index.md
+ln -s "$PWD/agents/reddit/memory"   ~/.pi/agent/agents/reddit/memory
 ```
 
 ## Tools

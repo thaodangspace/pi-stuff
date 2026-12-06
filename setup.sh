@@ -2,14 +2,18 @@
 
 # Quick setup for pi (a fresh VM/VPS included).
 #
-#   skills/*      -> ~/.pi/agent/skills
-#   agents/*      -> ~/.pi/agent/agents (flat <name>.md or <name>/index.md)
+#   skills/*      -> symlinked into ~/.pi/agent/skills
+#   agents/*      -> symlinked into ~/.pi/agent/agents (flat <name>.md, or
+#                    <name>/index.md with <name>/memory linked member by
+#                    member)
 #   extensions/*  -> symlinked into ~/.pi/agent/extensions (one folder for
 #                    every local pi extension/package)
 #   NPM_PACKAGES  -> registered in ~/.pi/agent/settings.json `packages`
 #
-# Every local extension is a pi package (package.json `pi` manifest) referenced
-# by symlink, so its own dependencies must be present; declare runtime deps in
+# Skills, agents, and extensions are all referenced in place through symlinks,
+# so this repository is the source of truth: an edit here is live after
+# /reload, and runtime writes (agent memory notes) land in the working tree.
+# Extension dependencies must still be present; declare runtime deps in
 # package.json `dependencies` or run `npm install` in the extension directory.
 
 set -euo pipefail
@@ -66,9 +70,13 @@ install_skill() {
   [[ -f "$skill_dir/SKILL.md" ]] || return 0
 
   name="$(basename "$skill_dir")"
-  rm -rf "$PI_SKILLS_DIR/$name"
-  cp -R "$skill_dir" "$PI_SKILLS_DIR/$name"
-  info "Installed skill: $PI_SKILLS_DIR/$name"
+  local target="$PI_SKILLS_DIR/$name"
+
+  # pi follows symlinked skill directories, so link the source directory
+  # instead of copying it (no stale copies, edits are live after /reload).
+  rm -rf "$target"
+  ln -sfn "$(cd "$skill_dir" && pwd)" "$target"
+  info "Linked skill: $target -> $skill_dir"
 }
 
 install_skills() {
@@ -91,52 +99,76 @@ install_skills() {
 }
 
 # hc-subagents user agents: ~/.pi/agent/agents/<name>.md
+#
+# hc-subagents accepts a symlinked <name>.md (it reads through the link), so
+# the definition stays in this repository and is never duplicated.
 install_agent() {
   local file="$1"
-  local name
+  local name target
 
   [[ -f "$file" ]] || return 0
 
   name="$(basename "$file")"
+  target="$PI_AGENTS_DIR/$name"
+
+  if [[ -d "$target" && ! -L "$target" ]]; then
+    warn "refusing to replace directory with agent file: $target"
+    return 0
+  fi
+
   # Replace existing files or symlinks instead of following them.
-  rm -f "$PI_AGENTS_DIR/$name"
-  cp "$file" "$PI_AGENTS_DIR/$name"
-  info "Installed agent: $PI_AGENTS_DIR/$name"
+  rm -f "$target"
+  ln -sfn "$file" "$target"
+  info "Linked agent: $target -> $file"
 }
 
 # Directory-defined agent: ~/.pi/agent/agents/<name>/index.md
 #
-# The definition is replaced on every setup run, but an existing memory/
-# directory is never overwritten: accumulated notes belong to the user. The
-# seed memory is copied only when the target does not have one yet.
+# hc-subagents discovers directory agents with a plain directory entry
+# (`Dirent.isDirectory()` on readdir), which a symlinked directory would fail,
+# so the <name>/ directory itself stays real while each member (index.md,
+# memory/, ...) is symlinked to this repository. Runtime memory notes therefore
+# live in this repository; notes from an older copy-installed setup are merged
+# in first and repository files are never overwritten.
 install_agent_dir() {
   local source_dir="$1"
-  local name target
+  local name target entry member
 
   [[ -f "$source_dir/index.md" ]] || return 0
 
   name="$(basename "$source_dir")"
   target="$PI_AGENTS_DIR/$name"
 
-  if [[ -L "$target" ]]; then
-    warn "refusing to install agent into symlink: $target"
-    return 0
+  if [[ -L "$target" ]] || [[ -e "$target" && ! -d "$target" ]]; then
+    warn "replacing unexpected agent path: $target"
+    rm -rf "$target"
   fi
-  if [[ -e "$target" && ! -d "$target" ]]; then
-    warn "refusing to replace non-directory agent path: $target"
-    return 0
-  fi
-
   mkdir -p "$target"
-  rm -f "$target/index.md"
-  cp "$source_dir/index.md" "$target/index.md"
 
-  if [[ -d "$source_dir/memory" && ! -e "$target/memory" ]]; then
-    cp -R "$source_dir/memory" "$target/memory"
-    info "Seeded agent memory: $target/memory"
-  fi
+  for entry in "$source_dir"/*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    member="$(basename "$entry")"
 
-  info "Installed agent: $target/index.md"
+    # Merge a copy-installed directory (agent memory) into the repository, then
+    # replace it with a symlink. Existing repository files win.
+    if [[ -e "$target/$member" && ! -L "$target/$member" ]]; then
+      if [[ -d "$target/$member" ]]; then
+        while IFS= read -r -d '' installed; do
+          rel="${installed#"$target/$member/"}"
+          [[ -e "$entry/$rel" ]] && continue
+          mkdir -p "$(dirname "$entry/$rel")"
+          cp -p "$installed" "$entry/$rel"
+          info "Migrated installed note: $entry/$rel"
+        done < <(find "$target/$member" -type f -print0)
+      fi
+      rm -rf "$target/$member"
+    fi
+
+    ln -sfn "$(cd "$source_dir" && pwd)/$member" "$target/$member"
+    info "Linked agent member: $target/$member -> $entry"
+  done
+
+  info "Installed agent: $target (symlinked into $source_dir)"
 }
 
 install_agents() {
