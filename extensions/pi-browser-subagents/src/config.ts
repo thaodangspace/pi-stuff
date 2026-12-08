@@ -1,8 +1,8 @@
 /**
  * Agent-side configuration for browser subagents.
  *
- * The package is loaded globally but only activates in a pi-hc-subagents child
- * (`PI_HC_SUBAGENT=1`) whose agent definition opts in with `browser:` or
+ * The package is loaded globally but only activates in a pi-interactive-subagents child
+ * (`PI_INTERACTIVE_SUBAGENT=1`) whose agent definition opts in with `browser:` or
  * `memory:`. No browser config means no MCP server and no memory tools, so
  * ordinary delegated agents keep their existing behaviour.
  */
@@ -297,8 +297,8 @@ function parseBrowserConfig(
   const chromeUserDataDir = parseChromeUserDataDir(value.chromeUserDataDir, warnings);
   const resumeSession = booleanValue(value.resumeSession, false);
   const defaultSessionName = resumeSession
-    ? `pi-hc-${agentName}`
-    : `pi-hc-${agentName}${childId ? `-${childId.slice(0, 8)}` : ""}`;
+    ? `pi-ia-${agentName}`
+    : `pi-ia-${agentName}${childId ? `-${childId.slice(0, 8)}` : ""}`;
   const sessionName = oneLine(stringValue(value.sessionName) ?? defaultSessionName, 80) || defaultSessionName;
 
   const outputSubdir = stringValue(value.outputSubdir) ?? "browser";
@@ -321,7 +321,7 @@ function parseBrowserConfig(
   const closeOnSettle = booleanValue(value.closeOnSettle, true);
   const controlDir = runDir ? path.join(runDir, "browser-control") : null;
   if (closeOnSettle && !controlDir) {
-    warnings.push("browser.closeOnSettle needs PI_HC_RUN_DIR; tabs are not closed when the turn settles");
+    warnings.push("browser.closeOnSettle needs PI_INTERACTIVE_SUBAGENT_RUN_DIR; tabs are not closed when the turn settles");
   }
 
   return {
@@ -353,9 +353,9 @@ function parseBrowserConfig(
  */
 export function loadAgentConfig(options: LoadAgentOptions = {}): LoadedAgent | null {
   const env = options.env ?? process.env;
-  if (env.PI_HC_SUBAGENT !== "1") return null;
+  if ((env.PI_INTERACTIVE_SUBAGENT ?? env.PI_HC_SUBAGENT) !== "1") return null;
 
-  const rawAgentFile = stringValue(env.PI_HC_AGENT_FILE);
+  const rawAgentFile = stringValue(env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE ?? env.PI_HC_AGENT_FILE);
   if (!rawAgentFile) return null;
 
   const agentFile = path.resolve(rawAgentFile);
@@ -371,13 +371,14 @@ export function loadAgentConfig(options: LoadAgentOptions = {}): LoadedAgent | n
     const parsed = parseFrontmatter<Record<string, unknown>>(content.replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
     frontmatter = parsed.frontmatter ?? {};
   } catch {
-    // A malformed agent file is pi-hc-subagents' problem; do not add noise here.
+    // A malformed agent file is pi-interactive-subagents' problem; do not add noise here.
     return null;
   }
 
   const dirName = path.basename(agentFile) === "index.md" ? path.basename(path.dirname(agentFile)) : null;
   const fallbackName = dirName ?? path.basename(agentFile, ".md");
-  const agentName = stringValue(env.PI_HC_AGENT) ?? stringValue(frontmatter.name) ?? fallbackName;
+  const agentName = stringValue(env.PI_INTERACTIVE_SUBAGENT_AGENT ?? env.PI_HC_AGENT)
+    ?? stringValue(frontmatter.name) ?? fallbackName;
   if (!/^[a-z0-9][a-z0-9-_]*$/.test(agentName)) return null;
 
   const parentDir = path.dirname(agentFile);
@@ -389,10 +390,10 @@ export function loadAgentConfig(options: LoadAgentOptions = {}): LoadedAgent | n
   if (!hasBrowser && !hasMemory) return null;
 
   const warnings: string[] = [];
-  const runDirRaw = stringValue(env.PI_HC_RUN_DIR);
+  const runDirRaw = stringValue(env.PI_INTERACTIVE_SUBAGENT_RUN_DIR ?? env.PI_HC_RUN_DIR);
   const runDir = runDirRaw ? path.resolve(runDirRaw) : null;
-  const childId = stringValue(env.PI_HC_CHILD_ID) ?? null;
-  const runId = stringValue(env.PI_HC_RUN_ID) ?? null;
+  const childId = stringValue(env.PI_INTERACTIVE_SUBAGENT_CHILD_ID ?? env.PI_HC_CHILD_ID) ?? null;
+  const runId = stringValue(env.PI_INTERACTIVE_SUBAGENT_RUN_ID ?? env.PI_HC_RUN_ID) ?? null;
 
   const memory = parseMemoryConfig(frontmatter.memory, agentDir, hasBrowser || hasMemory, warnings);
   const browser = parseBrowserConfig(frontmatter.browser, {

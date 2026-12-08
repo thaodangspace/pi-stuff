@@ -2,7 +2,7 @@
  * pi-browser-subagents — browser + persistent memory for pi-hc subagents.
  *
  * The package is loaded in every pi process, but it only activates inside a
- * pi-hc-subagents child whose agent definition opts in with `browser:` or
+ * pi-interactive-subagents child whose agent definition opts in with `browser:` or
  * `memory:`. The parent orchestrator therefore never gets Playwright tools and
  * never sees the Chrome token.
  */

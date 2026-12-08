@@ -1,7 +1,7 @@
 # pi-stuff
 
 Personal pi setup: skills and the pi extensions I use daily
-(`pi-hc-subagents`, `pi-browser-subagents`, `pi-junie-provider`,
+(`pi-interactive-subagents`, `pi-browser-subagents`, `pi-junie-provider`,
 `pi-commandcode-provider`). One script bootstraps a fresh machine or VM.
 
 ## What it installs
@@ -10,11 +10,11 @@ Personal pi setup: skills and the pi extensions I use daily
 |---|---|
 | Skills in `skills/` | `~/.pi/agent/skills/<name>` |
 | Agents in `agents/` (flat `<name>.md` or `<name>/index.md`) | `~/.pi/agent/agents/<name>.md` or `.../<name>/index.md` |
-| Local pi extensions/packages in `extensions/` (incl. the `pi-hc-subagents` git submodule) | symlinked to `~/.pi/agent/extensions/<name>` (hot-reload, source of truth stays in this repo) |
+| Local pi extensions/packages in `extensions/` (incl. the `pi-interactive-subagents` git submodule) | symlinked to `~/.pi/agent/extensions/<name>` (hot-reload, source of truth stays in this repo) |
 | npm packages listed in `NPM_PACKAGES` (`setup.sh`) | registered as `npm:` sources in `~/.pi/agent/settings.json` → `packages` |
 
 Every local extension is a pi package (`package.json` `pi` manifest) referenced
-in place through a symlink, so pi loads `extensions/pi-hc-subagents`,
+in place through a symlink, so pi loads `extensions/pi-interactive-subagents`,
 `extensions/pi-browser-subagents`, and the rest directly. Third-party packages
 are not vendored: they stay npm sources and pi installs them on first load
 (currently `npm:pi-commandcode-provider`).
@@ -47,7 +47,7 @@ symlinks it to `~/.pi/agent/extensions/pi-statusbar`, so edits are live after
 
 - Node.js >= 22
 - pi: `curl -fsSL https://pi.dev/install.sh | sh`
-- `hc` (herdr-core) >= 0.1.16 — only needed by `pi-hc-subagents`
+- `hc` (herdr-core) >= 0.1.16 — only needed by `pi-interactive-subagents`
 - Chrome/Edge with the Playwright extension — only needed by browser agents in
   `pi-browser-subagents`
 - `junie` (Junie CLI) — only needed by `pi-junie-provider`; it reuses whatever
@@ -103,7 +103,7 @@ tool names), so Claude Code keeps its own copies in `~/.claude/agents/`.
 
 The token is read from a `0600` file (never inherited through the child
 environment), the parent session does not get Playwright tools, and browser
-agents are still spawned with the normal `hc_subagent` tools. See
+agents are still spawned with `interactive_subagent` (`hc_subagent` on older installs). See
 [`extensions/pi-browser-subagents/README.md`](extensions/pi-browser-subagents/README.md)
 for the agent layout, token setup, browser options, and memory tools.
 
@@ -203,6 +203,9 @@ pi -e ./extensions/pi-browser-subagents
 - pi does not install dependencies for local extensions. Extensions must have
   their runtime `dependencies` present in the extension directory (`npm
   install` there, or keep them host-provided as `peerDependencies`).
-- `pi-hc-subagents` needs a reachable herdr-core socket. Inside an `hc` terminal
-  it uses `HC_TERMINAL_*` automatically; outside, set `hc.socketPath` in
-  `~/.pi/agent/hc-subagents.json` or `PI_HC_SUBAGENTS_SOCKET`.
+- [`pi-interactive-subagents`](extensions/pi-interactive-subagents) uses the built-in
+  `herdr-core` backend and needs a reachable socket. Inside an `hc` terminal
+  it uses `HC_TERMINAL_*` automatically; outside, set `herdrCore.socketPath` in
+  `~/.pi/agent/interactive-subagents.json` or `PI_INTERACTIVE_SUBAGENTS_SOCKET`.
+  After upgrading, run `./setup.sh` to update the install symlinks, then open a new Pi
+  session when your running subagents are done.

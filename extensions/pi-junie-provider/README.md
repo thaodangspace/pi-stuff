@@ -145,8 +145,8 @@ rules to system level helped, but the mode is still a coin flip: measured ~1 of
 
 - There is no tool named `browser`. A skill is prose, not a function; a request
   like "open this URL" only works if a real tool can serve it. With native tools
-  the model picks `hc_subagent` or `bash` on its own; with the prompt protocol
-  it usually answers that it has no such tool.
+  the model picks `interactive_subagent` (`hc_subagent` on older installs) or
+  `bash` on its own; with the prompt protocol it usually answers that it has no such tool.
 - Junie injects its own `PROJECT STRUCTURE` listing of the working directory in
   both modes, so a model that answers path questions from it is answering from a
   stale snapshot; the preambles tell it not to.
