@@ -27,12 +27,12 @@ async function writeAgent(
 
 function envFor(agentFile: string, overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return {
-    PI_HC_SUBAGENT: "1",
-    PI_HC_AGENT: "reddit",
-    PI_HC_AGENT_FILE: agentFile,
-    PI_HC_CHILD_ID: CHILD_ID,
-    PI_HC_RUN_ID: "20261204T000000Z-abcdef",
-    PI_HC_RUN_DIR: "/tmp/hc-runs/20261204T000000Z-abcdef",
+    PI_INTERACTIVE_SUBAGENT: "1",
+    PI_INTERACTIVE_SUBAGENT_AGENT: "reddit",
+    PI_INTERACTIVE_SUBAGENT_AGENT_FILE: agentFile,
+    PI_INTERACTIVE_SUBAGENT_CHILD_ID: CHILD_ID,
+    PI_INTERACTIVE_SUBAGENT_RUN_ID: "20261204T000000Z-abcdef",
+    PI_INTERACTIVE_SUBAGENT_RUN_DIR: "/tmp/ia-runs/20261204T000000Z-abcdef",
     ...overrides,
   };
 }
@@ -69,12 +69,24 @@ test("loads browser config, token, memory, and per-run session name", async () =
     assert.ok(loaded.browser);
     assert.equal(loaded.browser.token, "token-value");
     assert.equal(loaded.browser.error, null);
-    assert.equal(loaded.browser.sessionName, "pi-hc-reddit-11111111");
+    assert.equal(loaded.browser.sessionName, "pi-ia-reddit-11111111");
     assert.equal(loaded.browser.profileDirName, "Profile 1");
     assert.deepEqual(loaded.browser.allowedOrigins, ["https://*.reddit.com"]);
-    assert.equal(loaded.browser.outputDir, "/tmp/hc-runs/20261204T000000Z-abcdef/browser");
+    assert.equal(loaded.browser.outputDir, "/tmp/ia-runs/20261204T000000Z-abcdef/browser");
     assert.equal(loaded.browser.closeOnSettle, true);
-    assert.equal(loaded.browser.controlDir, "/tmp/hc-runs/20261204T000000Z-abcdef/browser-control");
+    assert.equal(loaded.browser.controlDir, "/tmp/ia-runs/20261204T000000Z-abcdef/browser-control");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("older parents can still supply the legacy child markers", async () => {
+  const root = await scratch();
+  try {
+    const { agentFile } = await writeAgent(root, BROWSER_AGENT);
+    const env = { PI_HC_SUBAGENT: "1", PI_HC_AGENT_FILE: agentFile, PI_HC_RUN_DIR: root };
+    assert.equal(loadAgentConfig({ env })?.browser?.controlDir, path.join(root, "browser-control"));
+    assert.equal(loadAgentConfig({ env: { ...env, PI_INTERACTIVE_SUBAGENT: "0" } }), null);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -114,14 +126,14 @@ test("the parent session and agents without browser/memory do nothing", async ()
   const root = await scratch();
   try {
     const { agentFile } = await writeAgent(root, BROWSER_AGENT);
-    assert.equal(loadAgentConfig({ env: envFor(agentFile, { PI_HC_SUBAGENT: undefined }) }), null);
+    assert.equal(loadAgentConfig({ env: envFor(agentFile, { PI_INTERACTIVE_SUBAGENT: undefined }) }), null);
 
     const plain = await writeAgent(
       root,
       `---\nname: plain\ndescription: plain agent\n---\n\nDo plain work.\n`,
       { name: "plain" },
     );
-    assert.equal(loadAgentConfig({ env: envFor(plain.agentFile, { PI_HC_AGENT: "plain" }) }), null);
+    assert.equal(loadAgentConfig({ env: envFor(plain.agentFile, { PI_INTERACTIVE_SUBAGENT_AGENT: "plain" }) }), null);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

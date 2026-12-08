@@ -90,7 +90,7 @@ install_skills() {
   done
 }
 
-# hc-subagents user agents: ~/.pi/agent/agents/<name>.md
+# pi-interactive-subagents user agents: ~/.pi/agent/agents/<name>.md
 install_agent() {
   local file="$1"
   local name
@@ -160,13 +160,22 @@ install_agents() {
 # are never replaced.
 link_extensions() {
   local source_dir="$ROOT_DIR/extensions"
-  local entry name target
+  local entry name target legacy="$PI_EXTENSIONS_DIR/pi-hc-subagents"
 
   [[ -d "$source_dir" ]] || return 0
+
+  # Drop only the old link created for this checkout. User-owned installs are untouched.
+  if [[ -f "$source_dir/pi-interactive-subagents/package.json" && -L "$legacy" ]]; then
+    case "$(readlink "$legacy")" in
+      "$source_dir/pi-hc-subagents"|"$source_dir/pi-interactive-subagents") rm "$legacy" ;;
+    esac
+  fi
 
   for entry in "$source_dir"/*; do
     [[ -e "$entry" ]] || continue
     name="$(basename "$entry")"
+    # An optional local forwarding symlink keeps old absolute paths valid; don't install it twice.
+    if [[ "$name" == pi-hc-subagents && -L "$entry" ]]; then continue; fi
     target="$PI_EXTENSIONS_DIR/$name"
 
     if [[ -e "$target" && ! -L "$target" ]]; then
@@ -275,6 +284,10 @@ const kept = current.filter((entry) => {
     if (staleRoots.some((root) => isUnder(relative, root))) return false;
   }
   const name = nameOfSource(source);
+  if (extensionNames.has("@thaodangspace/pi-interactive-subagents")) {
+    const oldGit = typeof source === "string" && /(?:^|[/:])github\.com[/:]thaodangspace\/pi-hc-subagents(?:\.git)?(?:@[^\s]+)?$/.test(source);
+    if (name === "@thaodangspace/pi-hc-subagents" || oldGit) return false;
+  }
   return !(name && (extensionNames.has(name) || newNpmNames.has(name)));
 });
 
@@ -296,9 +309,9 @@ check_environment() {
   if ! command -v pi >/dev/null 2>&1; then
     warn "pi is not on PATH; install it, then re-run this script"
   fi
-  # pi-hc-subagents needs a herdr-core endpoint at runtime.
-  if [[ -f "$ROOT_DIR/extensions/pi-hc-subagents/package.json" ]] && ! command -v hc >/dev/null 2>&1; then
-    warn "hc (herdr-core) is not on PATH; pi-hc-subagents needs it to spawn subagents"
+  # The built-in herdr-core backend needs a reachable core at runtime.
+  if [[ -f "$ROOT_DIR/extensions/pi-interactive-subagents/package.json" ]] && ! command -v hc >/dev/null 2>&1; then
+    warn "hc (herdr-core) is not on PATH; pi-interactive-subagents uses it to spawn subagents"
   fi
 }
 

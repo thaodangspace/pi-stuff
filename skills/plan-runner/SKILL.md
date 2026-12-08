@@ -29,7 +29,7 @@ This file uses the operations below. The concrete tool calls differ per harness,
 reference before the first spawn (it also names the reviewer for the final review):
 
 - you have the `Agent` tool → `references/claude-code.md`
-- you have the `hc_subagent` tool → `references/pi.md`
+- you have the `interactive_subagent` tool (or legacy `hc_subagent`) → `references/pi.md`
 - neither → stop and tell the user this skill needs subagents. Run the plan inline (same preflight,
   gates, and one commit per phase, but you write the code) only if the user asks for that.
 

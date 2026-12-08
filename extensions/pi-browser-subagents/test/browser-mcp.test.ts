@@ -13,7 +13,7 @@ function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
     error: null,
     profileDirName: "Profile 1",
     chromeUserDataDir: null,
-    sessionName: "pi-hc-reddit-abcd1234",
+    sessionName: "pi-ia-reddit-abcd1234",
     sessionColor: "orange",
     background: true,
     resumeSession: false,
@@ -107,7 +107,9 @@ test("a pinned chromeUserDataDir goes through the proxy without closeOnSettle", 
   assert.equal(server.config.env.PI_BROWSER_CHROME_USER_DATA_DIR, "/Users/example/ChromePlaywright");
   assert.equal(server.config.env.PI_BROWSER_CHROME_PROFILE_DIR, "Profile 1");
   assert.equal(server.config.env.PI_BROWSER_CONTROL_FILE, undefined);
-  assert.ok(JSON.parse(server.config.env.PI_BROWSER_MCP_TARGET).args.includes("--extension"));
+  const target = server.config.env.PI_BROWSER_MCP_TARGET;
+  assert.ok(target);
+  assert.ok(JSON.parse(target).args.includes("--extension"));
 });
 
 test("no chrome environment without chromeUserDataDir", () => {
