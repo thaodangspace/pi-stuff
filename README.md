@@ -2,7 +2,7 @@
 
 Personal pi setup: skills and the pi extensions I use daily
 (`pi-interactive-subagents`, `pi-browser-subagents`, `pi-junie-provider`,
-`pi-commandcode-provider`). One script bootstraps a fresh machine or VM.
+`pi-codex-pool`, `pi-commandcode-provider`). One script bootstraps a fresh machine or VM.
 
 ## What it installs
 
@@ -42,6 +42,26 @@ the cache-hit share (`CH`) of the latest prompt. `setup.sh`
 symlinks it to `~/.pi/agent/extensions/pi-statusbar`, so edits are live after
 `/reload`. See
 [`extensions/pi-statusbar/README.md`](extensions/pi-statusbar/README.md).
+
+## Codex account pool
+
+`extensions/pi-codex-pool` replaces the built-in `openai-codex` provider so
+several ChatGPT logins share one provider: the account is resolved from a pool
+per request (sticky active, then least-recently-used), a usage/rate limit fails
+over to the next account inside the same request, and a prompt is re-sent on a
+fresh account when the failure escapes mid-stream. Commands:
+`/codex list|add|use|next|remove|auto|resend|refresh|reset`.
+
+```text
+codex work@corp.com (team) · 3 acct        # footer, ⏳ while an account is limited
+```
+
+The pool is keyed on `chatgpt_account_user_id` (not `chatgpt_account_id`, which
+two logins of the same team workspace share) and lives outside this repo at
+`~/.pi/agent/codex-pool.json` (mode 0600, contains access/refresh tokens). The
+first run imports an existing `openai-codex` credential from `auth.json` into the
+pool. See
+[`extensions/pi-codex-pool/README.md`](extensions/pi-codex-pool/README.md).
 
 ## Requirements
 
