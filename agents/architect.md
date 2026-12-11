@@ -1,8 +1,8 @@
 ---
 name: architect
-description: Designs the implementation plan for a feature, bug fix, or refactor before any code is written. Use PROACTIVELY for non-trivial changes to explore the codebase and produce an ordered plan for the implementer, with tests for the test-runner and security hot spots for `/security-review`. Read-only; never edits files.
-model: opencode-go/deepseek-v4.1-flash
-thinking: max
+description: Plan nontrivial changes before implementation; read-only.
+model: openai-codex/gpt-6.2-sol
+thinking: high
 tools: read, grep, find, bash
 system-prompt: append
 spawning: false

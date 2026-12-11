@@ -103,6 +103,32 @@ or the decision to hand it back to the user. No page content.
 
 ## 2026-12-04T08:41:02.368Z · run 20261204T084032Z-a7978b
 
+## 2026-12-07T11:05Z · VM Chrome is logged out of Threads
+
+- where: https://www.threads.com/ and `?feed=following` in the `browser` VM
+- symptom: `a[href^"/login"]` present (2×), no left nav, "Continue with Instagram"
+  CTA, feed is the logged-out teaser (5–6 posts) in a Japanese/German locale
+- consequence: the user's own "For you" feed is unreadable; a teaser read is not
+  the same result — do not present it as the user's feed
+- fix: human signs in to Threads/Instagram in the VM's Chrome over VNC
+  (`ansible/browser/browser.sh open`), then reload `/`
+
+## 2026-12-07T11:05Z · Browser tools missing in every child (env markers)
+
+- where: any agent with `browser:` in frontmatter (threads, reddit, x, browser-vm)
+- symptom: child system prompt has no `## Browser` section, no `mcp__browser__*`
+  tools, no `agent_memory_*`; the model reports `blocked` with no page visited
+- cause: `pi-browser-subagents` reads `PI_HC_AGENT_FILE` / `PI_HC_RUN_DIR`, but
+  `pi-hc-subagents` 0.5.0 never exports them (markers are only `PI_HC_SUBAGENT`,
+  `_RUN_ID`, `_CHILD_ID`, `_PARENT_SESSION`, `_PIPE`, `_ALLOWED_COMMANDS`), so
+  `loadAgentConfig()` returns null and Playwright MCP is never registered
+- workaround: drive the MCP server by hand — send `initialize` +
+  `tools/call browser_navigate|browser_evaluate` over `/Users/dt/.local/bin/pw-mcp-browser`
+- real fix: export `PI_HC_AGENT_FILE` (`agent.filePath`), `PI_HC_AGENT`
+  (`agent.name`) and `PI_HC_RUN_DIR` (`paths.runDir`) in
+  `extensions/pi-interactive-subagents/src/child/child-command.ts` spawn markers.
+  The current extension exports the renamed `PI_INTERACTIVE_SUBAGENT_*` markers.
+
 ## 2026-12-04T08:41Z · run 20261204T084032Z-a7978b — session lapsed again
 
 - `/` shows `a[href^="/login"]`, "Continue with Instagram" CTA, no left nav, but

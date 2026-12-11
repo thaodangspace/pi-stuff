@@ -1,15 +1,16 @@
 ---
 name: browser
-description: Delegate web browsing that needs the user's real browser to a pi-hc browser subagent. Use when a task requires an already-logged-in site, a rendered/JS-heavy page, clicking, filling forms, visual checks, downloads, anti-bot pages, or the user's Chrome profile. Prefer this over curl, webfetch, or web search for authenticated or interactive pages; use curl/web search for static docs, public APIs, and quick text facts.
+description: Delegate web browsing that needs the user's real browser to an interactive pi browser subagent. Use when a task requires an already-logged-in site, a rendered/JS-heavy page, clicking, filling forms, visual checks, downloads, anti-bot pages, or the user's Chrome profile. Prefer this over curl, webfetch, or web search for authenticated or interactive pages; use curl/web search for static docs, public APIs, and quick text facts.
 argument-hint: "[url or browsing task]"
-compatibility: pi with pi-hc-subagents and a configured pi-browser-subagents agent
+compatibility: pi with pi-interactive-subagents and a configured pi-browser-subagents agent
 ---
 
 # Browser delegation
 
-This skill is for pi with `pi-hc-subagents` and a configured `pi-browser-subagents` agent. If you do
-not have the `hc_subagent` tool, do not follow the delegation steps here; use the harness's own
-browser/subagent tool or tell the user this skill needs pi-hc-subagents.
+This skill is for pi with `pi-interactive-subagents` and a configured `pi-browser-subagents` agent. Use
+`interactive_subagent` and `interactive_subagent_control`, or `hc_subagent` and
+`hc_subagent_control` on older installs. If neither pair is available, use the harness's own
+browser/subagent tool or tell the user this skill needs pi-interactive-subagents.
 
 The main agent is the orchestrator. It does not drive Chrome itself. It delegates web work to a
 browser subagent running in a child pi session with Playwright MCP attached to the user's real
@@ -36,7 +37,7 @@ using curl and switch to a browser subagent.
 
 ## Find the browser agent
 
-Look at the `<hc-subagents-agents>` catalog (or the available agent list) for an agent whose
+Look at the `<interactive-subagents-agents>` catalog (or the available agent list) for an agent whose
 description mentions browser, Chrome, Playwright, or a specific site.
 
 - The pi-stuff examples are `reddit`, `x` (X.com/Twitter), `threads` (Threads /
@@ -90,7 +91,8 @@ Parallel independent sites:
 ```
 
 The child keeps its tab and session. For a follow-up on the same tab, use
-`hc_subagent_control` with `action: "send"`, the child `id`, and `message`. Do not start a new child
+`interactive_subagent_control` (or the legacy equivalent) with `action: "send"`, the child `id`,
+and `message`. Do not start a new child
 just to say "click the next page".
 
 ## Write the task like a brief

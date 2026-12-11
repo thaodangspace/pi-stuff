@@ -1,6 +1,6 @@
 ---
 name: browser-vm
-description: Browse the web in the disposable real Chrome that runs inside the "browser" OrbStack machine (Playwright MCP extension mode; a human can take over over the tailnet to solve a captcha).
+description: Use VM Chrome for interactive sites without a dedicated agent; supports human takeover.
 tools:
   - read
   - grep

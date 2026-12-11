@@ -1,6 +1,6 @@
 ---
 name: test-runner
-description: Runs the project's test suite (narrow first, then full), diagnoses failures as code bug vs test bug vs environment, and writes missing tests when asked. Use PROACTIVELY after the implementer finishes a change, or whenever tests need to be run or added. Never edits production code.
+description: Run tests, diagnose failures, and add requested tests; never edit production code.
 model: commandcode/deepseek/deepseek-v4.1-flash
 tools: read, edit, write, grep, find, bash
 system-prompt: append

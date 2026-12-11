@@ -43,15 +43,15 @@ Research Reddit.
 
 test("parent sessions are a no-op", async () => {
   const { pi, servers, tools } = fakePi();
-  const previous = process.env.PI_HC_SUBAGENT;
-  delete process.env.PI_HC_SUBAGENT;
+  const previous = process.env.PI_INTERACTIVE_SUBAGENT;
+  process.env.PI_INTERACTIVE_SUBAGENT = "0";
   try {
     extension(pi);
     assert.equal(servers.size, 0);
     assert.equal(tools.size, 0);
   } finally {
-    if (previous === undefined) delete process.env.PI_HC_SUBAGENT;
-    else process.env.PI_HC_SUBAGENT = previous;
+    if (previous === undefined) delete process.env.PI_INTERACTIVE_SUBAGENT;
+    else process.env.PI_INTERACTIVE_SUBAGENT = previous;
   }
 });
 
@@ -65,12 +65,12 @@ test("a browser child registers the MCP server, memory tools, and prompt", async
   await writeFile(path.join(agentDir, "memory", "index.md"), "# Curated\n\n- accounts.md");
 
   const previous = { ...process.env };
-  process.env.PI_HC_SUBAGENT = "1";
-  process.env.PI_HC_AGENT = "reddit";
-  process.env.PI_HC_AGENT_FILE = path.join(agentDir, "index.md");
-  process.env.PI_HC_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_HC_RUN_ID = "run-1";
-  process.env.PI_HC_RUN_DIR = path.join(root, "run");
+  process.env.PI_INTERACTIVE_SUBAGENT = "1";
+  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
+  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = path.join(agentDir, "index.md");
+  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
+  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
+  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = path.join(root, "run");
 
   try {
     const { pi, servers, tools, handlers } = fakePi();

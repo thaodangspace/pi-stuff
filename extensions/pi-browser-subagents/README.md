@@ -1,6 +1,6 @@
 # pi-browser-subagents
 
-Browser and persistent-memory capability for [`pi-hc-subagents`](../pi-hc-subagents).
+Browser and persistent-memory capability for [`pi-interactive-subagents`](../pi-interactive-subagents).
 
 A delegated pi child can drive the user's **real Chrome profile** through the
 [Playwright MCP browser extension](https://playwright.dev/mcp/configuration/browser-extension),
@@ -18,7 +18,7 @@ This is a user agent, so the main session can use it from any project without
 project trust or the project-agent confirmation prompt.
 
 The parent session does not get Playwright tools and never sees the Chrome
-token. It delegates to the browser agent through the normal `hc_subagent` tools.
+token. It delegates to the browser agent through `interactive_subagent` (`hc_subagent` on older installs).
 
 The pi-stuff `browser` skill (`skills/browser/SKILL.md`) is the routing layer:
 it tells the main agent when to use a browser agent instead of `curl`, webfetch,
@@ -27,8 +27,9 @@ or web search, and how to brief and follow up with the child.
 ## Requirements
 
 - pi with MCP support (`pi.registerMcpServer`); tested with pi 1.8.
-- `pi-hc-subagents` with directory-agent support and the
-  `PI_HC_AGENT_FILE` / `PI_HC_RUN_DIR` child markers.
+- `pi-interactive-subagents` with directory-agent support and the
+  `PI_INTERACTIVE_SUBAGENT_AGENT_FILE` / `PI_INTERACTIVE_SUBAGENT_RUN_DIR` child markers.
+  The older `PI_HC_*` child markers are also accepted.
 - Chrome or Edge running with the Playwright extension installed.
 - The token from that profile's extension UI, stored in a `0600` file.
 - Node.js >= 22 and `npx` (or a pinned global `playwright-mcp` binary).
@@ -55,7 +56,7 @@ ln -sfn "$PWD/extensions/pi-browser-subagents" \
 ```
 
 The extension loads in every pi process but only activates in a
-`pi-hc-subagents` child (`PI_HC_SUBAGENT=1`) whose agent definition opts in with
+`pi-interactive-subagents` child (`PI_INTERACTIVE_SUBAGENT=1`) whose agent definition opts in with
 `browser:` or `memory:`.
 
 ## Token setup
@@ -193,14 +194,14 @@ result with the [init-context bench](#bench-init-context).
 |---|---|---|
 | `tokenFile` | required | `0600` file containing `PLAYWRIGHT_MCP_EXTENSION_TOKEN` |
 | `profileDirName` | extension default | Chrome profile directory, e.g. `"Profile 1"` |
-| `sessionName` | `pi-hc-<agent>-<child>` | Playwright extension tab-group name |
+| `sessionName` | `pi-ia-<agent>-<child>` | Playwright extension tab-group name |
 | `sessionColor` | extension choice | `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange` |
 | `background` | `true` | Keep Chrome behind the terminal |
 | `resumeSession` | `false` | Reuse a free tab group with the same stable name (the flag exists in newer `@playwright/mcp` only; 0.0.86 rejects it) |
 | `allowedOrigins` | none | Semicolon-separated origin guardrail passed to Playwright MCP |
 | `blockedOrigins` | none | Origins to block before the allowlist is evaluated |
 | `outputSubdir` | `browser` | Screenshot/PDF output under the run directory |
-| `closeOnSettle` | `true` | Close the Chrome tabs opened by the run when the turn settles (needs `PI_HC_RUN_DIR`) |
+| `closeOnSettle` | `true` | Close the Chrome tabs opened by the run when the turn settles (needs `PI_INTERACTIVE_SUBAGENT_RUN_DIR`) |
 | `serverName` | `browser` | MCP server name; tools are `mcp__<name>__*`. Change it if `browser` collides |
 | `command` | `npx` | MCP server executable; pin a global binary if you prefer |
 | `args` | `["-y", "@playwright/mcp@latest"]` | Base MCP server arguments |
@@ -223,7 +224,7 @@ after run unless the agent closes them while its session is still live.
 With `closeOnSettle` (default) the registered server is reached through
 [`src/mcp-proxy.mjs`](src/mcp-proxy.mjs). The proxy forwards every JSON-RPC
 frame untouched and, when the extension writes a request into
-`$PI_HC_RUN_DIR/browser-control/`, injects the one sequence that works:
+`$PI_INTERACTIVE_SUBAGENT_RUN_DIR/browser-control/`, injects the one sequence that works:
 
 ```text
 tools/call browser_tabs {"action":"close","index":0}   (repeated until "No open tabs")
@@ -299,7 +300,7 @@ between browser delegation and `curl`/web search. The short version:
   `~/.pi/agent/agents/<name>/index.md`; it needs no `agentScope`, project trust,
   or confirmation. Project agents under `.pi/agents/<name>/index.md` still work
   when you pass `agentScope: "project"` or `"both"` and approve them.
-- Use `tasks` for parallel browser work and `hc_subagent_control send` to
+- Use `tasks` for parallel browser work and `interactive_subagent_control send` (legacy `hc_subagent_control send`) to
   follow up with a live browser child.
 - The main agent keeps a compact handoff; browser snapshots stay in the child.
 

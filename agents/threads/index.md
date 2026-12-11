@@ -1,6 +1,6 @@
 ---
 name: threads
-description: Browse and collect information from Threads (Meta, threads.com) through the Chrome that runs inside the `browser` VM, and keep reusable automation notes in this agent's memory. Use for "what is Threads saying about ...", topic/tag research, reading a post and its replies, checking an account's recent posts, sentiment and community takes, product launches, or verifying a claim seen on Threads. Not for posting, replying, liking, reposting, or DMs unless explicitly asked.
+description: Research Threads posts and replies in VM Chrome; no engagement unless explicitly requested.
 model: junie/junie-lite
 thinking: high
 tools:

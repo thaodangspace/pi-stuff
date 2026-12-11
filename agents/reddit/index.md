@@ -1,6 +1,6 @@
 ---
 name: reddit
-description: Research Reddit through the Chrome that runs inside the `browser` VM and keep reusable notes in this agent's memory.
+description: Research Reddit discussions and community opinions in VM Chrome.
 model: junie/junie-lite
 thinking: high
 tools:

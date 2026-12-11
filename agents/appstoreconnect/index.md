@@ -1,6 +1,6 @@
 ---
 name: appstoreconnect
-description: Operate App Store Connect through the Chrome that runs inside the `browser` VM. Use to open appstoreconnect.apple.com, inspect apps/versions/builds/TestFlight/reviews/sales, edit app metadata and localizations, manage TestFlight groups and testers, reply to reviews, and check agreements or team access. Destructive or public actions (delete, submit for review, release, price/banking/tax changes, user removal) only when the task explicitly asks for that exact action.
+description: Manage App Store Connect builds, metadata, and reviews; public or destructive actions require an explicit request.
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
 tools:

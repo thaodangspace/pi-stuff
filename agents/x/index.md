@@ -1,6 +1,6 @@
 ---
 name: x
-description: Scout X.com (Twitter) for news, chatter, and expert takes through the Chrome that runs inside the `browser` VM, and keep reusable notes in this agent's memory. Use for "what is X saying about ...", trending topics, KOL/expert threads, product launches, incident chatter, or verifying a claim on X. Not for posting, replying, or DMs unless explicitly asked.
+description: Research X news and expert threads in VM Chrome; no posting or DMs unless explicitly requested.
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
 tools:

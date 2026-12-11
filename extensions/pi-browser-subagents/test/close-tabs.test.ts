@@ -104,7 +104,16 @@ test("no proxy answers -> bounded timeout, no leftover request", async () => {
 });
 
 test("an unwritable control path is reported, not thrown", async () => {
-  const result = await requestTabClose({ controlFile: "/proc/definitely-not-writable/close.request", timeoutMs: 100, pollMs: 25 });
-  assert.equal(result.ok, false);
-  assert.match(result.detail, /cannot write the close request/);
+  const dir = await scratch();
+  try {
+    const notADirectory = path.join(dir, "file");
+    await writeFile(notADirectory, "");
+    const result = await requestTabClose({
+      controlFile: path.join(notADirectory, "close.request"), timeoutMs: 100, pollMs: 25,
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /cannot write the close request/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

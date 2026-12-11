@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Writes the code for a given plan or clearly-scoped task, following the repo's conventions with minimal, focused changes. Use after the architect has produced a plan, or directly for small well-bounded tasks. Runs formatter/linter and a narrow sanity check, then hands off to test-runner.
+description: Implement a plan using repo conventions; hand off to test-runner.
 model: commandcode/deepseek/deepseek-v4.1-flash
 thinking: high
 tools: read, edit, write, grep, find, bash

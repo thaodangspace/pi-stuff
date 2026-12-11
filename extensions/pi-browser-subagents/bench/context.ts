@@ -462,11 +462,13 @@ function recentFiles(dir: string, since: number, filter: (name: string) => boole
   return files;
 }
 
-/** Parent sessions and hc child runs, labelled so the report reads per agent. */
+/** Parent sessions and interactive child runs, labelled so the report reads per agent. */
 export function discoverSamples(options: DiscoverOptions = {}, cpt = DEFAULT_CHARS_PER_TOKEN): SessionSample[] {
   const agentDir = process.env.PI_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
   const sessionsDir = options.sessionsDir ?? path.join(agentDir, "sessions");
-  const runsDir = options.runsDir ?? path.join(agentDir, "hc-subagents", "runs");
+  const runRoots = options.runsDir === undefined
+    ? [path.join(agentDir, "interactive-subagents", "runs"), path.join(agentDir, "hc-subagents", "runs")]
+    : [options.runsDir];
   const now = options.now ?? Date.now();
   const since = now - (options.days ?? DEFAULT_DAYS) * 86_400_000;
 
@@ -476,19 +478,21 @@ export function discoverSamples(options: DiscoverOptions = {}, cpt = DEFAULT_CHA
     if (sample) samples.push(sample);
   }
 
-  let runs: string[] = [];
-  try {
-    runs = readdirSync(runsDir);
-  } catch {
-    runs = [];
-  }
-  for (const run of runs) {
-    const runDir = path.join(runsDir, run);
-    const meta = asRecord(safeReadJson(path.join(runDir, "run.json"))) ?? {};
-    const label = typeof meta.agent === "string" ? meta.agent : "child";
-    for (const file of recentFiles(path.join(runDir, "sessions"), since, (name) => name.endsWith(".jsonl"))) {
-      const sample = parseSession(file, label, cpt);
-      if (sample) samples.push(sample);
+  for (const root of runRoots) {
+    let runs: string[];
+    try {
+      runs = readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const run of runs) {
+      const runDir = path.join(root, run);
+      const meta = asRecord(safeReadJson(path.join(runDir, "run.json"))) ?? {};
+      const label = typeof meta.agent === "string" ? meta.agent : "child";
+      for (const file of recentFiles(path.join(runDir, "sessions"), since, (name) => name.endsWith(".jsonl"))) {
+        const sample = parseSession(file, label, cpt);
+        if (sample) samples.push(sample);
+      }
     }
   }
   return samples;
@@ -752,7 +756,7 @@ Options
   --limit <n>             rows in --tools (default 40)
   --chars-per-token <n>   estimator divisor (default ${DEFAULT_CHARS_PER_TOKEN})
   --sessions <dir>        parent session dir (default ~/.pi/agent/sessions)
-  --runs <dir>            hc run dir (default ~/.pi/agent/hc-subagents/runs)
+  --runs <dir>            child run directory (default: interactive-subagents/runs and legacy hc-subagents/runs under the agent dir)
   --json                  raw output
   --save <file>           write a snapshot
   --baseline <file>       diff against a snapshot

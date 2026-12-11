@@ -58,9 +58,48 @@ initialize_submodules() {
     git_args+=(-c url."https://github.com/".insteadOf="git@github.com:")
   fi
 
-  if ! git -C "$ROOT_DIR" "${git_args[@]}" submodule update --init --recursive; then
+  if ! git -C "$ROOT_DIR" ${git_args[@]+"${git_args[@]}"} submodule update --init --recursive; then
     warn "submodule update failed (missing SSH access?); continuing with local checkouts"
   fi
+
+  # PI_STUFF_SUBMODULES_LATEST=1 moves every submodule to the tip of its
+  # tracked branch instead of the commit pinned in this repository. The pin
+  # stays the default so a checkout is reproducible; tracking latest leaves the
+  # superproject dirty ("new commits"), on purpose.
+  if [[ "${PI_STUFF_SUBMODULES_LATEST:-0}" == "1" ]]; then
+    update_submodules_to_latest ${git_args[@]+"${git_args[@]}"}
+  fi
+}
+
+# Move each submodule onto the newest commit of its remote branch (origin/main
+# unless .gitmodules sets `branch` for it). `checkout -f` is deliberate: a stale
+# branch or a local scratch checkout must not block the update, so uncommitted
+# changes inside the submodule are discarded.
+update_submodules_to_latest() {
+  local path branch
+
+  while read -r path; do
+    [[ -n "$path" ]] || continue
+
+    if [[ ! -d "$ROOT_DIR/$path/.git" && ! -f "$ROOT_DIR/$path/.git" ]]; then
+      warn "skipping $path (submodule not initialized)"
+      continue
+    fi
+
+    branch="$(git -C "$ROOT_DIR" config -f .gitmodules --get "submodule.$path.branch" 2>/dev/null || true)"
+    branch="${branch:-main}"
+
+    if ! git -C "$ROOT_DIR/$path" "$@" fetch --quiet origin "$branch"; then
+      warn "cannot fetch origin/$branch for $path; keeping the pinned commit"
+      continue
+    fi
+    if ! git -C "$ROOT_DIR/$path" checkout -f -B "$branch" "origin/$branch" >/dev/null 2>&1; then
+      warn "cannot move $path to origin/$branch; keeping the pinned commit"
+      continue
+    fi
+
+    info "Submodule on latest $branch: $path ($(git -C "$ROOT_DIR/$path" rev-parse --short HEAD))"
+  done < <(git -C "$ROOT_DIR" config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}')
 }
 
 install_skill() {
@@ -98,9 +137,9 @@ install_skills() {
   done
 }
 
-# hc-subagents user agents: ~/.pi/agent/agents/<name>.md
+# pi-interactive-subagents user agents: ~/.pi/agent/agents/<name>.md
 #
-# hc-subagents accepts a symlinked <name>.md (it reads through the link), so
+# pi-interactive-subagents accepts a symlinked <name>.md (it reads through the link), so
 # the definition stays in this repository and is never duplicated.
 install_agent() {
   local file="$1"
@@ -124,7 +163,7 @@ install_agent() {
 
 # Directory-defined agent: ~/.pi/agent/agents/<name>/index.md
 #
-# hc-subagents discovers directory agents with a plain directory entry
+# pi-interactive-subagents discovers directory agents with a plain directory entry
 # (`Dirent.isDirectory()` on readdir), which a symlinked directory would fail,
 # so the <name>/ directory itself stays real while each member (index.md,
 # memory/, ...) is symlinked to this repository. Runtime memory notes therefore
@@ -192,13 +231,22 @@ install_agents() {
 # are never replaced.
 link_extensions() {
   local source_dir="$ROOT_DIR/extensions"
-  local entry name target
+  local entry name target legacy="$PI_EXTENSIONS_DIR/pi-hc-subagents"
 
   [[ -d "$source_dir" ]] || return 0
+
+  # Drop only the old link created for this checkout. User-owned installs are untouched.
+  if [[ -f "$source_dir/pi-interactive-subagents/package.json" && -L "$legacy" ]]; then
+    case "$(readlink "$legacy")" in
+      "$source_dir/pi-hc-subagents"|"$source_dir/pi-interactive-subagents") rm "$legacy" ;;
+    esac
+  fi
 
   for entry in "$source_dir"/*; do
     [[ -e "$entry" ]] || continue
     name="$(basename "$entry")"
+    # An optional local forwarding symlink keeps old absolute paths valid; don't install it twice.
+    if [[ "$name" == pi-hc-subagents && -L "$entry" ]]; then continue; fi
     target="$PI_EXTENSIONS_DIR/$name"
 
     if [[ -e "$target" && ! -L "$target" ]]; then
@@ -307,6 +355,10 @@ const kept = current.filter((entry) => {
     if (staleRoots.some((root) => isUnder(relative, root))) return false;
   }
   const name = nameOfSource(source);
+  if (extensionNames.has("@thaodangspace/pi-interactive-subagents")) {
+    const oldGit = typeof source === "string" && /(?:^|[/:])github\.com[/:]thaodangspace\/pi-hc-subagents(?:\.git)?(?:@[^\s]+)?$/.test(source);
+    if (name === "@thaodangspace/pi-hc-subagents" || oldGit) return false;
+  }
   return !(name && (extensionNames.has(name) || newNpmNames.has(name)));
 });
 
@@ -328,9 +380,9 @@ check_environment() {
   if ! command -v pi >/dev/null 2>&1; then
     warn "pi is not on PATH; install it, then re-run this script"
   fi
-  # pi-hc-subagents needs a herdr-core endpoint at runtime.
-  if [[ -f "$ROOT_DIR/extensions/pi-hc-subagents/package.json" ]] && ! command -v hc >/dev/null 2>&1; then
-    warn "hc (herdr-core) is not on PATH; pi-hc-subagents needs it to spawn subagents"
+  # The built-in herdr-core backend needs a reachable core at runtime.
+  if [[ -f "$ROOT_DIR/extensions/pi-interactive-subagents/package.json" ]] && ! command -v hc >/dev/null 2>&1; then
+    warn "hc (herdr-core) is not on PATH; pi-interactive-subagents uses it to spawn subagents"
   fi
 }
 
