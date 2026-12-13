@@ -124,7 +124,44 @@ function notify(message: string, type: "info" | "warning" | "error" = "info"): v
 	activeCtx?.ui.notify(message, type);
 }
 
-/** Keep the footer line short: one account label plus the pool size. */
+type UsageWindow = { used_percent?: number; limit_window_seconds?: number };
+const usageCache = new Map<string, { at: number; label: string }>();
+
+function usageLabel(limits?: { primary_window?: UsageWindow; secondary_window?: UsageWindow }): string {
+	const windows = [limits?.primary_window, limits?.secondary_window];
+	function percent(seconds: number, fallback: number): string {
+		const window = windows.find((entry) => entry?.limit_window_seconds === seconds)
+			?? (windows[fallback]?.limit_window_seconds == null ? windows[fallback] : undefined);
+		const used = window?.used_percent;
+		return typeof used === "number" && Number.isFinite(used) ? `${Math.round(used)}%` : "—";
+	}
+	return `5h ${percent(18000, 0)} · wk ${percent(604800, 1)}`;
+}
+
+async function refreshUsage(account: CodexAccount): Promise<void> {
+	if (account.expires <= Date.now()) return;
+	const cached = usageCache.get(account.id);
+	if (cached && Date.now() - cached.at < 60_000) return;
+	const entry = { at: Date.now(), label: cached?.label ?? usageLabel() };
+	usageCache.set(account.id, entry);
+	try {
+		const response = await fetch("https://chatgpt.com/backend-api/wham/usage", {
+			headers: {
+				Authorization: `Bearer ${account.access}`,
+				...(account.accountId ? { "ChatGPT-Account-Id": account.accountId } : {}),
+			},
+			signal: AbortSignal.timeout(5000),
+		});
+		if (!response.ok) throw new Error();
+		const data = await response.json() as { rate_limit?: { primary_window?: UsageWindow; secondary_window?: UsageWindow } };
+		entry.label = usageLabel(data.rate_limit);
+	} catch {
+		// Usage is informational; a failed lookup must not trigger account rotation.
+		entry.label = usageLabel();
+	}
+	updateStatus();
+}
+
 function updateStatus(): void {
 	if (!activeCtx) return;
 	const state = loadState();
@@ -135,7 +172,9 @@ function updateStatus(): void {
 	const active = state.accounts.find((account) => account.id === state.activeId) ?? pickAccount(state);
 	const limited = active && !isHealthy(active) ? " ⏳" : "";
 	const label = active ? accountLabel(active) : "no account";
-	activeCtx.ui.setStatus("codex-pool", `codex ${label}${limited} · ${state.accounts.length} acct`);
+	if (active) void refreshUsage(active);
+	const usage = active ? ` · ${usageCache.get(active.id)?.label ?? usageLabel()}` : "";
+	activeCtx.ui.setStatus("codex-pool", `codex ${label}${limited}${usage} · ${state.accounts.length} acct`);
 }
 
 function announceSwitch(fromId: string | undefined, toId: string | undefined, reason: string): void {
@@ -749,12 +788,14 @@ function statusLines(): string[] {
 		const cooldown = isHealthy(account, now) ? "" : ` · hết hạn mức ~${formatDuration(cooldownRemainingMs(account, now))}`;
 		const used = account.lastUsedAt ? ` · dùng ${formatDuration(now - account.lastUsedAt)} trước` : " · chưa dùng";
 		const expiry = account.expires > now ? "" : " · token cần refresh";
-		lines.push(`  ${index + 1}. ${mark} ${accountLabel(account)}${cooldown}${used}${expiry}`);
+		const usage = account.id === state.activeId ? ` · ${usageCache.get(account.id)?.label ?? usageLabel()}` : "";
+		lines.push(`  ${index + 1}. ${mark} ${accountLabel(account)}${usage}${cooldown}${used}${expiry}`);
 	});
 	return lines;
 }
 
 function printStatus(ctx: ExtensionContext): void {
+	updateStatus();
 	for (const line of statusLines()) notify(line, "info");
 }
 
