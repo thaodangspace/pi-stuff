@@ -311,6 +311,64 @@ macOS-principal and manual VNC takeover/handback remain NOT RUN / UNVERIFIED.
 See [`docs/native-rollout.md`](docs/native-rollout.md) for the redacted Phase 5
 record.
 
+### Native child extension integration (isolated tests only; runtime still blocked)
+
+`src/native/child.ts` provides the reusable typed native child integration
+(reusing the existing `createNativeChildLifecycle` from `index.ts`). It is
+**not imported by `index.ts`** and does not activate production registration;
+ordinary native runtime remains blocked before MCP/token/connection and no
+override/fallback exists. The module uses only Pi public extension APIs and
+existing session/driver primitives, with no MCP server, token, bridge, launch,
+shared-context hook or implicit permissions.
+
+- `validateNativeChildPolicy(input)` accepts only an explicit
+  `action-content` policy supported by `preflightPlaywrightDriver`; strict
+  `pre-request`/omitted enforcement and unsupported/unknown capabilities fail
+  closed before connection/session access.
+- `NATIVE_CHILD_TOOL_CAPABILITIES` maps each permitted tool to one explicit
+  capability: `browser_open -> navigate`, `browser_snapshot -> snapshot`,
+  `browser_click -> click`, `browser_type -> type`, `browser_select -> select`,
+  `browser_screenshot -> screenshot`. Back/press/scroll/wait/tabs/close and
+  unknown/unsupported operations are never registered implicitly.
+  `permittedNativeChildToolNames`, `createPermittedNativeChildToolDefinitions`
+  and `registerNativeChildTools` expose/register only that subset; tool
+  execution has a safe redacted catch-all for unexpected throws.
+- `createNativeChildSessionHandle(resources, options)` wraps activated
+  resources with idempotent bounded shutdown: verified owned cleanup at most
+  once, then detach and dispose; paused sessions preserve owned tabs (no close)
+  and still detach/dispose; repeated/concurrent shutdown never replays; errors
+  and unsafe reasons are redacted into a `NativeChildShutdownReport`.
+  Defaults: `shutdownTimeoutMs: 10000`, `detachTimeoutMs: 5000`.
+- `createNativeChildResourceDependencies({ policy, open, ... })` adapts the
+  existing `NativeChildDependencies`/lifecycle; policy validation precedes
+  `open`, and activation failures are redacted blocked results.
+- `openPlaywrightNativeChildResources(policy, { connect, ... })` connects only
+  via the caller's already-guarded callback, requires one existing persistent
+  context, and opens the existing action/content driver + `NativeSessionEngine`
+  session with one fresh owned tab; failed activation performs bounded partial
+  cleanup (close/detach/dispose) without fallback.
+- `createNativeChildExtension({ agent, policy, openResources, ... })` is a Pi
+  `ExtensionFactory`: validates policy, activates once on `session_start` via
+  `createNativeChildLifecycle`, registers only permitted tools with
+  `pi.registerTool`, leaks no raw activation/tool errors, and drains once on
+  `session_shutdown`. `createNativeChildPlaywrightExtension(...)` is the
+  convenience wiring for the real driver.
+
+Deterministic offline tests live in `test/native-child.test.ts` (including
+separate-process isolated Pi SDK sessions with temp cwd/agentDir, in-memory
+session/settings/credential managers, local faux provider driving real Pi tool
+dispatch, no normal extensions or built-in shell/file tools, and frozen
+paused/invalid/failed-init/shutdown cases). A narrow live smoke against the
+existing approved VM Chrome was executed with temporary harnesses outside the
+repo (`/tmp/pi-browser-native-child-smoke/run.mjs` +
+`child-runner.mjs`), passed navigation/snapshot/click via the isolated Pi child
+with one owned tab closed/detached and peers intact, and remains **not full
+qualification**: action/content not network isolation, no VNC/separate-principal
+evidence, all agents unqualified (`0/6`), and `npm run test:vm -- --child`
+still exits `2` blocked. See
+[`docs/native-rollout.md`](docs/native-rollout.md) for exact API fields, test
+counts, rerunnable command and redacted results.
+
 ### Rollback preparation (Phase 7 local only)
 
 Current state (2026-12-18): all six browser agents remain **unqualified**

@@ -2266,3 +2266,221 @@ performed. This narrow smoke did not exercise redirect/frame races, popups,
 history, pause/handback, disconnect during action, races during reads/screenshots
 or VNC/macOS-principal gates; all broader live gates remain blocked/pending, all
 six agents remain unqualified (`0/6`), and no activation/rollout is authorized.
+
+## Native child extension integration and narrow isolated Pi-child VM smoke (base `b457a30`; not qualification)
+
+Status: reusable local-only native child extension integration added in
+`src/native/child.ts` with deterministic offline tests in
+`test/native-child.test.ts`; ordinary runtime native registration/connection
+remains **blocked** and `index.ts`, `bench/vm.ts`, the `--child` gate, agent
+definitions, setup scripts, permissions and temp/original harnesses are
+unchanged. A narrow isolated Pi SDK child-session smoke was then executed
+against the same approved dedicated Chrome test instance on the `browser` VM
+using a temporary harness outside the repository. This is **not** live
+qualification, activation, rollout or production registration; all Phase 2-7
+live gates remain blocked/pending, separate macOS principal and manual VNC
+takeover/handback remain **NOT RUN / UNVERIFIED**, and all six agents remain
+unqualified (`0/6`).
+
+### Implemented public API fields and defaults (`src/native/child.ts`, unregistered)
+
+- `NATIVE_CHILD_DEFAULTS`: `shutdownTimeoutMs: 10_000`,
+  `detachTimeoutMs: 5_000`. Timeouts are integer-bounded
+  (`10..120000` / `10..60000`); invalid options throw redacted
+  `invalid_configuration`; there is no environment/config/flag override.
+- `NATIVE_CHILD_TOOL_CAPABILITIES`: explicit one-capability-per-tool map:
+  `browser_open -> navigate`, `browser_snapshot -> snapshot`,
+  `browser_click -> click`, `browser_type -> type`,
+  `browser_select -> select`, `browser_screenshot -> screenshot`.
+  `browser_back`, `browser_press`, `browser_scroll`, `browser_wait`,
+  `browser_tabs`, `browser_close`, evaluation/upload/download/transfer/dialog/
+  hover/popup and unknown tools are never implicitly granted or registered.
+  `NATIVE_CHILD_TOOL_NAMES` and `NativeChildToolName` expose the exact six.
+- `validateNativeChildPolicy(input)`: returns `{ok: true, policy}` only for a
+  policy accepted by `preflightPlaywrightDriver` with explicit
+  `enforcementMode: "action-content"` and supported capabilities; otherwise
+  `{ok: false, code, message}` with `invalid_configuration`,
+  `unsupported_capability` or `unsupported_enforcement`. Omitted enforcement
+  stays strict `pre-request` and is refused before any connection/session.
+- `permittedNativeChildToolNames(policyInput)`;
+  `createPermittedNativeChildToolDefinitions(session, policyInput = session.policy)`
+  intersects trusted and session action/content policies and wraps each
+  permitted tool's `execute` with a catch-all redacted
+  `unexpected_error` result so unexpected thrown errors cannot reach the model
+  raw; `registerNativeChildTools(pi, session, policyInput = session.policy)`
+  registers only that subset.
+- `NativeChildSessionResources = { session, detach?, dispose? }`.
+  `createNativeChildSessionHandle(resources, { shutdownTimeoutMs,
+  detachTimeoutMs, onCleanup? })` returns a typed handle with `session`,
+  `report` and idempotent `shutdown(reason)`. Shutdown is bounded and attempts
+  close/detach/dispose at most once (concurrent calls share one attempt);
+  paused sessions set `pausedPreserved: true`, skip owned-tab close, and still
+  detach/dispose; errors and unsafe reason strings are redacted; `onCleanup`
+  receives one frozen `NativeChildShutdownReport` with `reason`,
+  `sessionState`, `pausedPreserved`, `closeAttempted`, `closeCompleted`,
+  `cleanup` (closed/alreadyClosed/failed/lost/unclosed/unconfirmed/cancelled),
+  `detachAttempted`, `detachCompleted`, `disposeAttempted`, `disposed` and
+  `errorCodes`. Hanging/close/detach failures never replay actions.
+- `createNativeChildResourceDependencies({ policy, open(agent, normalizedPolicy),
+  shutdownTimeoutMs?, detachTimeoutMs?, onCleanup? })` builds existing
+  `NativeChildDependencies`; policy validation occurs before `open`, invalid
+  policy never calls `open`, and thrown activation failures become redacted
+  blocked activations (`native child activation failed: <safe code>` or
+  generic).
+- `openPlaywrightNativeChildResources(policy, { connect, onAudit?,
+  operationTimeoutMs?, cleanupTimeoutMs?, shutdownTimeoutMs?, detachTimeoutMs? })`:
+  validates action-content policy before calling the caller's already-guarded
+  `connect` callback; requires the existing connection to be active with
+  exactly one persistent `BrowserContext`; opens the existing
+  `openPlaywrightDriverSession` + `NativeSessionEngine` + one fresh owned tab
+  session; returns resources with bounded close/detach/dispose. Failed
+  activation performs bounded cleanup of partial session/driver/connection with
+  no launch, profile creation, fallback or raw error leakage.
+- `createNativeChildExtension({ agent, policy, openResources, shutdownTimeoutMs?,
+  detachTimeoutMs?, onCleanup?, onActivationBlocked? })`: Pi `ExtensionFactory`
+  using public `ExtensionAPI`. Policy is validated at creation; activation runs
+  once on `session_start` via the existing `createNativeChildLifecycle`; only
+  permitted tools are registered with `pi.registerTool` (direct, default
+  active) and become active in the same session. No MCP server, token, bridge,
+  normal extension discovery or built-in tool is used. Invalid/failed
+  activation registers no tools and reports only a redacted
+  `onActivationBlocked`/UI warning. Registration failure withdraws already
+  registered tools as `hidden` and shuts down. `session_shutdown` drains the
+  lifecycle once (no replay).
+- `createNativeChildPlaywrightExtension({ agent, policy, connect, onAudit?,
+  operationTimeoutMs?, cleanupTimeoutMs?, shutdownTimeoutMs?, detachTimeoutMs?,
+  onCleanup?, onActivationBlocked? })`: convenience factory wiring the above to
+  `openPlaywrightNativeChildResources`.
+- `createNativeChildExtension`, `createNativeChildResourceDependencies` and
+  `openPlaywrightNativeChildResources` are **not** imported by `index.ts`;
+  ordinary runtime remains blocked with `BLOCKED_NATIVE_CHILD_DEPENDENCIES`
+  and `createNativeChildLifecycle` unchanged in `index.ts`.
+
+### Offline verification (passed; synthetic only, not live evidence)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck
+# pass (tsc --noEmit)
+npm test
+# pass: 173 tests, 0 failures
+node --test test/native-child.test.ts test/index.test.ts
+# pass: 21 tests, 0 failures (9 native-child + 12 index)
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --child
+# exit 2: status=blocked; native runtime blocked, no registration/connection/override;
+# missing operator prerequisites listed; live child evidence pending; no external access
+cd ../.. && git diff --check
+# pass
+```
+
+New offline coverage in `test/native-child.test.ts`:
+
+- Policy/tool mapping: explicit action-content accepted; omitted enforcement and
+  explicit `pre-request` refused; unsupported/unknown capability and malformed
+  policy refused; only explicitly granted capabilities map to tools.
+- Dependencies/handle: no `open` on invalid policy; activation errors redacted;
+  concurrent/repeated shutdown closes/detaches/disposes once; paused state
+  preserves owned tabs and still detaches; throwing close/detach, timeout close
+  and unsafe shutdown reasons are bounded/redacted; failed Playwright resource
+  activation detaches owned connection once; Playwright extension helper fails
+  closed with no tool registration.
+- Separate-process isolated Pi SDK tests (one fresh Node process per scenario,
+  sanitized environment with no `PI_INTERACTIVE_SUBAGENT`/API key/token env,
+  temp `HOME`/cwd/agentDir, temp file count `0`, `SettingsManager.inMemory`,
+  `SessionManager.inMemory`, `InMemoryCredentialStore`, `ModelRuntime` with
+  `modelsPath: null`/`refreshOnCreate: false`, local `fauxProvider`; no normal
+  extensions, skills, prompts, themes, context files or built-in
+  mcp/codemode/tool_search; `noTools: "builtin"`): deterministic mock model
+  prompts drive actual Pi tool dispatch (not direct `definition.execute`):
+  `browser_open` allowed/denied, `browser_snapshot`, `browser_click`, stale-ref
+  `browser_click`, absent ungranted `browser_type`; checks active tools before
+  bind empty, after bind exactly `browser_click`/`browser_open`/`browser_snapshot`,
+  registered tools exact, no built-in tools, no raw error leak, tool-error
+  codes `policy_denied`/`stale_ref`, model calls recorded; repeated Pi
+  `session_shutdown` events drain once; paused scenario denies tool call,
+  closes zero pages, preserves paused report, detaches/disposes once; invalid
+  policy, unsupported capability and activation failure register no tools and
+  call no connection for invalid policy.
+
+### Narrow isolated Pi-child VM smoke (passed; not qualification)
+
+Temporary rerunnable harness outside the repository:
+`/tmp/pi-browser-native-child-smoke/run.mjs` (outer verified guards, fixture and
+redacted report) plus `/tmp/pi-browser-native-child-smoke/child-runner.mjs`
+(separate-process isolated Pi SDK child session). The original
+`/tmp/pi-browser-action-content-smoke/run.mjs` was not modified (preserved).
+The child runner receives VM-specific wiring on stdin, drains/discards stderr,
+prints only whitelisted structured JSON and checks config/policy/loopback origin
+shapes; the outer harness retains the prior verified guards and redaction
+checks. Command from the Mac (exact authorized target/profile/display/scope
+required; fails closed otherwise):
+
+```bash
+PI_SMOKE_APPROVED=1 \
+PI_SMOKE_TARGET=<approved-ssh-alias> \
+PI_SMOKE_PROFILE=<dedicated-test-profile> \
+PI_SMOKE_DISPLAY=:99 \
+PI_SMOKE_SCOPE=pi-browser-test-chrome.scope \
+node /tmp/pi-browser-native-child-smoke/run.mjs
+```
+
+An initial live harness execution failed only its own post-shutdown page check
+because it queried context pages after detach; the temporary child runner
+(outside the repository) was corrected to capture context page identity after
+owned session close and before detach, then rerun. No production code was
+changed for that harness fix.
+
+Preflight/guards before connecting were identical to the previous narrow VM
+smoke and all passed: host `browser`, current VM user, dedicated profile
+non-symlink/owned/`0700`, one unique profile-matched main Chrome process owned
+by current user with exact flags (dedicated user-data-dir, loopback debug
+address, ephemeral port `0`, no-first-run, no-default-browser-check,
+disable-sync, disable-background-networking, `about:blank`), display `:99`,
+dedicated transient scope active with matching description,
+`DevToolsActivePort` regular/owned/valid and matching VM-loopback
+`/json/version` WebSocket path, listener loopback-only and owned by main pid,
+Chrome major `158` >= `136`, zero SSH forwarding flags, Mac shared-loopback
+denied on IPv4/IPv6, one existing persistent context, baseline peer-page count
+`1` observed by count/identity only (no peer URL/title/content read), pristine
+synthetic loopback-only fixture.
+
+Redacted results (no endpoints, ports, page bodies, protocol data, raw
+transcripts or secrets logged):
+
+| Check | Result |
+|---|---|
+| Child guards/process | Signed harness config validated; explicit `action-content` policy with capabilities `["navigate","frames","snapshot","click"]`; single `http` loopback origin; `131072` output bound; separate Node child; `PI_INTERACTIVE_SUBAGENT` absent; no API-key/token env present |
+| Isolated Pi SDK session | Active tools before bind `0`; after bind and registered tools exactly `["browser_click","browser_open","browser_snapshot"]`; no built-in tools; `sessionPersisted=false`, `sessionFileIsNull=true`; temp files written `0`; in-memory settings/session/credentials and explicit temp cwd/agentDir; local faux provider calls `6` |
+| Allowed calls via Pi dispatch | `browser_open` -> allowed synthetic `/form` navigation passed (`formGet=1`, denied sentinel hits `0`), tool result ok; `browser_snapshot` -> ok, ref found, `394` bytes, not truncated; `browser_click` -> ok, server `clickHit=1`, `lastClickCount=1`, `submitHit=0`, no typed/select/denied hits; all three tool events non-error and expected operations |
+| Audit/redaction | Audit operations `session_open:1, navigate:1, snapshot:1, click:1, close:1`; audit error codes none; report/child output passed redaction checks (no URL/host/devtools/port/page-content/raw transcript) |
+| Owned page and peer isolation | Fresh owned page only: baseline `1` -> after activation `2` (baseline intact, fresh `1`); after owned close before detach baseline `1`, current `1`, fresh `0`, fresh page closed `true`, baseline intact, peer pages closed `0`, no orphan pages |
+| Cleanup/shutdown | One Pi `session_shutdown` event -> cleanup report count `1`, `pausedPreserved=false`, close attempted/completed `true`, cleanup `closed=1`, `unconfirmed=false`, `unclosed=0`; detach completed `true`, disposed `true`, error codes none; connection state `detached`, transport closed `true`, browser disconnected `true` |
+| Fixture/cleanup/no replay | Fixture counters unchanged after detach/300 ms settle (no action replay); fixture stopped gracefully, ports closed and process gone; post-detach main pid same, scope active, loopback-only and shared default Chrome preserved |
+
+Limitations: this is action/content enforcement, not pre-request/network
+isolation; the loopback fixture makes no external requests by design, and
+browser-generated traffic is not attested. The live narrow smoke checked
+navigation, snapshot and one click action only (no live type/select/screenshot,
+stale-ref error, redirect/frame/popup/history race, disconnect during action,
+pause/handback, reconnect or VNC/macOS-principal checks). Peer-page preservation
+was checked read-only by context page count/object identity/open state while
+connected; no peer URL, title or content was read. The isolated live child
+inherited the local `HOME` for SSH known_hosts, while its Pi session/settings/
+credentials were explicit temp/in-memory managers with no normal extensions or
+user settings; the offline child isolated `HOME` to temp. No
+activation, production registration, agent/config/launcher/permission change,
+deployment, push, commit/stage/stash/amend/branch, or original harness change
+was made; `agents/slack/index.md` preserved. `npm run test:vm -- --child` still
+refuses with exit `2`; all Phase 2-7 live qualification gates remain
+blocked/pending, manual VNC and separate principal remain NOT RUN / UNVERIFIED,
+all agents remain unqualified (`0/6`), and this narrow smoke is not full
+qualification.
+
+Remaining work: complete Phase 2-7 live gates including redirect/frame/popup/
+history/pause-handback races, disconnect/unconfirmed cleanup, peer/human
+isolation and separate-principal/VNC checks; wire child integration into
+production registration only after qualification gates and explicit approval;
+run real paired MCP/native per-agent qualification/canaries, then decide default
+switch and later legacy removal separately.
