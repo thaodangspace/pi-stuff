@@ -37,7 +37,14 @@ rehearsal while live qualification stays blocked (exit 2). No default was
 switched: all agents remain unqualified (0/6), native runtime remains blocked,
 and no agent, setup, skill, runtime, launcher/security setting, shared
 default-profile Chrome, registration, connection, deployment or push change was
-made (see the Phase 7 section at the end). No
+made (see the Phase 7 section at the end). Local Phase 3 remediation at base
+`58b077e` adds the installed Playwright per-page feasibility assessment and
+safe typed primitives (`src/native/playwright-driver.ts`,
+`test/playwright-driver.test.ts`) without implementing a `SessionDriver` or
+activation: public per-page APIs cannot satisfy the required pre-request
+enforcement without forbidden shared-context hooks, so the full driver remains
+blocked and fails closed before resource access (see the Phase 3 remediation
+section at the end). No
 tokens, credentials, page bodies, endpoints or profile file contents are
 recorded here.
 
@@ -1555,3 +1562,181 @@ cd ../.. && git diff --check
    verification.
 4. Do not change agent definitions, setup, skills, permissions, runtime
    registration, activation, deployment or push in this local-only phase.
+
+## Phase 3 remediation: Playwright per-page driver feasibility (local only; base `58b077e`)
+
+Status: local feasibility assessment and safe typed primitives only, no
+activation and no `SessionDriver` implementation. Allowed files changed:
+new `src/native/playwright-driver.ts`, new
+`test/playwright-driver.test.ts`, and this doc. No agent definition,
+`index.ts`, config, prompt, MCP, connection, policy, ownership, session,
+snapshot, tool, bench, setup, permission or installed resource was changed;
+`agents/slack/index.md` remains untouched as found. No browser, network, VM,
+SSH tunnel, Chrome, profile, token, account, permission, launch, deploy or push
+was accessed or performed. **Local synthetic tests are not browser-behavior or
+live security evidence.** Phase 2-7 live gates remain **blocked**; all live
+Phase 3 evidence remains **pending (never passed)**; separate macOS principal
+and manual VNC takeover/handback remain **NOT RUN / UNVERIFIED**; all six
+agents remain **unqualified (0/6)** with no default switch authorized.
+
+### Precise per-page API feasibility blocker
+
+Checked against the installed pinned public types in
+`node_modules/playwright-core/types/types.d.ts` for
+`playwright-core@1.66.0-alpha-2026-11-18`. Page/Frame/context APIs expose no
+per-page mechanism for all required pre-request guarantees; a driver built from
+them would have to claim false guarantees or use forbidden shared-context hooks,
+raw CDP, or page adoption. We do not do either.
+
+| Required guarantee | Public per-page API finding (installed pin) | Result |
+|---|---|---|
+| Initial popup request (`preRequestPopupInitial`) | `page.route()` note: "will not intercept the first request of a popup page. Use browserContext.route instead" (`types.d.ts:4451-4454`). `page.on('popup')` and `browserContext.on('page')` docs say the earliest moment the page is available is after it navigated to the initial URL and the response started loading (`types.d.ts:1120-1132`, `9415-9429`); `browserContext.route()` is a shared-context hook and is forbidden. | `false` |
+| Popup opener ownership (`popupOpenerVerification`) | `page.on('popup')` only exposes the popup after the initial request; `page.opener()` is a post-creation promise and returns `null` if the opener has already closed (`types.d.ts:4052-4055`). No pre-request opener correlation or hook exists on `Page`. | `false` |
+| Redirects (`preRequestRedirects`) | `page.route()` note: "The handler will only be called for the first url if the response is a redirect" (`types.d.ts:4443`). Redirect target requests are not intercepted and `Route` only offers `continue`/`fallback`/`fulfill`/`abort`/`fetch`; no pre-follow redirect hook exists on `Route`, `Page` or `Response`. | `false` |
+| Frames (`preRequestFrames`) | `Frame` has no `route()` or request-interception API (`types.d.ts:5963+`). `page.route()` skips requests intercepted by a Service Worker and handles only the first URL across redirects (`types.d.ts:4443-4450`); `page.on('framenavigated')` fires after navigation (`types.d.ts:1097`). | `false` |
+| Top-level navigation (`preRequestNavigation`) | `page.route()` note: "will not intercept requests intercepted by Service Worker"; the recommendation is disabling service workers with `serviceWorkers: 'block'` (`types.d.ts:4445-4449`). `serviceWorkers` is a `BrowserContextOptions` creation option (`types.d.ts:26862-26868`); `connectOverCDP()` options (`ConnectOverCDPOptions`, `types.d.ts:26240-26288`) have no context/service-worker option, and the attached persistent context is externally created. Blocking via `browserContext.route()` would be a shared-context hook and is forbidden. | `false` |
+| History destination (`historyDestinationCheck`) | `Page`/`Frame` expose `goBack()`/`goForward()` (`types.d.ts:3420-3481`), which navigate directly and resolve only afterwards; no public API exposes the back/forward destination before navigation. `framenavigated` is post-navigation, BFCache restores are documented as unsupported/desynchronized, and same-document history entries may not issue a request to intercept. | `false` |
+
+Consequences:
+
+- `requiredEnforcement()` in `src/native/policy.ts` requires
+  `preRequestNavigation`, `preRequestRedirects`, `preRequestFrames`,
+  `preRequestPopupInitial` and `popupOpenerVerification` for every session,
+  plus `historyDestinationCheck` when `history` is a capability. All are
+  unsupported by per-page APIs, so `missingEnforcement()` is never empty and
+  `NativeSessionEngine.createSession()` refuses with
+  `unsupported_enforcement` before `createFreshPage()`.
+- This module therefore does **not** implement `SessionDriver`, does not expose
+  an override flag/environment/config knob, and does not weaken policy. A
+  wrapper that reported any required flag `true` would be a false claim or a
+  bypass.
+
+### Implemented public API and defaults (`src/native/playwright-driver.ts`, unregistered)
+
+- Pins/defaults: `PLAYWRIGHT_DRIVER_API_PIN = PLAYWRIGHT_CORE_PIN`
+  (`1.66.0-alpha-2026-11-18`); `PLAYWRIGHT_DRIVER_DEFAULTS = { pageIdentityPrefix:
+  "pwpage_", identityMaxLength: 128 }`; `PLAYWRIGHT_PER_PAGE_ENFORCEMENT` is
+  frozen with all six required flags `false`.
+- Assessment exports: `PLAYWRIGHT_ENFORCEMENT_LIMITATIONS` (per-flag public API,
+  limitation text and `types/types.d.ts` citation),
+  `PLAYWRIGHT_PER_PAGE_ASSESSMENT`, and
+  `assessPlaywrightPerPageEnforcement()` with `usesSharedContextHooks: false`,
+  `usesRawCdp: false`, `adoptsExistingPages: false`.
+- Fail-closed preflight/gate:
+  - `preflightPlaywrightDriver(policyInput)` is pure and touches no browser
+    resource. Invalid policy returns its existing
+    `invalid_configuration`/`unsupported_capability` code; any valid policy
+    returns `ok: false`, code `unsupported_enforcement`, `missing` in policy
+    enforcement order, `required`, `supported`, `policy`, `issues` and a
+    generic message without origins/URLs. Extra input fields are ignored; no
+    override flags exist.
+  - `assertPlaywrightDriverSupported(policyInput)` throws `NativeSessionError`
+    with the same typed code before any resource access.
+  - `openPlaywrightDriverSession({ policy, connection, context })` runs only the
+    preflight and rejects with the typed refusal before reading or calling
+    `connection.browser`, `connection.detach`, `context`, or any
+    browser/context/page method. Even if the assessment were revised, a
+    defensive refusal remains.
+- Fresh owned handle/identity primitive:
+  - `PlaywrightOwnedPageHandle` implements `NativePageHandle` around a real
+    public `Page` type, with an opaque `pwpage_<uuid>` identity (default), public
+    `snapshotSource()` returning the underlying `Page`-shaped source, and
+    delegated `isClosed()`/`url()`/`close({ runBeforeUnload? })`.
+  - `PlaywrightOwnedPageRegistry` implements
+    `Pick<SessionDriver, "createFreshPage" | "verifyPage">` and holds one
+    existing `BrowserContext`. `createFreshPage()` calls only public
+    `context.newPage()`, rejects an already-seen/closed/invalid page without
+    adopting or closing it, allocates a unique opaque identity, and returns
+    `{ page: handle, identity }`. `verifyPage()` checks exact handle + identity +
+    open state, never URL/title/index; `isOwnedHandle()` and
+    `getSnapshotSource()` are scoped to recorded handles. It never calls
+    `pages()`, `route()`, `on()`, `newContext()`, `browser.close()` or
+    `context.close()`. It is **not** a `SessionDriver` and must only be
+    composed behind a passing preflight in a future approved architecture.
+- Disconnect/detach lifecycle primitive:
+  - `PlaywrightConnectionHost = Pick<NativeBrowserConnection, "browser" |
+    "detach">` structurally accepts the existing pinned connection. The existing
+    `NativeBrowserConnection.detach()` is the transport-only detach mechanism
+    from Phase 2; this module never calls `browser.close()` or `context.close()`
+    itself.
+  - `PlaywrightConnectionLifecycle` implements
+    `Pick<SessionDriver, "onFault">`. It subscribes only to public
+    `browser.on('disconnected')` (not a shared-context hook), tracks
+    `connected`/`disconnected`/`detached`, emits fault
+    `connection_closed` on unexpected disconnect without touching pages or
+    transport, and `detach({ timeoutMs? })` invokes only the injected host
+    `detach` callback (idempotent), removes its listener, and maps detach
+    failures to generic `connection_unavailable` without raw error details.
+    `dispose()` removes the listener only.
+- No import from `index.ts` or any production registration path; no native
+  tools, prompts, config, defaults or agent settings changed.
+
+### Minimal architectural options (not implemented; require approval)
+
+1. **Keep native blocked and keep every agent on MCP** (current safe state).
+   No per-page workaround satisfies FR4/FR5 pre-request blocking, so no native
+   canary or default switch is justified.
+2. **Approved isolated-context enforcement**: use public
+   `browserContext.route()` and context/page events plus
+   `serviceWorkers: 'block'` on a dedicated Playwright-created context. This is
+   still a shared-context hook under current rules, requires a context-creation
+   change with `serviceWorkers` (not available on the attached persistent
+   context), does not preserve the existing persistent-profile login state
+   without an approved profile/login design (creating a disposable login
+   context as fallback is explicitly forbidden), and does not supply a public
+   pre-navigation history destination API.
+3. **Approved pre-request enforcement layer**: adopt a public Playwright API or
+   an operator-approved browser-side enforcement component that can gate
+   document/redirect/frame/initial-popup requests and history destinations
+   before network access, without raw CDP automation, shared-context hooks or
+   page adoption. This is an architecture/spec change beyond Phase 3 scope.
+4. **Capability-scoped policy redesign**: restrict workflows to capabilities
+   whose pre-request guarantees can be proven, which would require explicit
+   spec/policy review because `requiredEnforcement()` currently mandates the
+   five pre-request flags for every session. Policy must not be silently
+   weakened and none of this was done here.
+
+### Local synthetic verification (passed; not live evidence)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck
+# pass (tsc --noEmit)
+node --test test/playwright-driver.test.ts
+# pass: 4 tests, 0 failures
+npm test
+# pass: 142 tests, 0 failures
+cd ../.. && git diff --check
+# pass
+```
+
+New synthetic coverage in `test/playwright-driver.test.ts` uses only fake
+browser/context/page/connection objects with call counters and the real
+Playwright type imports (no real browser, network, VM, profile, token or
+connection):
+
+- Assessment/preflight honesty: all six required flags `false`; limitation
+  citations; invalid/unsupported-capability policy codes; no URL/origin/secret
+  echoed; embedded override fields ignored; typed refusal from
+  `assertPlaywrightDriverSupported`.
+- Negative session refusal: `openPlaywrightDriverSession()` rejects before any
+  `browser.on/off/close/newContext/newPage/contexts`, `context.newPage/route/on/off/pages/close/newContext`,
+  `page.close/route/on`, or `detach` call; actual
+  `NativeSessionEngine.createSession()` with a synthetic all-false-enforcement
+  `SessionDriver` refuses before `createFreshPage`.
+- Fresh owned handle/identity: only `context.newPage()` is called; opaque
+  identity verification is exact and open-state scoped; peer page is never
+  routed/listened/closed; duplicate/already-closed/newPage-failure cases fail
+  closed without adoption or leaked raw error text.
+- Connection lifecycle: disconnect emits `connection_closed` without page or
+  transport touches; detach calls only injected detach once and removes its
+  listener; fail/redact behavior; peer page and context/browser close counters
+  stay zero (no browser shutdown).
+
+Explicitly pending (not passed): live pre-request enforcement proof still
+requires an approved enforcement architecture and authorized live driver; no
+browser/VM evidence was collected here; Phase 2-7 live gates, separate macOS
+principal, and manual VNC takeover/handback remain blocked/not run as recorded
+above.
