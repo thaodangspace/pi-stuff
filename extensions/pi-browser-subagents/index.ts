@@ -19,7 +19,27 @@ import {
   type LoadedAgent,
 } from "./src/config.ts";
 import { buildAgentPrompt } from "./src/prompt.ts";
+import { createNativeRuntimeExtension } from "./src/native/runtime.ts";
 import { registerMemoryTools } from "./src/tools.ts";
+
+export {
+  NATIVE_RUNTIME_BLOCKED_REASON,
+  NATIVE_RUNTIME_DEFAULTS,
+  createNativeRuntimeExtension,
+  resolveNativeRuntimePolicy,
+} from "./src/native/runtime.ts";
+export type {
+  NativePromptRuntimeStatus,
+  BuildAgentPromptOptions,
+} from "./src/prompt.ts";
+export type {
+  NativeRuntimeBinding,
+  NativeRuntimeBindingProvider,
+  NativeRuntimeConnect,
+  NativeRuntimeExtensionOptions,
+  NativeRuntimePolicyResolution,
+  NativeRuntimeQualification,
+} from "./src/native/runtime.ts";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -132,9 +152,10 @@ export default function browserSubagentsExtension(pi: ExtensionAPI): void {
       }
     }
   } else if (agent.browser && backend === "native") {
-    // Fail closed: native runtime registration/connection is blocked in this
-    // local-only phase, with no override switch, flag or extra permission.
+    // Shared runtime factory with no trusted application binding: production
+    // native selection stays fail-closed with no env/flag/config override.
     agent.browser.error = agent.browser.error ?? NATIVE_BACKEND_BLOCKED_REASON;
+    createNativeRuntimeExtension({ agent, binding: null, notifyUi: false })(pi);
   } else if (agent.browser) {
     agent.browser.error = agent.browser.error ?? 'browser.backend must be "mcp" or "native"';
   }

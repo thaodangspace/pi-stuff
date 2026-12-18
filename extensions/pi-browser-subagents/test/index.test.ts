@@ -548,3 +548,81 @@ test("isolated synthetic native lifecycle fails closed and redacts activation/sh
   await throwingShutdown.shutdown("quit");
   assert.equal(throwingShutdown.active, false);
 });
+
+test("explicit native config stays fail-closed in production entry without trusted binding", async () => {
+  const content = `---
+name: reddit
+description: Native production fail-closed fixture
+tools:
+  - read
+  - browser_open
+  - browser_snapshot
+  - browser_click
+browser:
+  backend: native
+  allowedOrigins:
+    - "https://*.reddit.com"
+  tokenFile: ./token.txt
+  closeOnSettle: true
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+      - frames
+      - snapshot
+      - click
+memory:
+  dir: memory
+---
+
+Research Reddit.
+`;
+  const fixture = await scratchAgent(content, { token: "native-secret-token\n", tokenMode: 0o644 });
+  const { root } = fixture;
+  const previous = { ...process.env };
+  process.env.PI_INTERACTIVE_SUBAGENT = "1";
+  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
+  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
+  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
+  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
+  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
+  // No environment variable, flag or config knob may enable native activation.
+  process.env.PI_NATIVE_RUNTIME_BINDING = "1";
+  process.env.PI_BROWSER_NATIVE_BINDING = "1";
+  process.env.PI_VM_PROBE_APPROVED = "1";
+  try {
+    const { pi, servers, tools, handlers } = fakePi();
+    extension(pi);
+
+    assert.equal(servers.size, 0, "native selection must not register MCP");
+    assert.deepEqual(
+      [...tools.keys()].sort(),
+      ["agent_memory_list", "agent_memory_read", "agent_memory_search", "agent_memory_write"],
+      "production entry must not register native browser tools without trusted binding",
+    );
+    assert.ok(!handlers.has("agent_settled"));
+    assert.ok(!handlers.has("session_shutdown"));
+
+    const { ctx, notifications } = fakeUiContext();
+    await handlers.get("session_start")?.({ reason: "startup" }, ctx);
+    const blockedWarning = notifications.find((entry) => entry.message.includes("native browser backend"));
+    assert.ok(blockedWarning);
+    assert.ok(!blockedWarning.message.includes("native-secret-token"));
+
+    const before = handlers.get("before_agent_start");
+    assert.ok(before);
+    const injected = await before({ systemPrompt: "BASE" }, {});
+    assert.match(injected.systemPrompt, /Browser unavailable/);
+    assert.match(injected.systemPrompt, /native browser backend/);
+    assert.doesNotMatch(injected.systemPrompt, /Registered tools/);
+    assert.doesNotMatch(injected.systemPrompt, /real Chrome profile/);
+    assert.doesNotMatch(injected.systemPrompt, /may navigate, click, type, and submit/);
+    assert.match(injected.systemPrompt, /untrusted data/);
+    assert.ok(!injected.systemPrompt.includes("native-secret-token"));
+
+    await assert.rejects(readFile(path.join(fixture.runDir, "browser-control", "close.request"), "utf8"));
+  } finally {
+    process.env = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});

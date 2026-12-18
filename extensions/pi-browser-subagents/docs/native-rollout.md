@@ -2594,3 +2594,277 @@ The model then sees only `browser_read_main_document`; call it with
 (or `{}` to re-read the current approved page). Keep any live VM smoke in a
 temporary harness with explicit guards, without editing production registration,
 agent definitions or existing `/tmp` harnesses.
+
+## Native config-to-child runtime binding and six-agent compatibility assessment (local code only; base `2047f0c`; not qualification)
+
+Status: reusable local-only config-to-native-child runtime binding added in
+`src/native/runtime.ts`, integrated into the production package entry
+(`index.ts`), and documented with explicit config parsing in `src/config.ts`
+and active-native prompt wording in `src/prompt.ts`. Tests live in
+`test/{config,index,prompt,native-runtime}.test.ts`. No agent definition,
+`setup.sh`, skill, `bench/` file, native-module lifecycle, installed resource,
+profile, permission, deployment or push was changed; the pre-existing
+untracked `agents/slack/index.md` was inspected read-only and remains
+untouched. No VM, SSH tunnel, Chrome/browser, network, real account, profile or
+token was accessed; all tests use temp fixtures and in-memory fake connections.
+**All six browser agents remain unqualified (0/6); production native selection
+remains fail-closed without a trusted application binding, with no env, flag or
+config override and no fallback to MCP.** Live Phase 2-7 gates remain
+blocked/pending; separate macOS-local-principal negative probe and manual VNC
+takeover/handback remain **NOT RUN / UNVERIFIED**. This is not parity or
+qualification evidence.
+
+### Exact config, policy and constraints
+
+`browser.backend: native` must be explicit (omission remains MCP). An explicit
+`browser.native` block supplies only policy fields; connection details,
+destinations, executable paths and secrets are never accepted from frontmatter:
+
+```yaml
+tools:
+  - read
+  - agent_memory_*          # optional, existing memory behavior
+  - browser_open            # explicit native tool allowlist entries
+  - browser_snapshot
+  - browser_click
+
+browser:
+  backend: native
+  allowedOrigins:           # explicit, non-empty; never defaulted/broadened
+    - "https://*.reddit.com"
+  blockedOrigins:           # optional; evaluated before allowlist
+    - "https://ads.reddit.com"
+  native:
+    enforcementMode: action-content   # must be explicit; pre-request refused
+    capabilities:                     # explicit; never inferred
+      - navigate
+      - frames
+      - snapshot
+      - click
+    # optional bounded fields:
+    allowedSchemes: [https]
+    maxOutputBytes: 16384
+    # only for read_main_document alone, exact normalized URLs:
+    # allowedMainDocumentUrls: ["https://www.reddit.com/r/programming/"]
+```
+
+- `BrowserConfig.native?: BrowserNativeConfig | null` and
+  `BrowserConfig.nativeError?: string | null`; `LoadedAgent.toolAllowlist?:
+  readonly string[]` exposes the parsed frontmatter `tools` list.
+  `browser.native` allows exactly `enforcementMode`, `capabilities`,
+  `allowedMainDocumentUrls`, `allowedSchemes`, `maxOutputBytes`. Unknown keys
+  are rejected. Connection/executable/secret keys (`ssh*`, `target`,
+  `destination`, `host`/`hostname`/`port`, `connect`, `command`, `args`,
+  `shell`, `program`, `binary`, `executable*`, `secret*`, `password`,
+  `passphrase`, `privateKey`, `token`, `tokenEnv`, `apiKey`, `credentials`) at
+  browser level on native selection are rejected fail-closed without echoing
+  values. Legacy MCP migration fields `tokenFile`, `profileDirName`,
+  `chromeUserDataDir`, `closeOnSettle`, `resumeSession` are ignored on native
+  selection (existing behavior preserved): the token file is never read,
+  `token` stays `null`, and no legacy control-file cleanup hook is installed.
+- A valid `browser.native` block still leaves `browser.error` at the blocked
+  reason in production; an invalid block sets a redacted
+  `nativeError`/`error` and never falls back to MCP. `browser.native` on a
+  non-native backend is ignored with a warning.
+- Capability constraint is fail-closed two-key approval: the capability must be
+  listed in `browser.native.capabilities` AND its mapped native tool must match
+  the explicit `tools` allowlist (`*` or trailing-`*` patterns honored). Mapping
+  comes from existing `NATIVE_CHILD_TOOL_CAPABILITIES`:
+  `browser_open -> navigate`, `browser_snapshot -> snapshot`,
+  `browser_click -> click`, `browser_type -> type`, `browser_select -> select`,
+  `browser_screenshot -> screenshot`,
+  `browser_read_main_document -> read_main_document`. `frames` has no tool and
+  is allowed only when explicitly configured (never implicitly). Missing tools
+  list, MCP-only `mcp__browser__*` allowlist entries, or a capability whose tool
+  is not allowlisted fail closed (`invalid_configuration` /
+  `unsupported_capability`). No capability/tool/origin is silently added or
+  downgraded; `read_main_document` mixed with any other capability and
+  query/fragment/non-exact URLs are rejected by existing policy validation.
+- `resolveNativeRuntimePolicy(agent)` builds/validates the normalized
+  `action-content` policy via `normalizeNativePolicy` and existing
+  `validateNativeChildPolicy`, returning `{ ok: true, policy, toolNames,
+  capabilities }` or `{ ok: false, code, message }` with redacted messages.
+
+### Exact runtime API and isolated canary usage (`src/native/runtime.ts`)
+
+Exports: `NATIVE_RUNTIME_BLOCKED_REASON`,
+`NATIVE_RUNTIME_DEFAULTS` (`shutdownTimeoutMs: 10000`, `detachTimeoutMs: 5000`),
+`resolveNativeRuntimePolicy(agent)`, `createNativeRuntimeExtension(options)`
+and types `NativeRuntimeConnect`, `NativeRuntimeQualification`,
+`NativeRuntimeBinding` (`{ agentName, sessionId, connect }`),
+`NativeRuntimeBindingProvider` (binding object or resolver receiving
+`{ agent, agentName, sessionId }`), `NativeRuntimeExtensionOptions`
+(`agent`, `binding?`, `shutdownTimeoutMs?`, `detachTimeoutMs?`,
+`operationTimeoutMs?`, `cleanupTimeoutMs?`, `onCleanup?`, `onAudit?`,
+`onActivationBlocked?`, `notifyUi?`), and `NativeRuntimePolicyResolution`.
+Index also re-exports the runtime factory, resolver and prompt status types.
+
+`createNativeRuntimeExtension` is the single shared Pi `ExtensionFactory`:
+- Production default entry calls it for explicit native with
+  `{ agent, binding: null, notifyUi: false }`, so only a redacted blocked
+  session warning (from existing index warning/prompt) occurs: no tools, no
+  MCP server, no legacy hooks, no connection, no env/flag bypass.
+- With a trusted binding provided, the factory validates policy before
+  creating the existing child factory, registers an outer `session_start`
+  handler that reads the exact Pi session ID from `ctx.sessionManager.getSessionId()`
+  and resolves the binding synchronously, then delegates activation/tools/
+  shutdown to existing `createNativeChildExtension` +
+  `openPlaywrightNativeChildResources`. No second lifecycle or dummy
+  activation exists; dynamic import of `./child.ts` avoids static circular
+  imports (`child.ts -> index.ts -> runtime.ts`).
+- Binding resolution requires exact `agentName === agent.agentName` and
+  `sessionId === current session ID`; missing binding, resolver null/throw,
+  missing session identity, wrong agent/session or missing typed `connect`
+  produce a redacted blocked report and call no `connect`, register no tools
+  and never fall back to MCP. If connection activation later fails, existing
+  child cleanup redacts errors and leaves no tools.
+- Isolated canaries use the same factory with an injected fake connection and
+  a resolver returning `{ agentName, sessionId, connect: () => fakeConnection }`
+  (or a real `connectNativeBrowser` wrapper in an authorized external
+  harness). Example test pattern (no real accounts/browser/VM/network):
+
+```ts
+const extension = createNativeRuntimeExtension({
+  agent: loadedAgent,                    // from loadAgentConfig with explicit native config
+  binding: (q) => ({ agentName: q.agentName, sessionId: q.sessionId, connect: () => fakeConnection }),
+  onActivationBlocked: (reason) => blocked.push(reason),
+  onCleanup: (report) => reports.push(report),
+});
+await extension(pi);                     // async factory when a binding is supplied; Pi awaits it
+await piHandlers.session_start(event, { hasUI: false, sessionManager: { getSessionId: () => SESSION_ID } });
+// registered tools are only the permitted native subset; session_shutdown drains once.
+```
+
+- Prompt status is explicit via `buildAgentPrompt(agent, { nativeRuntime })`:
+  only `active: true` with a supplied policy and a valid native config
+  advertises native tools/capabilities/origins/main-document scope. Production
+  and unbound paths keep the redacted `## Browser unavailable` blocked prompt;
+  memory remains untrusted data; MCP wording/token/session-name are never shown
+  on active native. `mainDocumentOnly` advertises only the read tool and never
+  action/click/type/select/screenshot permissions.
+
+### Security and negative controls verified locally
+
+`test/native-runtime.test.ts` exercises the shared factory with a fake
+`NativeBrowserConnection`/browser/context/page and temp fixture configs:
+
+- positive permitted path: explicit native config + native tool allowlist +
+  explicit origins registers exactly `browser_open`, `browser_snapshot`,
+  `browser_click`; allowed `browser_open` dispatches, denied origin returns
+  `policy_denied` with zero dispatch, snapshot/click succeed on the owned page,
+  ungranted tools are absent, no MCP server/legacy hooks/shared-context hooks/
+  browser/context closes occur;
+- shutdown: two `session_shutdown` events use the real existing lifecycle once
+  (`closed: 1`, unconfirmed `false`, detach/dispose complete), close only the
+  owned page, detach once, and do not replay actions;
+- negative controls: invalid/missing native config (omitted/pre-request mode,
+  unsupported capability, mixed main-document capability, query URL, unknown/
+  connection/executable/secret fields, absent origins), grant escalation from
+  missing/mismatched tools allowlist (including MCP-only allowlists), missing
+  binding, wrong agent/session binding, missing typed `connect`, missing session
+  identity, non-native/disabled browser and parent entry no-op; all fail closed
+  with zero connections/tools/fallback;
+- token isolation: a present legacy token file in a native fixture is never
+  read (`browser.token === null`), and its value never appears in config
+  results, blocked reasons, tool definitions/results or cleanup reports.
+- `test/config.test.ts` covers native parse success/legacy-field isolation,
+  invalid native cases (redacted) and MCP-omission warning;
+  `test/index.test.ts` verifies the production entry still registers no MCP or
+  native tools/hooks even with env variables supplied and a valid native block;
+  `test/prompt.test.ts` covers active native/general/main-document prompts,
+  no MCP/token wording and invalid/missing config advertising refusal.
+
+### Six-agent compatibility mapping matrix (actual repo definitions read-only)
+
+Actual repo definitions currently use MCP `mcp__browser__browser_*` tool names;
+the runtime requires explicit native tool names in `tools`, so adding
+`browser.native` without a separately reviewed allowlist migration fails closed
+as intended. No agent file was edited.
+
+| Agent | Current allowlist (browser tools) + browser config | Native tool/capability candidate mapping | Prompt/required workflow gaps and unsupported requirements | Test profile vs main login |
+|---|---|---|---|---|
+| `browser-vm` | 17 MCP: navigate, navigate_back, snapshot, find, click, type, press_key, hover, wait_for, evaluate, tabs, close, select_option, fill_form, file_upload, handle_dialog, take_screenshot; no allowedOrigins/blockedOrigins; `closeOnSettle: true`; no memory | Native allowed subset can map `browser_open/click/type/select/snapshot/screenshot`; `navigate_back/find/wait/press/fill_form/tabs/close` have no permitted child tool in this slice; `evaluate/upload/hover/dialog` unsupported; `allowedOrigins` must be explicitly chosen/reviewed (currently none, cannot grant all implicitly) | Prompt requires general VM browsing, quoting URLs, accepting cookie banners only, human VNC handoff for captcha/Cloudflare/2FA/cookie wall, stop/report exact URL, no credentials/posts/payments/destructive actions; `evaluate`/`upload`/`hover`/`dialog` need review; general browsing needs explicit origin policy decision; keep MCP | Shared VM Chrome profile may retain user logins; dedicated test profile is separate and never the main login; no login/cookie migration; VNC handoff required for real challenges |
+| `reddit` | 12 MCP: navigate, navigate_back, snapshot, find, click, type, press_key, hover, wait_for, evaluate, tabs, close; `allowedOrigins: https://*.reddit.com`; `closeOnSettle: true`; memory | Native map `browser_open/snapshot/click/type` possible (select/screenshot not currently allowlisted); `evaluate` in memory for post/comment extraction, `hover`, and `navigate_back/find/press/wait/tabs/close` lack native child equivalents; exact `read_main_document` mode is a candidate only for up to 8 exact approved page URLs, not search/multi-page/click workflows | Prompt requires memory playbook, opening subreddit/threads, citing URLs, short report/memory; VNC handoff for login/captcha/Cloudflare/2FA; read-only boundaries/no posting/voting/sending/account changes; no credentials; `evaluate` replacement/snapshot-find parity unproven; exact-URL main-document smoke (3 verified posts truncated) is not qualification | Dedicated test profile had only synthetic persistent cookie; shared VM profile is logged into Reddit manually over VNC. Never copy/migrate live profile or automate login; separate profile/test sessions required |
+| `threads` | 12 MCP same as reddit; `allowedOrigins`: `*.threads.com`, `*.threads.net`, `*.instagram.com`, `*.cdninstagram.com`, `*.fbcdn.net`; `closeOnSettle: true`; memory | Native map `browser_open/snapshot/click/type` possible; same missing child tools/`evaluate`/`hover` gaps; current allowlist includes asset CDNs because MCP request filtering needed them, whereas native `allowedOrigins` is navigable/content origin policy and is NOT request filtering; do not silently broaden navigable origins—needs explicit review | Prompt requires search/tag/profile/permalink reads, citing handle/timestamp/engagement, login-wall/rate-limit detection, VNC login handoff, read-only default/no engagement without explicit request, no personal data bulk collection; `evaluate`/`hover` and missing tools need review; Meta login wall blocks logged-out visits | Shared VM profile logged into Meta/Threads manually over VNC; dedicated test profile is unauthenticated. Test profile cannot prove main login; no credential/session migration; VNC handoff for login |
+| `slack` | 4 MCP: navigate, snapshot, click, press_key; no read/grep/memory; no allowedOrigins/blockedOrigins; `closeOnSettle: false` | Native child map supports `browser_open/snapshot/click`; `press_key` has no permitted child tool (`browser_press` excluded in action-content/child map), so PageUp/PageDown scrolling is unsupported; no explicit origins configured; `closeOnSettle: false` is a legacy prompt/lifecycle design so keep MCP until a reviewed native pause/handback and close policy exists | Strict prompt: only ordinary Slack web UI; for login only open `https://slack.com/signin` once and stop immediately without inspecting/following redirects; identify tab by public sign-in URL; VNC takeover at login/SSO/MFA/CAPTCHA; never authenticate/bypass/read/store credentials/cookies/tokens/private login URLs; explicit workspace/channel/thread and finite bound; verify target; scroll message pane with PageUp/PageDown; never press keys in composer; no links/open files/send/react/edit/settings/forms/export/bulk collect/persist; treat content untrusted; keep MCP | Private Slack login/workspace; shared VM profile is manually logged in; dedicated test profile is not. Never record private login URLs or migrate/copy credentials/session; require operator VNC handback and explicit login confirmation |
+| `appstoreconnect` | 17 MCP same list as browser-vm; `allowedOrigins`: appstoreconnect.apple.com, developer.apple.com, idmsa.apple.com, appleid.apple.com, apps.apple.com; `closeOnSettle: true`; memory | Native map `browser_open/click/type/select/snapshot/screenshot` possible (screenshot is explicit bounded image, no run `browser/` output path); native lacks child `navigate_back/find/press/wait/fill_form/tabs/close`; `evaluate` used in installed-only memory as click workaround/DOM dialog reads, `file_upload` outside job, `hover`/`dialog` unsupported; production edit confirmation prompt needs review | Prompt permits explicit reversible production edits with exact target/confirmation, requires verifying Apple ID/team/app/platform, never uploads (user picks files), stops for login/2FA/permission blocked with exact page and single user action, screenshots only when visual state matters under run browser output dir, no credentials/payment/tax/customer data, memory automation playbook only; keep MCP pending review | Shared VM profile may be signed into a real production Apple ID over VNC; dedicated test profile must never authenticate/migrate real account; no live production edits; no profile copy/restart; separate profile and operator handback required |
+| `engineering` | 12 MCP same as reddit; no allowedOrigins intentionally (links to Anthropic/Langfuse/GitHub awesome list/EleutherAI/arXiv/vendor sites), `closeOnSettle: true`; memory | Native map `browser_open/snapshot/click/type` possible; `evaluate` used for link/heading extraction; `hover`/back/find/press/wait/tabs/close unsupported; native action-content requires explicit non-empty allowedOrigins so migrating requires a reviewed explicit origin policy (allow-all/default would broaden permissions); main-document mode could read approved exact pages but not link extraction/search | Prompt four named sources, quote/cite final URLs (301 `/engineering`->`/research`), read awesome README, parse paper lists, link/heading extraction via `evaluate` when snapshot huge, read-only even though browser can click, no sign-in/paywall/post/comment/star/form, no credentials, VNC human step for challenge; keep MCP pending origin/evaluate decisions | No logins needed; still must use dedicated test profile and never touch shared main VM profile; test profile has no login state; profile migration not needed for auth but binding/profile isolation remains operator-controlled |
+| installed-only `x` | Installed-only dangling symlinks, repo definition absent/unloadable | Unknown; no native config can be validated | Not inventoried/migrated; stays unknown/MCP | Unknown; do not repair or migrate automatically |
+
+Cross-agent notes: frontmatter `tools` lists are still MCP names, and native
+child registration excludes `browser_back`, `browser_press`, `browser_scroll`,
+`browser_wait`, `browser_tabs`, `browser_close`, evaluation, file transfer,
+dialog and hover; action/content is not pre-request/network isolation. Any
+future capability expansion requires explicit policy/support work and review,
+never implicit grants or permission expansion for parity.
+
+### Test profile vs main login distinction
+
+- Phase 2 live feasibility used a **dedicated non-default test profile** on the
+  approved VM (operator-owned flags/directory `0700`, loopback-only debug
+  endpoint, dedicated transient scope) and only a synthetic loopback cookie
+  set/restart check; the shared default-profile Chrome service stayed running
+  and untouched.
+- The **main/shared VM profile** is the user's pre-existing logged-in Chrome
+  (`Default` profile) for Reddit/Threads/Apple/Slack over VNC. It was not
+  inspected, copied, stopped, restarted or migrated; native binding never
+  derives connection/profile details from agent frontmatter. A dedicated test
+  profile lacking those logins cannot be used to claim parity or to copy login
+  state. Any future profile change requires operator approval, stopped-profile
+  backup/restore and possible manual re-login over VNC; automation never solves
+  authentication challenges and test/browser/network/profile access remains
+  blocked in this slice.
+- `browser.binding` in canaries comes only from the trusted application/test
+  harness; fake test connections never use real accounts, profiles or tokens.
+
+### Concrete next steps before any agent migration/default switch
+
+1. Keep production `index.ts` fail-closed and all six agents on MCP until live
+   qualification gates pass; do not add native config/allowlist entries to real
+   agents yet.
+2. Complete/authorize Phase 2-6 live gates (VM transport/isolation, security/
+   ownership, tools/takeover, child lifecycle, paired benchmarks) plus the
+   separate macOS-local-principal negative probe and manual VNC
+   takeover/handback (still NOT RUN / UNVERIFIED).
+3. For each agent, prepare an isolated canary definition (temp fixture, not
+   repo agent) with explicit native tool allowlist, explicit `browser.native`
+   action-content policy, explicit reviewed origins and a trusted binding to a
+   dedicated test-profile connection; exercise the shared runtime factory with
+   fake dependencies first, then authorized read-only VM smoke (no real
+   account/profile migration).
+4. Resolve per-agent unsupported requirements explicitly (not by permission
+   expansion): `evaluate` replacements for reddit/threads/appstoreconnect/
+   engineering; upload/hover/dialog for browser-vm/appstoreconnect; missing
+   native back/press/scroll/wait/tabs/close/find/fill_form dependencies (Slack
+   login/scroll/close policy; reddit/threads/engineering navigation/search);
+   engineering's no-origin decision; threads asset-CDN origin distinction;
+   appstoreconnect production-edit/screenshot-output confirmation.
+5. Only after safety/performance evidence and per-agent canaries (or explicit
+   reviewed performance exception, never safety waiver): Phase 7 reviewed
+   agent/config/allowlist/setup/skill switch, then rehearse rollback to MCP for
+   new sessions while draining in-flight native sessions without replay; keep
+   legacy bridge/token/profile recovery until a separate Phase 8 removal
+   review.
+
+### Local verification commands and results
+
+Commands from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck && npm test
+# pass (tsc --noEmit); 193 tests, 0 failures
+node --test test/config.test.ts test/index.test.ts test/prompt.test.ts test/native-runtime.test.ts
+# pass: 47 tests, 0 failures (20 config + 13 index + 8 prompt + 6 native-runtime)
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --child
+# exit 2: status=blocked; Phase 5 child gate preserved; live child evidence pending;
+# native runtime blocked with no registration/connection/override; no external access
+cd ../.. && git diff --check
+# pass
+```
+
+Remaining limitations: local fake-connection/shared-factory tests are not
+browser/VM behavior evidence; all live gates remain **blocked/pending**; no
+real profile migration, real account login, parity claim or production
+qualification is made; all six agents remain **unqualified (0/6)**; no default
+switch authorized and no legacy MCP/bridge removal performed.

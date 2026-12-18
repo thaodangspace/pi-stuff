@@ -474,6 +474,106 @@ invalid arguments are denied. Keep any live VM/Reddit smoke in a temporary
 harness outside the repository with explicit target/profile guards (the existing
 `/tmp` harnesses remain untouched and no live smoke was run in this slice).
 
+### Native config-to-child runtime binding (local only; production fail-closed)
+
+`src/native/runtime.ts` provides the single shared Pi extension factory used by
+the production entry and isolated canaries. Production `index.ts` calls it for
+`browser.backend: native` with **no trusted binding**, so native selection stays
+fail-closed: no native tools, no MCP server, no legacy control hooks, no
+connection, no env/flag bypass. Isolated canaries inject a trusted binding with a
+typed connection dependency and exercise the same runtime path without real
+accounts. All six agents remain unqualified (0/6); live gates remain
+blocked/pending and separate macOS principal/VNC checks remain NOT RUN /
+UNVERIFIED.
+
+**Per-agent config.** Explicit native selection requires an explicit
+`browser.native` block (only policy fields) plus an explicit non-empty
+`allowedOrigins` and explicit native tool names in `tools`. No capability,
+tool, or origin is granted implicitly or silently downgraded:
+
+```yaml
+tools:
+  - read
+  - agent_memory_*
+  - browser_open          # explicit native tool allowlist
+  - browser_snapshot
+  - browser_click
+browser:
+  backend: native
+  allowedOrigins:
+    - "https://*.reddit.com"
+  blockedOrigins:
+    - "https://ads.reddit.com"
+  native:
+    enforcementMode: action-content   # explicit; pre-request is refused
+    capabilities:                     # explicit; each mapped tool must be allowed
+      - navigate
+      - frames
+      - snapshot
+      - click
+    # optional: allowedSchemes, maxOutputBytes, allowedMainDocumentUrls
+```
+
+- Capabilities must be listed in `browser.native.capabilities` AND backed by
+  the existing `NATIVE_CHILD_TOOL_CAPABILITIES` mapping to an allowlisted
+  native tool (`browser_open`, `browser_snapshot`, `browser_click`,
+  `browser_type`, `browser_select`, `browser_screenshot`,
+  `browser_read_main_document`); `frames` is explicit-only (no standalone
+  tool). Missing tools, MCP-only `mcp__browser__*` lists, capability mismatch,
+  `read_main_document` mixed with other capabilities, query/fragment URLs and
+  invalid/omitted enforcement fail closed (`invalid_configuration`/
+  `unsupported_capability`). Existing `BrowserConfig.native`/`nativeError` and
+  `LoadedAgent.toolAllowlist` expose parsed state.
+- Agent frontmatter cannot set SSH/connection destinations/executable paths or
+  secrets for native: unknown `browser.native` keys and browser-level
+  `ssh*`, `target`, `destination`, `host`/`hostname`/`port`, `connect`,
+  `command`, `args`, `shell`, `program`, `binary`, `executable*`, `secret*`,
+  `password`, `passphrase`, `privateKey`, `token`, `tokenEnv`, `apiKey`,
+  `credentials` are rejected fail-closed without echoing values. Legacy MCP
+  `tokenFile`/`profileDirName`/`chromeUserDataDir`/`closeOnSettle`/`resumeSession`
+  stay ignored on native (token never read, `token: null`, no control hooks).
+- `resolveNativeRuntimePolicy(agent)` returns `{ ok: true, policy, toolNames,
+  capabilities }` or `{ ok: false, code, message }` (redacted).
+- **Trusted binding.** `createNativeRuntimeExtension({ agent, binding, ... })`
+  accepts a binding object or resolver `({ agent, agentName, sessionId }) =>
+  NativeRuntimeBinding | null`; a binding must match exact
+  `agentName`/`sessionId` (Pi session ID from `ctx.sessionManager.getSessionId()`)
+  and provide only the typed `connect: () => NativeBrowserConnection |
+  Promise<NativeBrowserConnection>` dependency. Missing, mismatched, throwing
+  or session-unavailable bindings fail closed before any connection/tool/fallback.
+  `binding: null` is production fail-closed. Lifecycle options
+  `shutdownTimeoutMs`/`detachTimeoutMs` (defaults `10000`/`5000`),
+  `onCleanup`/`onAudit`/`onActivationBlocked`/`notifyUi` are validated and passed
+  to the existing `createNativeChildExtension`/`openPlaywrightNativeChildResources`
+  factory; active tools are only that factory's explicitly granted subset and
+  `session_shutdown` drains the real lifecycle once (no replay, owned tabs only).
+- **Isolated canary usage.** Import `createNativeRuntimeExtension` (or the same
+  exports from package index) and supply a matching resolver with a fake
+  connection in tests / guarded external harness:
+
+```ts
+const extension = createNativeRuntimeExtension({
+  agent: loadedAgent, // loadAgentConfig with explicit native config + tools allowlist
+  binding: (q) => ({ agentName: q.agentName, sessionId: q.sessionId, connect: () => fakeConnection }),
+  onActivationBlocked: (reason) => blocked.push(reason),
+  onCleanup: (report) => reports.push(report),
+});
+await extension(pi); // async when bound; Pi awaits async extension factories
+await emitSessionStart({ sessionManager: { getSessionId: () => SESSION_ID } });
+```
+
+  Active prompt wording is opt-in via `buildAgentPrompt(agent, { nativeRuntime })`
+  (`active: true` with a policy, or false/omitted for blocked); it advertises
+  only granted tools/capabilities/origins/main-document scope and never MCP,
+  token, or session-name details. Memory remains untrusted data; parent and
+  MCP-omission behavior are unchanged. See
+  [`docs/native-rollout.md`](docs/native-rollout.md) for the exact API and the
+  six-agent compatibility matrix, unsupported requirements, test-profile versus
+  main-login distinctions, and migration next steps. Local tests cover the
+  permitted path and negative controls (invalid config, missing/mismatched
+  binding, grant escalation, disabled/parent, shutdown once, token isolation)
+  using fake connections and temp fixtures only.
+
 ### Rollback preparation (Phase 7 local only)
 
 Current state (2026-12-18): all six browser agents remain **unqualified**

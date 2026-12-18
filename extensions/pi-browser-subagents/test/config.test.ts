@@ -451,3 +451,197 @@ test("rollback gate keeps live qualification blocked while exercising offline re
   assert.equal(complete.evidence.nativeRuntime.status, "blocked");
   assert.equal(complete.evidence.nativeRuntime.overrideAvailable, false);
 });
+
+test("parses explicit native policy config with tool allowlist and ignores legacy MCP fields", async () => {
+  const root = await scratch();
+  try {
+    const content = `---
+name: reddit
+description: Native config fixture
+tools:
+  - read
+  - browser_open
+  - browser_snapshot
+  - browser_click
+browser:
+  backend: native
+  tokenFile: ./token.txt
+  profileDirName: "Profile 1"
+  closeOnSettle: true
+  resumeSession: true
+  chromeUserDataDir: /tmp/legacy-chrome
+  allowedOrigins:
+    - "https://*.reddit.com"
+  blockedOrigins:
+    - "https://ads.reddit.com"
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+      - frames
+      - snapshot
+      - click
+    allowedSchemes:
+      - https
+    maxOutputBytes: 32768
+memory:
+  dir: memory
+---
+
+Research.
+`;
+    const { agentFile, agentDir } = await writeAgent(root, content);
+    await writeFile(path.join(agentDir, "token.txt"), "native-secret-token\n", { mode: 0o600 });
+    const loaded = loadAgentConfig({ env: envFor(agentFile) });
+    assert.ok(loaded?.browser);
+    assert.equal(loaded.browser.backend, "native");
+    assert.equal(loaded.browser.token, null, "legacy token file must not be read for native");
+    assert.equal(loaded.browser.nativeError, null);
+    assert.match(loaded.browser.error ?? "", /native browser backend is blocked/);
+    assert.equal(loaded.browser.closeOnSettle, false);
+    assert.equal(loaded.browser.controlDir, null);
+    assert.equal(loaded.browser.chromeUserDataDir, null);
+    assert.equal(loaded.browser.resumeSession, false);
+    assert.deepEqual(loaded.browser.native?.capabilities, ["navigate", "frames", "snapshot", "click"]);
+    assert.equal(loaded.browser.native?.enforcementMode, "action-content");
+    assert.deepEqual(loaded.browser.native?.allowedSchemes, ["https"]);
+    assert.equal(loaded.browser.native?.maxOutputBytes, 32768);
+    assert.deepEqual(loaded.toolAllowlist, ["read", "browser_open", "browser_snapshot", "browser_click"]);
+    assert.ok(!loaded.warnings.some((warning) => warning.includes("native-secret-token")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid explicit native config fails closed without echoing secrets or fallback", async () => {
+  const base = `---
+name: reddit
+description: Native invalid fixture
+tools:
+  - browser_open
+browser:
+  backend: native
+  allowedOrigins:
+    - "https://fixture.invalid"
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+memory:
+  dir: memory
+---
+
+Research.
+`;
+  const cases: Array<{ label: string; content: string; match: RegExp }> = [
+    {
+      label: "omitted enforcement mode",
+      content: base.replace("    enforcementMode: action-content\n", ""),
+      match: /enforcementMode|action-content/,
+    },
+    {
+      label: "strict pre-request mode",
+      content: base.replace("enforcementMode: action-content", "enforcementMode: pre-request"),
+      match: /enforcementMode|action-content/,
+    },
+    {
+      label: "connection/secret field in native block",
+      content: base.replace(
+        "    capabilities:\n      - navigate\n",
+        "    capabilities:\n      - navigate\n    sshCommand: /bin/evil-ssh\n    target: user@evil.example\n    token: SECRET_NATIVE_TOKEN\n",
+      ),
+      match: /browser\.native configuration is invalid/,
+    },
+    {
+      label: "connection field at browser level",
+      content: base.replace(
+        "  allowedOrigins:\n    - \"https://fixture.invalid\"\n",
+        "  allowedOrigins:\n    - \"https://fixture.invalid\"\n  sshCommand: /bin/evil-ssh\n  target: user@evil.example\n  secret: SECRET_NATIVE_TOKEN\n",
+      ),
+      match: /connection, executable, or secret fields/,
+    },
+    {
+      label: "legacy executable fields at browser level",
+      content: base.replace(
+        "  allowedOrigins:\n    - \"https://fixture.invalid\"\n",
+        "  allowedOrigins:\n    - \"https://fixture.invalid\"\n  command: /legacy/executable\n  args: [\"--legacy\"]\n",
+      ),
+      match: /connection, executable, or secret fields/,
+    },
+    {
+      label: "missing explicit allowed origins",
+      content: base.replace(
+        "  allowedOrigins:\n    - \"https://fixture.invalid\"\n",
+        "",
+      ),
+      match: /allowedOrigins/,
+    },
+    {
+      label: "unsupported evaluate capability",
+      content: base.replace("      - navigate\n", "      - navigate\n      - evaluate\n"),
+      match: /invalid|unsupported/,
+    },
+    {
+      label: "mixed main-document capability",
+      content: base.replace(
+        "      - navigate\n",
+        '      - read_main_document\n      - navigate\n    allowedMainDocumentUrls:\n      - "https://fixture.invalid/doc"\n',
+      ),
+      match: /invalid|main-document|capabilit/i,
+    },
+    {
+      label: "main-document URL with query",
+      content: base.replace(
+        "      - navigate\n",
+        '      - read_main_document\n    allowedMainDocumentUrls:\n      - "https://fixture.invalid/doc?token=SECRET_QUERY"\n',
+      ).replace("  - browser_open\n", "  - browser_read_main_document\n"),
+      match: /invalid|query|URL/i,
+    },
+    {
+      label: "unknown native key",
+      content: base.replace("      - navigate\n", "      - navigate\n    unknownKey: SECRET_NATIVE_TOKEN\n"),
+      match: /browser\.native configuration is invalid/,
+    },
+  ];
+
+  for (const entry of cases) {
+    const fixtureRoot = await scratch();
+    try {
+      const { agentFile } = await writeAgent(fixtureRoot, entry.content);
+      const loaded = loadAgentConfig({ env: envFor(agentFile) });
+      assert.ok(loaded?.browser, entry.label);
+      assert.equal(loaded.browser.backend, "native", entry.label);
+      assert.equal(loaded.browser.token, null, entry.label);
+      assert.equal(loaded.browser.native, null, entry.label);
+      assert.ok(loaded.browser.nativeError, entry.label);
+      assert.match(loaded.browser.error ?? "", entry.match, entry.label);
+      assert.equal(JSON.stringify(loaded.browser).includes("SECRET_NATIVE_TOKEN"), false, entry.label);
+      assert.equal(JSON.stringify(loaded.browser).includes("SECRET_QUERY"), false, entry.label);
+      assert.equal(JSON.stringify(loaded.browser).includes("/bin/evil-ssh"), false, entry.label);
+    } finally {
+      await rm(fixtureRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test("native block is ignored with a warning when MCP is selected", async () => {
+  const root = await scratch();
+  try {
+    const content = BROWSER_AGENT.replace(
+      "browser:\n",
+      "browser:\n  native:\n    enforcementMode: action-content\n    capabilities:\n      - navigate\n",
+    );
+    const { agentFile, agentDir } = await writeAgent(root, content);
+    await writeFile(path.join(agentDir, "token.txt"), "token-value\n", { mode: 0o600 });
+    const loaded = loadAgentConfig({ env: envFor(agentFile) });
+    assert.ok(loaded?.browser);
+    assert.equal(loaded.browser.backend, "mcp");
+    assert.equal(loaded.browser.token, "token-value");
+    assert.equal(loaded.browser.native, null);
+    assert.equal(loaded.browser.nativeError, null);
+    assert.equal(loaded.browser.error, null);
+    assert.ok(loaded.warnings.some((warning) => warning.includes("browser.native is ignored")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

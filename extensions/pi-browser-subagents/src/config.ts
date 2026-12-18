@@ -12,6 +12,8 @@ import path from "node:path";
 
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
+import { normalizeNativePolicy } from "./native/policy.ts";
+
 export const SESSION_COLORS = [
   "blue",
   "red",
@@ -43,6 +45,19 @@ export interface MemoryConfig {
   maxPromptBytes: number;
 }
 
+/**
+ * Explicit per-agent native policy request. Connection details, destinations,
+ * executable paths and secrets are never accepted here; they must come from a
+ * trusted application-provided runtime binding.
+ */
+export interface BrowserNativeConfig {
+  readonly enforcementMode: "action-content";
+  readonly capabilities: readonly string[];
+  readonly allowedMainDocumentUrls?: readonly string[];
+  readonly allowedSchemes?: readonly string[];
+  readonly maxOutputBytes?: number;
+}
+
 export interface BrowserConfig {
   /** Selected backend; omission resolves to "mcp"; null means an invalid selection. */
   backend?: BrowserBackend | null;
@@ -67,6 +82,10 @@ export interface BrowserConfig {
   /** Directory the proxy watches for close requests; null without a run dir. */
   controlDir: string | null;
   timeoutSeconds: number;
+  /** Parsed explicit native policy request; null unless backend native with a valid block. */
+  native?: BrowserNativeConfig | null;
+  /** Redacted validation error for browser.native; null when valid or absent. */
+  nativeError?: string | null;
 }
 
 export interface LoadedAgent {
@@ -77,6 +96,8 @@ export interface LoadedAgent {
   childId: string | null;
   memory: MemoryConfig;
   browser: BrowserConfig | null;
+  /** Explicit tools allowlist from agent frontmatter (empty when omitted). */
+  toolAllowlist?: readonly string[];
   warnings: string[];
 }
 
@@ -268,6 +289,177 @@ function parseChromeUserDataDir(value: unknown, warnings: string[]): string | nu
   return expanded;
 }
 
+const NATIVE_CONFIG_KEYS = new Set([
+  "enforcementMode",
+  "capabilities",
+  "allowedMainDocumentUrls",
+  "allowedSchemes",
+  "maxOutputBytes",
+]);
+
+const NATIVE_FORBIDDEN_BROWSER_KEYS = new Set([
+  "ssh",
+  "sshCommand",
+  "sshTarget",
+  "sshKey",
+  "remoteNodePath",
+  "remoteDebugPort",
+  "remoteHost",
+  "remoteUser",
+  "target",
+  "destination",
+  "host",
+  "hostname",
+  "port",
+  "connect",
+  "command",
+  "args",
+  "shell",
+  "program",
+  "binary",
+  "executable",
+  "executablePath",
+  "secret",
+  "secrets",
+  "password",
+  "passphrase",
+  "privateKey",
+  "token",
+  "tokenEnv",
+  "apiKey",
+  "credentials",
+]);
+
+function safeStringList(value: unknown, maxItems: number, maxLength: number): string[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > maxItems) return null;
+  const items: string[] = [];
+  for (const item of value) {
+    if (
+      typeof item !== "string" ||
+      item.length === 0 ||
+      item.length > maxLength ||
+      /[\u0000-\u001f\u007f]/.test(item)
+    ) {
+      return null;
+    }
+    items.push(item);
+  }
+  return items;
+}
+
+function parseBrowserNativeConfig(
+  raw: unknown,
+  origins: {
+    allowedOrigins: readonly string[];
+    blockedOrigins: readonly string[];
+  },
+): { config: BrowserNativeConfig | null; error: string | null } {
+  if (raw === undefined) return { config: null, error: null };
+  if (!isRecord(raw)) {
+    return { config: null, error: "browser.native configuration is invalid: expected an object" };
+  }
+  if (Object.keys(raw).some((key) => !NATIVE_CONFIG_KEYS.has(key))) {
+    return {
+      config: null,
+      error: "browser.native configuration is invalid: only explicit policy fields are allowed",
+    };
+  }
+  if (raw.enforcementMode !== "action-content") {
+    return {
+      config: null,
+      error: 'browser.native.enforcementMode must be explicitly "action-content"',
+    };
+  }
+  const capabilities = safeStringList(raw.capabilities, 64, 64);
+  if (!capabilities) {
+    return {
+      config: null,
+      error: "browser.native.capabilities must be a non-empty bounded string array",
+    };
+  }
+
+  let allowedMainDocumentUrls: string[] | undefined;
+  if (raw.allowedMainDocumentUrls !== undefined) {
+    const urls = safeStringList(raw.allowedMainDocumentUrls, 8, 2048);
+    if (!urls) {
+      return {
+        config: null,
+        error: "browser.native.allowedMainDocumentUrls must be a non-empty bounded string array",
+      };
+    }
+    allowedMainDocumentUrls = urls;
+  }
+
+  let allowedSchemes: string[] | undefined;
+  if (raw.allowedSchemes !== undefined) {
+    const schemes = safeStringList(raw.allowedSchemes, 2, 8);
+    if (!schemes || schemes.some((scheme) => scheme !== "http" && scheme !== "https")) {
+      return {
+        config: null,
+        error: "browser.native.allowedSchemes may contain only http and https",
+      };
+    }
+    allowedSchemes = schemes;
+  }
+
+  let maxOutputBytes: number | undefined;
+  if (raw.maxOutputBytes !== undefined) {
+    if (
+      typeof raw.maxOutputBytes !== "number" ||
+      !Number.isInteger(raw.maxOutputBytes) ||
+      raw.maxOutputBytes < 128 ||
+      raw.maxOutputBytes > 1_048_576
+    ) {
+      return {
+        config: null,
+        error: "browser.native.maxOutputBytes is outside the supported range",
+      };
+    }
+    maxOutputBytes = raw.maxOutputBytes;
+  }
+
+  if (origins.allowedOrigins.length === 0) {
+    return {
+      config: null,
+      error: "browser.native requires explicit non-empty browser.allowedOrigins",
+    };
+  }
+
+  const normalized = normalizeNativePolicy({
+    enforcementMode: "action-content",
+    capabilities,
+    allowedOrigins: [...origins.allowedOrigins],
+    blockedOrigins: [...origins.blockedOrigins],
+    ...(allowedSchemes === undefined ? {} : { allowedSchemes }),
+    ...(maxOutputBytes === undefined ? {} : { maxOutputBytes }),
+    ...(allowedMainDocumentUrls === undefined
+      ? {}
+      : { allowedMainDocumentUrls: [...allowedMainDocumentUrls] }),
+  });
+  if (!normalized.ok) {
+    const issue = normalized.issues[0] ?? "policy is invalid";
+    return {
+      config: null,
+      error: `browser.native configuration is invalid: ${issue}`,
+    };
+  }
+
+  return {
+    config: Object.freeze({
+      enforcementMode: "action-content" as const,
+      capabilities: Object.freeze([...capabilities]),
+      ...(allowedMainDocumentUrls === undefined
+        ? {}
+        : { allowedMainDocumentUrls: Object.freeze([...allowedMainDocumentUrls]) }),
+      ...(allowedSchemes === undefined
+        ? {}
+        : { allowedSchemes: Object.freeze([...allowedSchemes]) }),
+      ...(maxOutputBytes === undefined ? {} : { maxOutputBytes }),
+    }),
+    error: null,
+  };
+}
+
 function parseBrowserConfig(
   raw: unknown,
   input: {
@@ -356,6 +548,29 @@ function parseBrowserConfig(
     warnings.push("browser.closeOnSettle needs PI_INTERACTIVE_SUBAGENT_RUN_DIR; tabs are not closed when the turn settles");
   }
 
+  const allowedOrigins = stringList(value.allowedOrigins, /[;,]/);
+  const blockedOrigins = stringList(value.blockedOrigins, /[;,]/);
+  let native: BrowserNativeConfig | null = null;
+  let nativeError: string | null = null;
+
+  if (backend === "native") {
+    const forbidden = Object.keys(value).find((key) => NATIVE_FORBIDDEN_BROWSER_KEYS.has(key));
+    if (forbidden !== undefined) {
+      nativeError = "browser.native configuration cannot set connection, executable, or secret fields";
+    } else {
+      const parsedNative = parseBrowserNativeConfig(value.native, { allowedOrigins, blockedOrigins });
+      native = parsedNative.config;
+      nativeError = parsedNative.error;
+    }
+    if (nativeError !== null) {
+      error = nativeError;
+    } else {
+      error = NATIVE_BACKEND_BLOCKED_REASON;
+    }
+  } else if (value.native !== undefined && backend !== null) {
+    warnings.push("browser.native is ignored unless browser.backend is native");
+  }
+
   return {
     backend,
     serverName,
@@ -369,12 +584,14 @@ function parseBrowserConfig(
     sessionColor: parseSessionColor(stringValue(value.sessionColor), warnings),
     background: booleanValue(value.background, true),
     resumeSession,
-    allowedOrigins: stringList(value.allowedOrigins, /[;,]/),
-    blockedOrigins: stringList(value.blockedOrigins, /[;,]/),
+    allowedOrigins,
+    blockedOrigins,
     outputDir,
     closeOnSettle,
     controlDir,
     timeoutSeconds: integerValue(value.timeoutSeconds, 120, 10, 3600),
+    native,
+    nativeError,
   };
 }
 
@@ -461,6 +678,7 @@ export function loadAgentConfig(options: LoadAgentOptions = {}): LoadedAgent | n
     childId,
     memory,
     browser,
+    toolAllowlist: Object.freeze([...toolList]),
     warnings: warnings.map((warning) => oneLine(warning)),
   };
 }
