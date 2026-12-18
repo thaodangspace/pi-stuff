@@ -57,12 +57,36 @@ const SUPPORTED_CAPABILITY_SET = new Set<string>(NATIVE_CAPABILITIES);
 const UNSUPPORTED_CAPABILITY_SET = new Set<string>(NATIVE_UNSUPPORTED_CAPABILITIES);
 const MAX_URL_LENGTH = 8_192;
 
+export type EnforcementMode = "pre-request" | "action-content";
+
+export const NATIVE_ENFORCEMENT_MODES: readonly EnforcementMode[] = Object.freeze([
+  "pre-request",
+  "action-content",
+]);
+
+/**
+ * Capabilities the local Playwright action/content driver can enforce on a
+ * verified owned page. History, popups and interactive actions stay excluded
+ * and fail closed in this mode.
+ */
+export const NATIVE_ACTION_CONTENT_CAPABILITIES = Object.freeze([
+  "navigate",
+  "frames",
+  "snapshot",
+] as const);
+
+export type NativeActionContentCapability = (typeof NATIVE_ACTION_CONTENT_CAPABILITIES)[number];
+
+const ACTION_CONTENT_CAPABILITY_SET = new Set<string>(NATIVE_ACTION_CONTENT_CAPABILITIES);
+
 export const NATIVE_POLICY_DEFAULTS: Readonly<{
   allowedSchemes: readonly ("http" | "https")[];
   maxOutputBytes: number;
+  enforcementMode: EnforcementMode;
 }> = Object.freeze({
   allowedSchemes: Object.freeze(["https"] as ("http" | "https")[]),
   maxOutputBytes: 16_384,
+  enforcementMode: "pre-request" as const,
 });
 
 export const NATIVE_OUTPUT_LIMITS = Object.freeze({
@@ -76,6 +100,8 @@ export interface NativePolicyInput {
   blockedOrigins?: readonly string[];
   allowedSchemes?: readonly string[];
   maxOutputBytes?: number;
+  /** Omission stays strict pre-request; action/content is an explicit trusted opt-in. */
+  enforcementMode?: EnforcementMode;
 }
 
 export interface NormalizedNativePolicy {
@@ -84,6 +110,7 @@ export interface NormalizedNativePolicy {
   readonly blockedOrigins: readonly string[];
   readonly allowedSchemes: readonly ("http" | "https")[];
   readonly maxOutputBytes: number;
+  readonly enforcementMode: EnforcementMode;
 }
 
 export type PolicyParseResult =
@@ -136,6 +163,46 @@ const ENFORCEMENT_KEYS: readonly EnforcementKey[] = [
   "historyDestinationCheck",
   "popupOpenerVerification",
 ];
+
+/**
+ * Explicit trusted action/content guarantees for the FR5 revision. These do not
+ * claim pre-request/network isolation: browser-generated requests can reach
+ * other origins before action/content checks run.
+ */
+export interface ActionContentEnforcementSupport {
+  directNavigationPreDispatch: boolean;
+  postNavigationOriginRevalidation: boolean;
+  frameOriginRevalidation: boolean;
+  contentReadOriginRevalidation: boolean;
+  outputOriginRevalidation: boolean;
+  rejectsHistoryDestinations: boolean;
+  rejectsPopupAdoption: boolean;
+  rejectsUnsupportedActions: boolean;
+}
+
+export type ActionContentEnforcementKey = keyof ActionContentEnforcementSupport;
+
+export const NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS: readonly ActionContentEnforcementKey[] = Object.freeze([
+  "directNavigationPreDispatch",
+  "postNavigationOriginRevalidation",
+  "frameOriginRevalidation",
+  "contentReadOriginRevalidation",
+  "outputOriginRevalidation",
+  "rejectsHistoryDestinations",
+  "rejectsPopupAdoption",
+  "rejectsUnsupportedActions",
+]);
+
+export const NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS: ActionContentEnforcementSupport = Object.freeze({
+  directNavigationPreDispatch: false,
+  postNavigationOriginRevalidation: false,
+  frameOriginRevalidation: false,
+  contentReadOriginRevalidation: false,
+  outputOriginRevalidation: false,
+  rejectsHistoryDestinations: false,
+  rejectsPopupAdoption: false,
+  rejectsUnsupportedActions: false,
+});
 
 export type RequestKind = "document" | "redirect" | "subframe" | "popup-initial";
 
@@ -219,6 +286,15 @@ export function normalizeNativePolicy(input: unknown): PolicyParseResult {
   const issues: string[] = [];
   let unsupportedCapability = false;
 
+  let enforcementMode: EnforcementMode = NATIVE_POLICY_DEFAULTS.enforcementMode;
+  if (input.enforcementMode !== undefined) {
+    if (input.enforcementMode === "pre-request" || input.enforcementMode === "action-content") {
+      enforcementMode = input.enforcementMode;
+    } else {
+      issues.push("enforcementMode must be \"pre-request\" or \"action-content\"");
+    }
+  }
+
   const rawCapabilities = input.capabilities;
   const capabilities: NativeCapability[] = [];
   if (!Array.isArray(rawCapabilities)) {
@@ -238,6 +314,11 @@ export function normalizeNativePolicy(input: unknown): PolicyParseResult {
             ? "capability is not supported by the native backend"
             : "capability is unknown and denied",
         );
+        continue;
+      }
+      if (enforcementMode === "action-content" && !ACTION_CONTENT_CAPABILITY_SET.has(item)) {
+        unsupportedCapability = true;
+        issues.push("capability is not supported in action/content enforcement mode");
         continue;
       }
       if (seen.has(item)) continue;
@@ -307,6 +388,7 @@ export function normalizeNativePolicy(input: unknown): PolicyParseResult {
     blockedOrigins: Object.freeze([...blockedOrigins]),
     allowedSchemes: Object.freeze([...allowedSchemes]),
     maxOutputBytes,
+    enforcementMode,
   };
   return { ok: true, policy: Object.freeze(policy) };
 }
@@ -405,6 +487,45 @@ export function evaluateNavigation(policy: NormalizedNativePolicy, url: unknown)
   return evaluateRequest(policy, { kind: "document", url });
 }
 
+/**
+ * Check the current top-level document origin/scheme independently of whether
+ * the agent may trigger navigation itself (for post-navigation reads/output).
+ */
+export function evaluateDocumentOrigin(policy: NormalizedNativePolicy, url: unknown): PolicyDecision {
+  if (policy.capabilities.includes("navigate")) return evaluateNavigation(policy, url);
+  const probeCapabilities: NativeCapability[] = [...policy.capabilities, "navigate"];
+  const probePolicy: NormalizedNativePolicy = {
+    ...policy,
+    capabilities: Object.freeze(probeCapabilities),
+  };
+  return evaluateNavigation(probePolicy, url);
+}
+
+export interface PageContentOriginInput {
+  url: unknown;
+  frameUrls: unknown;
+}
+
+/**
+ * Check the actual page URL and every relevant child-frame origin. Denied
+ * decisions stay generic and never echo URLs, origins or query strings.
+ */
+export function evaluatePageContentOrigins(
+  policy: NormalizedNativePolicy,
+  input: unknown,
+): PolicyDecision {
+  if (!isRecord(input) || !Array.isArray(input.frameUrls)) {
+    return denied("Page content is not permitted by policy");
+  }
+  const top = evaluateDocumentOrigin(policy, input.url);
+  if (!top.allowed) return top;
+  for (const frameUrl of input.frameUrls) {
+    const decision = evaluateFrame(policy, frameUrl);
+    if (!decision.allowed) return decision;
+  }
+  return top;
+}
+
 export function evaluateRedirect(policy: NormalizedNativePolicy, url: unknown): PolicyDecision {
   return evaluateRequest(policy, { kind: "redirect", url });
 }
@@ -421,8 +542,20 @@ export function evaluatePopup(
   return evaluateRequest(policy, { kind: "popup-initial", url, openerOwned });
 }
 
-/** Enforcement the driver must declare before a policy may create a page. */
-export function requiredEnforcement(policy: Pick<NormalizedNativePolicy, "capabilities">): EnforcementSupport {
+/** Pre-request enforcement the driver must declare before a strict policy may create a page. */
+export function requiredEnforcement(
+  policy: Pick<NormalizedNativePolicy, "capabilities"> & { enforcementMode?: EnforcementMode },
+): EnforcementSupport {
+  if ((policy.enforcementMode ?? "pre-request") === "action-content") {
+    return {
+      preRequestNavigation: false,
+      preRequestRedirects: false,
+      preRequestFrames: false,
+      preRequestPopupInitial: false,
+      historyDestinationCheck: false,
+      popupOpenerVerification: false,
+    };
+  }
   return {
     preRequestNavigation: true,
     preRequestRedirects: true,
@@ -439,6 +572,32 @@ export function missingEnforcement(
 ): EnforcementKey[] {
   const missing: EnforcementKey[] = [];
   for (const key of ENFORCEMENT_KEYS) {
+    if (required[key] && support?.[key] !== true) missing.push(key);
+  }
+  return missing;
+}
+
+export function requiredActionContentEnforcement(
+  _policy?: Pick<NormalizedNativePolicy, "capabilities" | "enforcementMode">,
+): ActionContentEnforcementSupport {
+  return {
+    directNavigationPreDispatch: true,
+    postNavigationOriginRevalidation: true,
+    frameOriginRevalidation: true,
+    contentReadOriginRevalidation: true,
+    outputOriginRevalidation: true,
+    rejectsHistoryDestinations: true,
+    rejectsPopupAdoption: true,
+    rejectsUnsupportedActions: true,
+  };
+}
+
+export function missingActionContentEnforcement(
+  required: ActionContentEnforcementSupport,
+  support: Partial<ActionContentEnforcementSupport> | undefined,
+): ActionContentEnforcementKey[] {
+  const missing: ActionContentEnforcementKey[] = [];
+  for (const key of NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS) {
     if (required[key] && support?.[key] !== true) missing.push(key);
   }
   return missing;

@@ -42,11 +42,21 @@ made (see the Phase 7 section at the end). Local Phase 3 remediation at base
 safe typed primitives (`src/native/playwright-driver.ts`,
 `test/playwright-driver.test.ts`) without implementing a `SessionDriver` or
 activation: public per-page APIs cannot satisfy the required pre-request
-enforcement without forbidden shared-context hooks, so the full driver remains
-blocked and fails closed before resource access (see the Phase 3 remediation
-section at the end). No
-tokens, credentials, page bodies, endpoints or profile file contents are
-recorded here.
+enforcement without forbidden shared-context hooks, so strict pre-request
+policies remain refused and fail closed before resource access (see the Phase 3
+remediation section at the end). Revised FR5 local remediation at base
+`3ebc223` adds an explicit trusted `action-content` enforcement mode and a
+concrete `PlaywrightSessionDriver` for bounded direct navigation plus read-only
+snapshots on verified owned pages (`src/native/{playwright-driver,policy,
+session,ownership}.ts`, tests, `README.md`, this doc). Strict `pre-request`
+policies remain strict and refused by this driver; action/content is not
+network isolation and browser-generated traffic can precede checks. No
+activation, registration, config/agent edit, browser, VM, network, account or
+profile access occurred, all live gates remain **blocked/unverified**, all six
+agents remain **unqualified (0/6)**, and `agents/slack/index.md` was untouched
+(see the Phase 3 action/content remediation section at the end). No tokens,
+credentials, page bodies, endpoints or profile file contents are recorded
+here.
 
 ## Pins and measurement contract
 
@@ -1740,3 +1750,209 @@ requires an approved enforcement architecture and authorized live driver; no
 browser/VM evidence was collected here; Phase 2-7 live gates, separate macOS
 principal, and manual VNC takeover/handback remain blocked/not run as recorded
 above.
+
+
+## Phase 3 remediation 2: action/content Playwright driver (local only; base `3ebc223`)
+
+Status: local-only remediation of the approved FR5 revision. Changed files:
+`src/native/{playwright-driver,policy,session,ownership}.ts`,
+`test/{playwright-driver,policy,session,snapshot}.test.ts`, `README.md`, this
+doc. `src/native/snapshot.ts`, activation/config/agent files, `index.ts`,
+`setup.sh`, skills, commands and fixtures were not changed;
+`agents/slack/index.md` remains untouched as found. No real VM, Chrome,
+browser, network, SSH tunnel, profile, token, account, permission, registration,
+deployment or push was accessed or performed. **Local synthetic tests are not
+browser-behavior or live security evidence.** Prior Phase 2-7 live gates remain
+**blocked**; all live Phase 3 evidence remains **pending (never passed)**;
+separate macOS principal and manual VNC takeover/handback remain **NOT RUN /
+UNVERIFIED**; all six agents remain **unqualified (0/6)** with no default switch
+authorized. `npm run test:vm -- --child` still refuses with exit `2` when
+prerequisites are absent.
+
+### Approved FR5 revision and explicit enforcement mode
+
+The user explicitly approved dropping universal network prevention ONLY in
+favor of **action/content enforcement**. Network traffic is not isolated:
+browser-generated requests (initial/redirect/subframe documents, service
+workers and popup initial requests) may reach other origins before any
+action/content check detects them. Existing strict pre-request policies remain
+strict, unchanged, and ineligible for the per-page Playwright driver; there is
+no silent downgrade and no override flag.
+
+`src/native/policy.ts`:
+
+- `EnforcementMode = "pre-request" | "action-content"`;
+  `NATIVE_ENFORCEMENT_MODES = ["pre-request", "action-content"]` (frozen).
+- `NATIVE_POLICY_DEFAULTS.enforcementMode = "pre-request"` (unchanged strict
+  default); `allowedSchemes = ["https"]` and `maxOutputBytes = 16384` remain
+  unchanged. `NativePolicyInput.enforcementMode?` is optional;
+  `NormalizedNativePolicy.enforcementMode` is always populated. Any value other
+  than the two exact strings (including null/empty/case variants) is rejected as
+  `invalid_configuration` with a generic message; no fallback to strict.
+- `NATIVE_ACTION_CONTENT_CAPABILITIES = ["navigate", "frames", "snapshot"]`
+  (frozen). An `action-content` policy requesting any other capability
+  (`history`, `popups`, `click`, `type`, `select`, `press`, `scroll`, `wait`,
+  `tabs`, `close`, `screenshot`, unsupported/unknown capabilities) is rejected
+  as `unsupported_capability`. Strict policies keep their full existing
+  capability behavior.
+- `ActionContentEnforcementSupport` keys (all required true for action/content):
+  `directNavigationPreDispatch`, `postNavigationOriginRevalidation`,
+  `frameOriginRevalidation`, `contentReadOriginRevalidation`,
+  `outputOriginRevalidation`, `rejectsHistoryDestinations`,
+  `rejectsPopupAdoption`, `rejectsUnsupportedActions`.
+  `NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS`,
+  `NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS` (all false),
+  `requiredActionContentEnforcement()` (all true),
+  `missingActionContentEnforcement(required, support)`.
+- `requiredEnforcement(policy)` keeps the exact strict pre-request requirements
+  for omitted/`pre-request` policies; for `action-content` it returns all six
+  pre-request flags `false` (no pre-request guarantee is claimed or required).
+- Pure origin helpers: `evaluateDocumentOrigin(policy, url)` checks the actual
+  top-level origin/scheme even when the agent lacks `navigate`, and
+  `evaluatePageContentOrigins(policy, { url, frameUrls })` checks the page URL
+  plus every relevant child-frame origin (frame capability + allow/block list +
+  supported scheme). Denials stay generic and never echo URLs/origins/secrets.
+
+`src/native/playwright-driver.ts`:
+
+- `PLAYWRIGHT_PER_PAGE_ENFORCEMENT` remains frozen with all six pre-request
+  flags `false`; limitations/assessment exports are unchanged. The driver never
+  reports a pre-request flag true in action/content mode.
+- Action/content exports: `PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES` (same
+  `["navigate", "frames", "snapshot"]`), `PLAYWRIGHT_ACTION_CONTENT_DEFAULTS =
+  { navigationTimeoutMs: 15000 }`, `PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT` (all
+  eight guarantees true, frozen) and `PLAYWRIGHT_ACTION_CONTENT_LIMITATION`
+  (explicitly documents that browser-generated network traffic can reach other
+  origins before detection and that this is not pre-request/network isolation;
+  history, popups and interactive actions are excluded).
+- `preflightPlaywrightDriver(policyInput)` (pure, no browser/context access)
+  keeps the prior strict refusal (`ok:false`,
+  `code:"unsupported_enforcement"`, same `missing` flags). It now also returns
+  `mode`, `actionContentRequired`, `actionContentSupported` and
+  `missingActionContent` (null/empty as appropriate). For an explicit
+  `action-content` policy with allowed capabilities it returns `ok:true`,
+  `missing:[]`, `missingActionContent:[]`, `required` all false and
+  `actionContentRequired/Supported` all true. Invalid policies and excluded
+  capabilities are refused before resource access. Existing override fields are
+  still ignored.
+- `assertPlaywrightDriverSupported(policyInput)` throws the typed refusal for
+  strict/unsupported policies and returns the normalized policy for a supported
+  action/content policy.
+- `openPlaywrightDriverSession({ policy, connection, context })` now returns a
+  concrete `PlaywrightSessionDriver` for a supported explicit `action-content`
+  policy, and still rejects strict/unsupported/invalid policies before reading
+  or calling `connection.browser`, `connection.detach`, `context` or any page.
+- `PlaywrightSessionDriver` implements `SessionDriver` against pinned public
+  Playwright types (`Browser`, `BrowserContext`, `Page`): `enforcementMode:
+  "action-content"`, `enforcement` all pre-request flags false,
+  `actionContentEnforcement` all true, `actionContentCapabilities` as above. It
+  composes the existing `PlaywrightOwnedPageRegistry` (fresh owned page identity
+  via `context.newPage()`) and `PlaywrightConnectionLifecycle`
+  (`browser.on('disconnected')` and injected transport-only `detach`). Public
+  methods: `createFreshPage`, `verifyPage`, `getSnapshotSource`,
+  `installPageGuard` (throws `unsupported_enforcement`; no pre-request guard),
+  `installPopupListener` (per-page `page.on('popup')` refusal observer that
+  never calls admission, adopts, inspects, navigates or closes a popup),
+  `navigate` (validates direct target with `evaluateNavigation` before
+  dispatch, then `page.goto(url, { signal, timeout: 15000 })`, then rechecks
+  actual page/frame origins; history/redirect failures fail closed; navigation
+  failures return `failed/outcome_unknown` with no raw error text),
+  `goBack`/`goForward` (`blocked/unsupported_capability`, no page access),
+  `peekHistory` (`null`), `onFault`, `detach`, `dispose`, `connectionState`.
+  It never uses shared-context hooks, raw CDP, JavaScript evaluation, arbitrary
+  transfers, page adoption, `context.close()` or `browser.close()`.
+
+`src/native/session.ts`:
+
+- `SessionDriver` adds optional `enforcementMode?`, `actionContentEnforcement?`
+  and `actionContentCapabilities?`. `createSession()` strict policies keep the
+  existing pre-request check and additionally reject an `action-content` driver;
+  action/content policies require driver `enforcementMode === "action-content"`,
+  all required action/content guarantees true, a capability array and a policy
+  capability subset, failing closed (`unsupported_enforcement` /
+  `unsupported_capability`) before `createFreshPage()`.
+- Action/content sessions skip pre-request page guard installation (driver
+  `installPageGuard` is not called) while still installing the popup refusal
+  listener. `navigate` validates the explicit target before dispatch and
+  revalidates actual page/frame origins after navigation/redirect; snapshot
+  capture checks actual page/frame origins before reading and again before
+  returning output, comparing a URL/frame fingerprint to reject navigation/
+  frame races; continuation rechecks actual origins and the frozen fingerprint
+  before returning output; any denied/raced/invalid/unknown/closed result is
+  rejected with a generic error and invalidates snapshots/refs/cursors. Content
+  fingerprints clear on navigation, tab switch, handback, disconnect and close.
+  Handback (`resume`) in action/content mode also requires the snapshot source
+  and revalidates top-level and child-frame origins before returning active,
+  then requires a fresh snapshot. Driver `failed/outcome_unknown` side effects
+  mark the tab `uncertain`; uncertain actions are never replayed. Existing
+  strict behavior remains unchanged.
+
+`src/native/ownership.ts`: `admitPopup()` denies an action/content policy
+immediately as `policy_denied` and remembers/rejects the popup page without
+adoption (defense in depth; action/content policy also excludes `popups`).
+
+### Exact limits and excluded capabilities
+
+- Enforcement is action/content only, never pre-request or network isolation.
+  Network requests can precede checks; no guarantee is made about traffic
+  generated by redirects, service workers, subframes or popup initial requests.
+- Supported policy capabilities in this mode: `navigate`, `frames` (for
+  validating relevant child-frame origins) and `snapshot` (read-only). Excluded
+  fail-closed capabilities: `history`, `popups`, `click`, `type`, `select`,
+  `press`, `scroll`, `wait`, `tabs`, `close`, `screenshot`; `evaluate`, upload/
+  download/file transfer, dialog/hover/raw CDP/JavaScript and arbitrary actions
+  remain unsupported/denied. Trusted session cleanup still closes only verified
+  owned pages.
+- Only a fresh page created through the registry is operated on; existing/
+  peer/human pages and popups are never adopted or touched. Bounded navigation
+  uses public `page.goto` with a 15000 ms timeout and abort signal; snapshots use
+  public `ariaSnapshotJSON`/`getByRef` via the existing bounded snapshot library.
+- Actual pages/frames are inspected through public `page.url()`, `page.frames()`
+  and `frame.isDetached()/parentFrame()/url()`. Unsupported schemes (including
+  `about:blank`), malformed/missing frame data, denied origins/frames, closed or
+  unknown identity, and content changing during read all fail closed without raw
+  error or page-content leakage.
+- DOM mutations that do not change the page/frames URL are not observable
+  without hooks or evaluation; interactive mutation-triggering actions are
+  excluded in this mode. Navigation, snapshot replacement, handback, disconnect,
+  close and observed URL/frame changes invalidate refs/cursors.
+- No shared-context hooks (`context.route/on/off/pages/close/newContext`),
+  `browser.close()`, raw CDP automation, JS evaluation, arbitrary file transfers,
+  uncertain replay or takeover weakening. Pause/handback continues to block
+  automation/cleanup and require revalidation plus a fresh snapshot.
+- **Live status remains unverified**: no real VM, browser, network, profile,
+  token, account, permission, registration or deployment was used. All synthetic
+  results below are local-only and cannot qualify any agent or pass any live
+  gate (separate macOS principal and VNC remain NOT RUN / UNVERIFIED).
+
+### Local synthetic verification (passed; not live evidence)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck && npm test
+# pass (tsc --noEmit); 154 tests, 0 failures
+node --test test/playwright-driver.test.ts test/policy.test.ts test/session.test.ts test/snapshot.test.ts
+# pass: 50 tests, 0 failures (10 playwright-driver + 9 policy + 20 session + 11 snapshot)
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --child
+# exit 2: status=blocked; Phase 5 child gate preserved; missing prerequisites listed;
+# native runtime blocked; live child evidence pending; no external access
+cd ../.. && git diff --check
+# pass
+```
+
+New synthetic coverage (prior assertions preserved): strict refusal before
+resource access and explicit pre-request mode; action/content preflight honesty
+(all pre-request flags false, all action/content guarantees true); invalid/
+unsupported mode and capability refusals; positive end-to-end driver-through-
+engine bounded navigation + read-only snapshot + frozen continuation + cleanup
+on an owned page; denied direct URL zero dispatch; redirected forbidden page no
+read/action/output; changed page/frame origins denied before read and races
+during read rejected without output; stale ref/cursor invalidation on
+navigation/race; unknown/closed identity rejected; popup event never adopted or
+closed; peer-session/human-page isolation; disconnect leaves owned tab untouched
+and reports unconfirmed cleanup; detach uses only injected host detach; uncertain
+navigation failure is never replayed; takeover pause/handback origin/frame
+revalidation and fresh snapshot; action/content policy composition with bounded
+frozen snapshots.

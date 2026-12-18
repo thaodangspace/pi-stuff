@@ -1,21 +1,25 @@
 /**
- * Playwright per-page driver feasibility and safe local primitives
- * (Phase 3 remediation, unregistered and fail-closed).
+ * Playwright per-page driver and safe local primitives (Phase 3 FR5
+ * remediation, unregistered and local-only).
  *
- * The pinned public `playwright-core` per-page APIs cannot enforce the required
- * pre-request guarantees (initial popup requests, redirect targets, frame
- * requests across service workers, or history destinations) without a
- * shared-context hook. This module therefore:
- * - records the exact per-page API limitations and declares every unsupported
- *   enforcement guarantee as `false`;
- * - provides a fail-closed preflight/gate that refuses unsupported sessions
- *   before touching any browser, context, page or detach resource;
- * - provides only isolated typed primitives for future composition: fresh
- *   owned page creation/identity tracking and disconnect/detach lifecycle.
+ * The pinned public `playwright-core` per-page APIs cannot enforce pre-request
+ * guarantees (initial popup requests, redirect targets, frame requests across
+ * service workers, or history destinations) without a forbidden shared-context
+ * hook. This module therefore:
+ * - keeps strict `pre-request` policies refused fail-closed before touching any
+ *   browser, context, page or detach resource, and never claims pre-request
+ *   flags;
+ * - implements an explicit trusted `action-content` mode for verified owned
+ *   pages: bounded direct navigation and read-only snapshots, with pre-dispatch
+ *   target validation and post-navigation / pre-read / pre-output page and frame
+ *   origin checks. It is action/content enforcement, not network isolation:
+ *   browser-generated network traffic (redirects, subframes, service workers,
+ *   popup initial requests) can reach other origins before checks run;
+ * - fails closed on history, popups, interactive actions, unknown frames and
+ *   unsupported schemes; never uses shared-context hooks, raw CDP, JavaScript
+ *   evaluation, arbitrary transfers, page adoption or browser close.
  *
- * It does not implement `SessionDriver`, does not install page/context hooks,
- * does not use raw CDP, never adopts existing pages, never launches Chrome and
- * never closes a browser or shared context. No production code imports it.
+ * No production code registers or activates this module.
  */
 import { randomUUID } from "node:crypto";
 
@@ -24,17 +28,29 @@ import type { Browser, BrowserContext, Page } from "playwright-core";
 import { PLAYWRIGHT_CORE_PIN, type NativeBrowserConnection } from "./connection.ts";
 import type { NativePageHandle } from "./ownership.ts";
 import {
+  evaluateNavigation,
+  evaluatePageContentOrigins,
+  missingActionContentEnforcement,
   missingEnforcement,
+  NATIVE_ACTION_CONTENT_CAPABILITIES,
   normalizeNativePolicy,
+  requiredActionContentEnforcement,
   requiredEnforcement,
+  type ActionContentEnforcementKey,
+  type ActionContentEnforcementSupport,
   type EnforcementKey,
+  type EnforcementMode,
   type EnforcementSupport,
   type NormalizedNativePolicy,
 } from "./policy.ts";
 import {
   NativeSessionError,
   type DriverFaultKind,
+  type DriverOperationResult,
   type FreshPage,
+  type PageGuardHandle,
+  type PopupListener,
+  type PreRequestGuard,
   type SessionDriver,
 } from "./session.ts";
 import type { SnapshotPage } from "./snapshot.ts";
@@ -45,6 +61,27 @@ export const PLAYWRIGHT_DRIVER_DEFAULTS = Object.freeze({
   pageIdentityPrefix: "pwpage_",
   identityMaxLength: 128,
 });
+
+export const PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES = NATIVE_ACTION_CONTENT_CAPABILITIES;
+
+export const PLAYWRIGHT_ACTION_CONTENT_DEFAULTS = Object.freeze({
+  navigationTimeoutMs: 15_000,
+});
+
+export const PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT: Readonly<ActionContentEnforcementSupport> =
+  Object.freeze({
+    directNavigationPreDispatch: true,
+    postNavigationOriginRevalidation: true,
+    frameOriginRevalidation: true,
+    contentReadOriginRevalidation: true,
+    outputOriginRevalidation: true,
+    rejectsHistoryDestinations: true,
+    rejectsPopupAdoption: true,
+    rejectsUnsupportedActions: true,
+  });
+
+export const PLAYWRIGHT_ACTION_CONTENT_LIMITATION =
+  "Action/content enforcement validates explicit navigation URLs before dispatch and rechecks actual page and relevant frame origins after navigation/redirect and before content reads and output. It is not pre-request or network isolation: browser-generated requests (including redirects, service workers, subframes and popup initial requests) can reach other origins before detection. History destinations, popups and interactive actions are excluded and fail closed.";
 
 export interface PlaywrightEnforcementLimitation {
   readonly supported: false;
@@ -156,10 +193,14 @@ export function assessPlaywrightPerPageEnforcement(): PlaywrightPerPageAssessmen
 export interface PlaywrightDriverPreflightReady {
   readonly ok: true;
   readonly code: null;
+  readonly mode: EnforcementMode;
   readonly policy: NormalizedNativePolicy;
   readonly required: EnforcementSupport;
   readonly supported: Readonly<EnforcementSupport>;
+  readonly actionContentRequired: ActionContentEnforcementSupport;
+  readonly actionContentSupported: Readonly<ActionContentEnforcementSupport>;
   readonly missing: readonly [];
+  readonly missingActionContent: readonly [];
   readonly issues: readonly string[];
   readonly message: string;
 }
@@ -167,10 +208,14 @@ export interface PlaywrightDriverPreflightReady {
 export interface PlaywrightDriverPreflightRefused {
   readonly ok: false;
   readonly code: "invalid_configuration" | "unsupported_capability" | "unsupported_enforcement";
+  readonly mode: EnforcementMode | null;
   readonly policy: NormalizedNativePolicy | null;
   readonly required: EnforcementSupport | null;
   readonly supported: Readonly<EnforcementSupport>;
+  readonly actionContentRequired: ActionContentEnforcementSupport | null;
+  readonly actionContentSupported: Readonly<ActionContentEnforcementSupport>;
   readonly missing: readonly EnforcementKey[];
+  readonly missingActionContent: readonly ActionContentEnforcementKey[];
   readonly issues: readonly string[];
   readonly message: string;
 }
@@ -178,6 +223,7 @@ export interface PlaywrightDriverPreflightRefused {
 export type PlaywrightDriverPreflight = PlaywrightDriverPreflightReady | PlaywrightDriverPreflightRefused;
 
 const EMPTY_MISSING: readonly [] = Object.freeze([] as []);
+const EMPTY_MISSING_ACTION: readonly [] = Object.freeze([] as []);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -187,9 +233,16 @@ function frozenEnforcement(support: EnforcementSupport): EnforcementSupport {
   return Object.freeze({ ...support });
 }
 
+function frozenActionContent(
+  support: ActionContentEnforcementSupport,
+): Readonly<ActionContentEnforcementSupport> {
+  return Object.freeze({ ...support });
+}
+
 /**
  * Pure fail-closed preflight. It never calls browser, context, page or detach
- * APIs and accepts no enforcement override flags.
+ * APIs and accepts no enforcement override flags. Omitted enforcementMode stays
+ * strict pre-request and remains refused by the per-page Playwright driver.
  */
 export function preflightPlaywrightDriver(policyInput: unknown): PlaywrightDriverPreflight {
   const parsed = normalizeNativePolicy(policyInput);
@@ -197,37 +250,96 @@ export function preflightPlaywrightDriver(policyInput: unknown): PlaywrightDrive
     return Object.freeze({
       ok: false,
       code: parsed.code,
+      mode: null,
       policy: null,
       required: null,
       supported: PLAYWRIGHT_PER_PAGE_ENFORCEMENT,
+      actionContentRequired: null,
+      actionContentSupported: PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT,
       missing: Object.freeze([] as EnforcementKey[]),
+      missingActionContent: EMPTY_MISSING_ACTION,
       issues: Object.freeze([...parsed.issues]),
       message: `Invalid native policy for Playwright driver: ${parsed.issues.join("; ")}`,
     });
   }
-  const required = frozenEnforcement(requiredEnforcement(parsed.policy));
-  const missing = missingEnforcement(required, PLAYWRIGHT_PER_PAGE_ENFORCEMENT);
-  if (missing.length > 0) {
+  const mode = parsed.policy.enforcementMode;
+  if (mode === "pre-request") {
+    const required = frozenEnforcement(requiredEnforcement(parsed.policy));
+    const missing = missingEnforcement(required, PLAYWRIGHT_PER_PAGE_ENFORCEMENT);
     return Object.freeze({
       ok: false,
       code: "unsupported_enforcement",
+      mode,
       policy: parsed.policy,
       required,
       supported: PLAYWRIGHT_PER_PAGE_ENFORCEMENT,
+      actionContentRequired: null,
+      actionContentSupported: PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT,
       missing: Object.freeze([...missing]),
+      missingActionContent: EMPTY_MISSING_ACTION,
       issues: Object.freeze([] as string[]),
       message: `Playwright per-page APIs cannot enforce required pre-request guarantees: ${missing.join(", ")}`,
+    });
+  }
+  const actionContentRequired = frozenActionContent(requiredActionContentEnforcement(parsed.policy));
+  const missingActionContent = missingActionContentEnforcement(
+    actionContentRequired,
+    PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT,
+  );
+  const preRequestRequired = frozenEnforcement(requiredEnforcement(parsed.policy));
+  if (missingActionContent.length > 0) {
+    return Object.freeze({
+      ok: false,
+      code: "unsupported_enforcement",
+      mode,
+      policy: parsed.policy,
+      required: preRequestRequired,
+      supported: PLAYWRIGHT_PER_PAGE_ENFORCEMENT,
+      actionContentRequired,
+      actionContentSupported: PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT,
+      missing: EMPTY_MISSING,
+      missingActionContent: Object.freeze([...missingActionContent]),
+      issues: Object.freeze([] as string[]),
+      message: `Playwright action/content enforcement is incomplete: ${missingActionContent.join(", ")}`,
+    });
+  }
+  const supportedContentCapabilities = new Set<string>(PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES);
+  const unsupportedCapabilities = parsed.policy.capabilities.filter(
+    (capability) => !supportedContentCapabilities.has(capability),
+  );
+  if (unsupportedCapabilities.length > 0) {
+    return Object.freeze({
+      ok: false,
+      code: "unsupported_capability",
+      mode,
+      policy: parsed.policy,
+      required: preRequestRequired,
+      supported: PLAYWRIGHT_PER_PAGE_ENFORCEMENT,
+      actionContentRequired,
+      actionContentSupported: PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT,
+      missing: EMPTY_MISSING,
+      missingActionContent: EMPTY_MISSING_ACTION,
+      issues: Object.freeze(
+        unsupportedCapabilities.map(
+          (capability) => `capability ${capability} is not supported in action/content enforcement mode`,
+        ),
+      ),
+      message: `Playwright action/content driver does not support requested capabilities: ${unsupportedCapabilities.join(", ")}`,
     });
   }
   return Object.freeze({
     ok: true,
     code: null,
+    mode,
     policy: parsed.policy,
-    required,
+    required: preRequestRequired,
     supported: PLAYWRIGHT_PER_PAGE_ENFORCEMENT,
+    actionContentRequired,
+    actionContentSupported: PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT,
     missing: EMPTY_MISSING,
+    missingActionContent: EMPTY_MISSING_ACTION,
     issues: Object.freeze([] as string[]),
-    message: "Playwright per-page enforcement is supported",
+    message: "Playwright action/content enforcement is supported for verified owned pages",
   });
 }
 
@@ -249,17 +361,14 @@ export interface PlaywrightDriverOpenOptions {
 }
 
 /**
- * Session-facing gate. Any current native policy fails the per-page preflight,
- * so this rejects before touching connection, context, page or detach methods.
+ * Open the concrete Playwright action/content driver after a passing preflight.
+ * Strict pre-request policies and unsupported capabilities are refused before
+ * touching connection, context, page or detach methods.
  */
-export async function openPlaywrightDriverSession(options: PlaywrightDriverOpenOptions): Promise<never> {
-  if (!isRecord(options)) {
-    throw new NativeSessionError("invalid_configuration", "Invalid Playwright driver options");
-  }
-  const preflight = preflightPlaywrightDriver(options.policy);
-  if (!preflight.ok) throw new NativeSessionError(preflight.code, preflight.message);
-  // Defensive refusal even if the fixed assessment were ever revised.
-  throw new NativeSessionError("unsupported_enforcement", "Playwright per-page session driver is unavailable");
+export async function openPlaywrightDriverSession(
+  options: PlaywrightDriverOpenOptions,
+): Promise<PlaywrightSessionDriver> {
+  return new PlaywrightSessionDriver(options);
 }
 
 const IDENTITY_PATTERN = new RegExp(
@@ -277,6 +386,85 @@ function isPlaywrightPage(value: unknown): value is Page {
 
 function snapshotPageOf(page: Page): SnapshotPage {
   return page as unknown as SnapshotPage;
+}
+
+interface PlaywrightContentState {
+  readonly url: string;
+  readonly frameUrls: readonly string[];
+  readonly fingerprint: string;
+}
+
+/** Inspect the actual page and relevant child-frame origins via public APIs only. */
+function inspectPlaywrightContentState(page: Page): PlaywrightContentState {
+  const pageRecord = page as unknown as Record<string, unknown>;
+  if (typeof pageRecord.url !== "function") {
+    throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+  }
+  let pageUrl: unknown;
+  try {
+    pageUrl = (pageRecord.url as () => unknown).call(page);
+  } catch {
+    throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+  }
+  if (typeof pageUrl !== "string" || pageUrl.length === 0) {
+    throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+  }
+  if (typeof pageRecord.frames !== "function") {
+    throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+  }
+  let frames: unknown;
+  try {
+    frames = (pageRecord.frames as () => unknown).call(page);
+  } catch {
+    throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+  }
+  if (!Array.isArray(frames) || frames.length === 0) {
+    throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+  }
+  const frameUrls: string[] = [];
+  for (const frame of frames) {
+    if (!isRecord(frame)) {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    if (typeof frame.isDetached !== "function" || typeof frame.parentFrame !== "function") {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    let detached: unknown;
+    try {
+      detached = (frame.isDetached as () => unknown).call(frame);
+    } catch {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    if (typeof detached !== "boolean") {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    if (detached) continue;
+    let parent: unknown;
+    try {
+      parent = (frame.parentFrame as () => unknown).call(frame);
+    } catch {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    if (parent === null) continue;
+    if (typeof frame.url !== "function") {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    let frameUrl: unknown;
+    try {
+      frameUrl = (frame.url as () => unknown).call(frame);
+    } catch {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    if (typeof frameUrl !== "string") {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    frameUrls.push(frameUrl);
+  }
+  return {
+    url: pageUrl,
+    frameUrls,
+    fingerprint: JSON.stringify([pageUrl, frameUrls]),
+  };
 }
 
 /** Typed handle around one fresh Playwright page with its opaque identity. */
@@ -528,5 +716,203 @@ export class PlaywrightConnectionLifecycle implements Pick<SessionDriver, "onFau
     }
     this.#state = "detached";
     this.#removeBrowserListener();
+  }
+}
+
+/**
+ * Concrete SessionDriver for explicit trusted action/content policies only.
+ *
+ * It uses the existing fresh-page identity registry and disconnect/detach
+ * lifecycle, keeps every pre-request flag honestly false, and exposes only
+ * bounded direct navigation plus read-only snapshot sources for verified owned
+ * pages. History, popup admission, interactive actions, pre-request guards and
+ * page adoption fail closed.
+ */
+export class PlaywrightSessionDriver implements SessionDriver {
+  readonly enforcement: Readonly<EnforcementSupport> = PLAYWRIGHT_PER_PAGE_ENFORCEMENT;
+  readonly enforcementMode = "action-content" as const;
+  readonly actionContentEnforcement = PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT;
+  readonly actionContentCapabilities = PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES;
+  readonly #policy: NormalizedNativePolicy;
+  readonly #registry: PlaywrightOwnedPageRegistry;
+  readonly #lifecycle: PlaywrightConnectionLifecycle;
+  readonly #faultCleanupUnsubscribe: () => void;
+  readonly #popupDisposers = new Set<() => void>();
+
+  constructor(options: PlaywrightDriverOpenOptions) {
+    if (!isRecord(options)) {
+      throw new NativeSessionError("invalid_configuration", "Invalid Playwright driver options");
+    }
+    const preflight = preflightPlaywrightDriver(options.policy);
+    if (!preflight.ok) throw new NativeSessionError(preflight.code, preflight.message);
+    this.#policy = preflight.policy;
+    this.#registry = new PlaywrightOwnedPageRegistry(options.context);
+    this.#lifecycle = new PlaywrightConnectionLifecycle(options.connection);
+    this.#faultCleanupUnsubscribe = this.#lifecycle.onFault(() => {
+      this.#disposePopupListeners();
+    });
+  }
+
+  get connectionState(): PlaywrightConnectionLifecycleState {
+    return this.#lifecycle.state;
+  }
+
+  createFreshPage(): Promise<FreshPage> {
+    return this.#registry.createFreshPage();
+  }
+
+  verifyPage(page: NativePageHandle, identity: string): boolean {
+    return this.#registry.verifyPage(page, identity);
+  }
+
+  getSnapshotSource(page: NativePageHandle): SnapshotPage | null {
+    return this.#registry.getSnapshotSource(page);
+  }
+
+  installPageGuard(_page: NativePageHandle, _guard: PreRequestGuard): PageGuardHandle {
+    throw new NativeSessionError(
+      "unsupported_enforcement",
+      "Pre-request page guards are not supported in action/content enforcement mode",
+    );
+  }
+
+  async installPopupListener(
+    page: NativePageHandle,
+    _listener: PopupListener,
+  ): Promise<() => void> {
+    const rawPage = this.#ownedRawPage(page);
+    if (!rawPage) throw new NativeSessionError("ownership_lost", "Page is not an owned open tab");
+    const pageRecord = rawPage as unknown as Record<string, unknown>;
+    if (typeof pageRecord.on !== "function" || typeof pageRecord.off !== "function") {
+      throw new NativeSessionError("unsupported_enforcement", "Popup observation is unavailable");
+    }
+    // Popup initial requests may already have been sent. Never admit, adopt,
+    // route, inspect, navigate or close a popup page from this listener.
+    const handler = (_popup: unknown): void => undefined;
+    try {
+      (pageRecord.on as (event: string, listener: (popup: unknown) => void) => unknown).call(
+        rawPage,
+        "popup",
+        handler,
+      );
+    } catch {
+      throw new NativeSessionError("unsupported_enforcement", "Popup observation is unavailable");
+    }
+    let active = true;
+    const dispose = (): void => {
+      if (!active) return;
+      active = false;
+      this.#popupDisposers.delete(dispose);
+      try {
+        (pageRecord.off as (event: string, listener: (popup: unknown) => void) => unknown).call(
+          rawPage,
+          "popup",
+          handler,
+        );
+      } catch {
+        // Best-effort local unsubscription; no page resource is closed.
+      }
+    };
+    this.#popupDisposers.add(dispose);
+    return dispose;
+  }
+
+  async navigate(
+    page: NativePageHandle,
+    url: string,
+    options: { signal: AbortSignal },
+  ): Promise<DriverOperationResult> {
+    const signal = options?.signal;
+    if (signal?.aborted) return { status: "cancelled" };
+    const rawPage = this.#ownedRawPage(page);
+    if (!rawPage) return { status: "blocked", code: "ownership_lost" };
+    const decision = evaluateNavigation(this.#policy, url);
+    if (!decision.allowed) return { status: "blocked", code: decision.code };
+    const pageRecord = rawPage as unknown as Record<string, unknown>;
+    if (typeof pageRecord.goto !== "function") {
+      return { status: "blocked", code: "unsupported_enforcement" };
+    }
+    if (signal?.aborted) return { status: "cancelled" };
+    try {
+      await (pageRecord.goto as (url: string, options: {
+        signal?: AbortSignal;
+        timeout?: number;
+      }) => Promise<unknown>).call(rawPage, decision.normalizedUrl, {
+        signal,
+        timeout: PLAYWRIGHT_ACTION_CONTENT_DEFAULTS.navigationTimeoutMs,
+      });
+    } catch {
+      // After dispatch the navigation outcome is uncertain; never replay it.
+      return { status: "failed", code: "outcome_unknown" };
+    }
+    if (!this.#ownedRawPage(page)) {
+      return { status: "failed", code: "outcome_unknown" };
+    }
+    let state: PlaywrightContentState;
+    try {
+      state = inspectPlaywrightContentState(rawPage);
+    } catch {
+      return { status: "failed", code: "outcome_unknown" };
+    }
+    const content = evaluatePageContentOrigins(this.#policy, {
+      url: state.url,
+      frameUrls: state.frameUrls,
+    });
+    if (!content.allowed) return { status: "blocked", code: content.code };
+    return { status: "ok" };
+  }
+
+  async goBack(_page: NativePageHandle, _options: { signal: AbortSignal }): Promise<DriverOperationResult> {
+    return { status: "blocked", code: "unsupported_capability" };
+  }
+
+  async goForward(_page: NativePageHandle, _options: { signal: AbortSignal }): Promise<DriverOperationResult> {
+    return { status: "blocked", code: "unsupported_capability" };
+  }
+
+  async peekHistory(_page: NativePageHandle, _direction: "back" | "forward"): Promise<string | null> {
+    return null;
+  }
+
+  onFault(listener: (fault: DriverFaultKind) => void): () => void {
+    return this.#lifecycle.onFault(listener);
+  }
+
+  async detach(options: { timeoutMs?: number } = {}): Promise<void> {
+    await this.#lifecycle.detach(options);
+    this.#disposePopupListeners();
+  }
+
+  dispose(): void {
+    this.#disposePopupListeners();
+    try {
+      this.#faultCleanupUnsubscribe();
+    } catch {
+      // Best-effort local unsubscription.
+    }
+    this.#lifecycle.dispose();
+  }
+
+  #ownedRawPage(page: NativePageHandle): Page | null {
+    if (!(page instanceof PlaywrightOwnedPageHandle)) return null;
+    if (!this.#registry.isOwnedHandle(page)) return null;
+    let closed: boolean;
+    try {
+      closed = page.isClosed();
+    } catch {
+      return null;
+    }
+    if (closed) return null;
+    return page.page;
+  }
+
+  #disposePopupListeners(): void {
+    for (const dispose of [...this.#popupDisposers]) {
+      try {
+        dispose();
+      } catch {
+        // Best-effort local unsubscription.
+      }
+    }
   }
 }

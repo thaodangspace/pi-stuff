@@ -6,17 +6,25 @@ import {
   assessNativeAgent,
   boundOutput,
   checkCapability,
+  evaluateDocumentOrigin,
   evaluateFrame,
   evaluateNavigation,
+  evaluatePageContentOrigins,
   evaluatePopup,
   evaluateRedirect,
   evaluateRequest,
+  missingActionContentEnforcement,
   missingEnforcement,
+  NATIVE_ACTION_CONTENT_CAPABILITIES,
+  NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS,
+  NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS,
   NATIVE_ENFORCEMENT_DEFAULTS,
+  NATIVE_ENFORCEMENT_MODES,
   NATIVE_OUTPUT_LIMITS,
   NATIVE_POLICY_DEFAULTS,
   normalizeNativePolicy,
   partitionNativeAgents,
+  requiredActionContentEnforcement,
   requiredEnforcement,
   type NativePolicyInput,
   type NormalizedNativePolicy,
@@ -280,4 +288,187 @@ test("output is bounded before it reaches the caller without splitting UTF-8", (
   assert.equal(bounded.text.length, 64);
 
   assert.throws(() => boundOutput(policy, 42), TypeError);
+});
+
+
+test("action/content enforcement mode is explicit, distinct from strict defaults and excludes unsupported capabilities", () => {
+  assert.deepEqual([...NATIVE_ENFORCEMENT_MODES], ["pre-request", "action-content"]);
+  assert.equal(Object.isFrozen(NATIVE_ENFORCEMENT_MODES), true);
+  assert.equal(NATIVE_POLICY_DEFAULTS.enforcementMode, "pre-request");
+  assert.deepEqual([...NATIVE_ACTION_CONTENT_CAPABILITIES], ["navigate", "frames", "snapshot"]);
+  assert.equal(Object.isFrozen(NATIVE_ACTION_CONTENT_CAPABILITIES), true);
+
+  const strictDefault = normalizeNativePolicy({
+    capabilities: ["navigate", "history", "popups"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+  });
+  assert.equal(strictDefault.ok, true);
+  if (strictDefault.ok) {
+    assert.equal(strictDefault.policy.enforcementMode, "pre-request");
+    const required = requiredEnforcement(strictDefault.policy);
+    assert.equal(required.preRequestNavigation, true);
+    assert.equal(required.preRequestRedirects, true);
+    assert.equal(required.preRequestFrames, true);
+    assert.equal(required.preRequestPopupInitial, true);
+    assert.equal(required.historyDestinationCheck, true);
+    assert.equal(required.popupOpenerVerification, true);
+  }
+  const explicitStrict = normalizeNativePolicy({
+    capabilities: ["navigate"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "pre-request",
+  });
+  assert.equal(explicitStrict.ok, true);
+  if (explicitStrict.ok) {
+    assert.equal(explicitStrict.policy.enforcementMode, "pre-request");
+    assert.equal(requiredEnforcement(explicitStrict.policy).preRequestNavigation, true);
+  }
+
+  for (const badMode of [null, "", "none", "action_content", "pre_request", "PREREQUEST", true, 1]) {
+    const rejected = normalizeNativePolicy({
+      capabilities: ["navigate"],
+      allowedOrigins: ["https://*.fixture.invalid"],
+      enforcementMode: badMode,
+    });
+    assert.equal(rejected.ok, false);
+    if (!rejected.ok) assert.equal(rejected.code, "invalid_configuration");
+  }
+
+  const actionContent = normalizeNativePolicy({
+    capabilities: ["navigate", "frames", "snapshot"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+  });
+  assert.equal(actionContent.ok, true);
+  if (!actionContent.ok) return;
+  assert.equal(actionContent.policy.enforcementMode, "action-content");
+  assert.deepEqual(actionContent.policy.capabilities, ["navigate", "frames", "snapshot"]);
+
+  const noPreRequest = requiredEnforcement(actionContent.policy);
+  assert.deepEqual(noPreRequest, {
+    preRequestNavigation: false,
+    preRequestRedirects: false,
+    preRequestFrames: false,
+    preRequestPopupInitial: false,
+    historyDestinationCheck: false,
+    popupOpenerVerification: false,
+  });
+  const actionRequired = requiredActionContentEnforcement(actionContent.policy);
+  for (const key of NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS) {
+    assert.equal(actionRequired[key], true);
+    assert.equal(NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS[key], false);
+  }
+  assert.deepEqual(
+    missingActionContentEnforcement(actionRequired, NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS),
+    [...NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS],
+  );
+  assert.deepEqual(missingActionContentEnforcement(actionRequired, actionRequired), []);
+  const oneMissing = { ...actionRequired, rejectsPopupAdoption: false };
+  assert.deepEqual(missingActionContentEnforcement(actionRequired, oneMissing), [
+    "rejectsPopupAdoption",
+  ]);
+
+  for (const capability of [
+    "history",
+    "popups",
+    "click",
+    "type",
+    "select",
+    "press",
+    "scroll",
+    "wait",
+    "tabs",
+    "close",
+    "screenshot",
+    "evaluate",
+    "unknown-capability",
+  ]) {
+    const rejected = normalizeNativePolicy({
+      capabilities: ["navigate", "snapshot", capability],
+      allowedOrigins: ["https://*.fixture.invalid"],
+      enforcementMode: "action-content",
+    });
+    assert.equal(rejected.ok, false, `${capability} must be excluded from action/content mode`);
+    if (!rejected.ok) assert.equal(rejected.code, "unsupported_capability");
+  }
+});
+
+test("action/content origin helpers validate actual pages and frames without leaking secrets", () => {
+  const snapshotOnly = policyOf({
+    capabilities: ["snapshot"],
+    allowedOrigins: ["https://allowed.invalid"],
+  });
+  assert.equal(
+    evaluateDocumentOrigin(snapshotOnly, "https://allowed.invalid/path?token=SECRET").allowed,
+    true,
+  );
+  for (const badUrl of [
+    "https://denied.invalid/path?token=SECRET",
+    "javascript:alert('SECRET')",
+    "data:text/html,SECRET",
+    "file:///etc/passwd",
+    "about:blank",
+    "https://user:pass@allowed.invalid/",
+  ]) {
+    const denied = evaluateDocumentOrigin(snapshotOnly, badUrl);
+    assertDenied(denied, ["SECRET", "denied.invalid", "javascript:", "file:", "about:", "user:pass"]);
+  }
+
+  const actionPolicy = policyOf({
+    capabilities: ["navigate", "frames", "snapshot"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    blockedOrigins: ["https://blocked.fixture.invalid"],
+    enforcementMode: "action-content",
+  });
+  const allowed = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://www.fixture.invalid/page?token=SECRET",
+    frameUrls: ["https://www.fixture.invalid/frame", "https://sub.fixture.invalid/child"],
+  });
+  assert.equal(allowed.allowed, true);
+
+  const deniedTop = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://denied.invalid/page?secret=SECRET",
+    frameUrls: [],
+  });
+  assertDenied(deniedTop, ["SECRET", "denied.invalid", "token="]);
+  const deniedFrame = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://www.fixture.invalid/page",
+    frameUrls: ["https://denied.invalid/frame?secret=SECRET"],
+  });
+  assertDenied(deniedFrame, ["SECRET", "denied.invalid", "frame?"]);
+  const deniedBlockedFrame = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://www.fixture.invalid/page",
+    frameUrls: ["https://blocked.fixture.invalid/frame"],
+  });
+  assertDenied(deniedBlockedFrame, ["blocked.fixture.invalid"]);
+  const deniedSchemeFrame = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://www.fixture.invalid/page",
+    frameUrls: ["about:blank"],
+  });
+  assertDenied(deniedSchemeFrame, ["about:blank"]);
+  const malformed = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://www.fixture.invalid/page",
+    frameUrls: "not-an-array",
+  });
+  assertDenied(malformed, ["fixture.invalid"]);
+
+  const noFrameCapability = policyOf({
+    capabilities: ["navigate", "snapshot"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+  });
+  assert.equal(
+    evaluatePageContentOrigins(noFrameCapability, {
+      url: "https://www.fixture.invalid/page",
+      frameUrls: [],
+    }).allowed,
+    true,
+  );
+  assertDenied(
+    evaluatePageContentOrigins(noFrameCapability, {
+      url: "https://www.fixture.invalid/page",
+      frameUrls: ["https://www.fixture.invalid/frame"],
+    }),
+    ["fixture.invalid"],
+  );
 });

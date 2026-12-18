@@ -17,6 +17,7 @@ import {
   type SessionDriver,
 } from "../src/native/session.ts";
 import type {
+  ActionContentEnforcementSupport,
   EnforcementSupport,
   NativeErrorCode,
   NativePolicyInput,
@@ -1317,4 +1318,354 @@ test("late snapshot capture after timeout or cancellation cannot mutate refs or 
     await session.close();
     engine.dispose();
   }
+});
+
+
+const ACTION_CONTENT_ENFORCEMENT: ActionContentEnforcementSupport = Object.freeze({
+  directNavigationPreDispatch: true,
+  postNavigationOriginRevalidation: true,
+  frameOriginRevalidation: true,
+  contentReadOriginRevalidation: true,
+  outputOriginRevalidation: true,
+  rejectsHistoryDestinations: true,
+  rejectsPopupAdoption: true,
+  rejectsUnsupportedActions: true,
+});
+
+const NO_PRE_REQUEST_ENFORCEMENT: EnforcementSupport = Object.freeze({
+  preRequestNavigation: false,
+  preRequestRedirects: false,
+  preRequestFrames: false,
+  preRequestPopupInitial: false,
+  historyDestinationCheck: false,
+  popupOpenerVerification: false,
+});
+
+class SessionActionPage extends FakePage implements SnapshotPage<SnapshotLocator> {
+  snapshotTree: unknown = [
+    { role: "main", children: [{ role: "button", name: "One", ref: "e1" }] },
+  ];
+  readonly childFrameUrls: string[] = [];
+  snapshotHook?: (page: SessionActionPage) => void;
+  actionAriaCalls = 0;
+  actionGetByRefCalls = 0;
+
+  constructor(identity: string) {
+    super(identity, "about:blank");
+  }
+
+  async ariaSnapshotJSON(_options?: SnapshotAriaOptions): Promise<unknown> {
+    this.actionAriaCalls += 1;
+    this.snapshotHook?.(this);
+    return structuredClone(this.snapshotTree);
+  }
+
+  getByRef(_ref: string): SnapshotLocator {
+    this.actionGetByRefCalls += 1;
+    return {
+      ariaSnapshotJSON: async () => structuredClone(this.snapshotTree),
+      count: async () => 1,
+    };
+  }
+
+  frames(): Array<{
+    isDetached(): boolean;
+    parentFrame(): unknown;
+    url(): string;
+  }> {
+    const mainFrame = {
+      isDetached: () => false,
+      parentFrame: () => null,
+      url: () => this.url(),
+    };
+    return [
+      mainFrame,
+      ...this.childFrameUrls.map((frameUrl) => ({
+        isDetached: () => false,
+        parentFrame: () => mainFrame,
+        url: () => frameUrl,
+      })),
+    ];
+  }
+}
+
+class SessionActionDriver extends FakeDriver {
+  override enforcement: Partial<EnforcementSupport> = NO_PRE_REQUEST_ENFORCEMENT;
+  readonly enforcementMode = "action-content" as const;
+  actionContentEnforcement: Partial<ActionContentEnforcementSupport> = ACTION_CONTENT_ENFORCEMENT;
+  actionContentCapabilities: readonly string[] = ["navigate", "frames", "snapshot"];
+  readonly actionPages: SessionActionPage[] = [];
+  actionGuardCalls = 0;
+  navigateDestination?: (page: SessionActionPage) => void;
+
+  override async createFreshPage(): Promise<{ page: NativePageHandle; identity: string }> {
+    this.createFreshCalls += 1;
+    const identity = this.nextIdentity();
+    const page = new SessionActionPage(identity);
+    this.identities.set(page, identity);
+    this.pages.push(page);
+    this.actionPages.push(page);
+    return { page, identity };
+  }
+
+  getSnapshotSource(page: NativePageHandle): SnapshotPage | null {
+    return page instanceof SessionActionPage ? page : null;
+  }
+
+  override async installPageGuard(
+    _page: NativePageHandle,
+    _guard: PreRequestGuard,
+  ): Promise<PageGuardHandle> {
+    this.actionGuardCalls += 1;
+    throw new NativeSessionError(
+      "unsupported_enforcement",
+      "Action/content mode has no pre-request page guard",
+    );
+  }
+
+  override async navigate(
+    page: NativePageHandle,
+    url: string,
+    options: { signal: AbortSignal },
+  ): Promise<DriverOperationResult> {
+    this.navigateCalls += 1;
+    if (options.signal.aborted) return { status: "cancelled" };
+    const actionPage = page as SessionActionPage;
+    actionPage.setUrl(url);
+    this.navigateDestination?.(actionPage);
+    return { status: "ok" };
+  }
+}
+
+test("action/content mode requires explicit matching driver mode and guarantees before creating pages", async () => {
+  const strictPolicy = {
+    capabilities: ["navigate", "snapshot"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+  };
+  const actionPolicy = {
+    capabilities: ["navigate", "frames", "snapshot"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+  } as const;
+
+  const strictDriver = new FakeDriver();
+  const strictEngine = makeEngine(strictDriver);
+  await expectCode(strictEngine.createSession({ policy: actionPolicy }), "unsupported_enforcement");
+  assert.equal(strictDriver.createFreshCalls, 0);
+  assert.equal(strictDriver.guardInstallCalls, 0);
+
+  const strictPolicyDriver = new SessionActionDriver();
+  const strictPolicyEngine = makeEngine(strictPolicyDriver);
+  await expectCode(strictPolicyEngine.createSession({ policy: strictPolicy }), "unsupported_enforcement");
+  assert.equal(strictPolicyDriver.createFreshCalls, 0);
+  assert.equal(strictPolicyDriver.guardInstallCalls, 0);
+  assert.equal(strictPolicyDriver.actionGuardCalls, 0);
+
+  const missingGuarantee = new SessionActionDriver();
+  missingGuarantee.actionContentEnforcement = {
+    ...ACTION_CONTENT_ENFORCEMENT,
+    rejectsPopupAdoption: false,
+  };
+  const missingEngine = makeEngine(missingGuarantee);
+  await expectCode(missingEngine.createSession({ policy: actionPolicy }), "unsupported_enforcement");
+  assert.equal(missingGuarantee.createFreshCalls, 0);
+
+  const missingCapability = new SessionActionDriver();
+  missingCapability.actionContentCapabilities = ["navigate", "snapshot"];
+  const missingCapabilityEngine = makeEngine(missingCapability);
+  await expectCode(
+    missingCapabilityEngine.createSession({ policy: actionPolicy }),
+    "unsupported_capability",
+  );
+  assert.equal(missingCapability.createFreshCalls, 0);
+
+  for (const capability of ["history", "popups", "click", "type", "tabs", "close"]) {
+    const driver = new SessionActionDriver();
+    const engine = makeEngine(driver);
+    await expectCode(
+      engine.createSession({
+        policy: {
+          capabilities: ["navigate", "snapshot", capability],
+          allowedOrigins: ["https://*.fixture.invalid"],
+          enforcementMode: "action-content",
+        },
+      }),
+      "unsupported_capability",
+    );
+    assert.equal(driver.createFreshCalls, 0);
+    engine.dispose();
+  }
+
+  const okDriver = new SessionActionDriver();
+  const okEngine = makeEngine(okDriver);
+  const session = await okEngine.createSession({ policy: actionPolicy });
+  const page = okDriver.actionPages[0];
+  assert.ok(page);
+  assert.equal(okDriver.createFreshCalls, 1);
+  assert.equal(okDriver.actionGuardCalls, 0, "action/content installs no pre-request guard");
+  assert.equal(okDriver.popupListenerInstallCalls, 1);
+  assert.equal(session.state, "active");
+  const report = await session.close();
+  assert.equal(report.closed, 1);
+  assert.equal(page.closeCalls, 1);
+  okEngine.dispose();
+});
+
+test("action/content session revalidates actual page/frame origins and rejects races before read/output", async () => {
+  const driver = new SessionActionDriver();
+  const engine = makeEngine(driver);
+  const policy = makePolicy({
+    capabilities: ["navigate", "frames", "snapshot"],
+    enforcementMode: "action-content",
+  });
+  const session = await engine.createSession({ policy });
+  const page = driver.actionPages[0];
+  assert.ok(page);
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+
+  driver.navigateDestination = (target) => {
+    target.setUrl("https://denied.invalid/redirect?secret=SECRET_REDIRECT");
+  };
+  const redirectError = await expectCode(
+    session.navigate(tab.id, "https://www.fixture.invalid/start"),
+    "policy_denied",
+  );
+  assert.equal(redirectError.message.includes("SECRET"), false);
+  assert.equal(driver.navigateCalls, 1);
+  assert.equal(session.ownedTabs()[0]?.generation, 0);
+  assert.equal(page.actionAriaCalls, 0);
+  await expectCode(session.snapshot({ maxBytes: 16_384 }), "policy_denied");
+  assert.equal(page.actionAriaCalls, 0, "forbidden redirect is never read");
+
+  driver.navigateDestination = (target) => target.setUrl("https://www.fixture.invalid/ok");
+  const nav = await session.navigate(tab.id, "https://www.fixture.invalid/ok");
+  assert.equal(nav.generation, 1);
+  const initial = await session.snapshot({ maxBytes: 16_384 });
+  assert.equal(page.actionAriaCalls, 1);
+  assert.equal(snapshotRefFor(initial.text, "One"), "r1");
+
+  page.snapshotTree = Array.from({ length: 8 }, (_, index) => ({
+    role: "button",
+    name: `Action ${index} ${"y".repeat(30)}`,
+    ref: `e${index + 1}`,
+  }));
+  const paged = await session.snapshot({ maxBytes: 128 });
+  assert.equal(page.actionAriaCalls, 2);
+  assert.ok(paged.nextCursor);
+  const oldCursor = paged.nextCursor;
+  const oldRefs = new Set([...paged.text.matchAll(/\[ref=(r[0-9]+)\]/g)].map((match) => match[1] ?? ""));
+  const continued = await session.continueSnapshot({ tabId: tab.id, cursor: oldCursor });
+  assert.equal(continued.snapshotId, paged.snapshotId);
+  assert.equal(page.actionAriaCalls, 2, "continuation uses the frozen snapshot");
+
+  page.snapshotTree = [{ role: "main", children: [{ role: "button", name: "One", ref: "e1" }] }];
+  driver.navigateDestination = (target) => target.setUrl("https://www.fixture.invalid/second");
+  await session.navigate(tab.id, "https://www.fixture.invalid/second");
+  assert.equal(session.ownedTabs()[0]?.generation, 2);
+  await expectCode(session.continueSnapshot({ tabId: tab.id, cursor: oldCursor }), "stale_ref");
+  const fresh = await session.snapshot({ maxBytes: 16_384 });
+  assert.equal(page.actionAriaCalls, 3);
+  assert.notEqual(fresh.snapshotId, paged.snapshotId);
+  const freshRef = snapshotRefFor(fresh.text, "One");
+  assert.equal(oldRefs.has(freshRef), false, "visible refs are never reused");
+
+  page.childFrameUrls.push("https://denied.invalid/frame?secret=SECRET_FRAME");
+  const frameError = await expectCode(session.snapshot({ maxBytes: 16_384 }), "policy_denied");
+  assert.equal(frameError.message.includes("SECRET"), false);
+  assert.equal(frameError.message.includes("denied.invalid"), false);
+  assert.equal(page.actionAriaCalls, 3, "denied frame is rejected before read");
+  page.childFrameUrls.length = 0;
+
+  driver.navigateDestination = undefined;
+  page.setUrl("https://www.fixture.invalid/base");
+  const base = await session.snapshot({ maxBytes: 16_384 });
+  assert.equal(page.actionAriaCalls, 4);
+  const baseRef = snapshotRefFor(base.text, "One");
+
+  page.snapshotHook = (target) => {
+    target.childFrameUrls.length = 0;
+    target.childFrameUrls.push("https://other.fixture.invalid/frame");
+  };
+  const frameRace = await expectCode(session.snapshot({ maxBytes: 16_384 }), "stale_ref");
+  assert.equal(frameRace.message.includes("fixture.invalid"), false);
+  assert.equal(page.actionAriaCalls, 5);
+  page.snapshotHook = undefined;
+  page.childFrameUrls.length = 0;
+
+  page.setUrl("https://www.fixture.invalid/base");
+  const baseAgain = await session.snapshot({ maxBytes: 16_384 });
+  assert.equal(page.actionAriaCalls, 6);
+  const baseAgainRef = snapshotRefFor(baseAgain.text, "One");
+  assert.notEqual(baseAgainRef, baseRef);
+
+  page.snapshotHook = (target) => target.setUrl("https://denied.invalid/race?secret=SECRET_RACE");
+  const originRace = await expectCode(session.snapshot({ maxBytes: 16_384 }), "policy_denied");
+  assert.equal(originRace.message.includes("SECRET"), false);
+  assert.equal(page.actionAriaCalls, 7);
+  page.snapshotHook = undefined;
+
+  page.setUrl("https://www.fixture.invalid/recovered");
+  const recovered = await session.snapshot({ maxBytes: 16_384 });
+  assert.equal(page.actionAriaCalls, 8);
+  const recoveredRef = snapshotRefFor(recovered.text, "One");
+  assert.notEqual(recoveredRef, baseAgainRef);
+
+  page.closed = true;
+  const closedError = await expectCode(session.snapshot({ maxBytes: 16_384 }), "ownership_lost");
+  assert.equal(closedError.message.includes("SECRET"), false);
+  assert.equal(page.actionAriaCalls, 8, "closed/unknown page is rejected before read");
+  const report = await session.close();
+  assert.equal(report.lost, 1);
+  assert.equal(report.unconfirmed, true);
+  assert.equal(page.closeCalls, 0);
+  engine.dispose();
+});
+
+test("action/content takeover blocks automation and revalidates page/frame origins on handback", async () => {
+  const driver = new SessionActionDriver();
+  const engine = makeEngine(driver);
+  const policy = makePolicy({
+    capabilities: ["navigate", "frames", "snapshot"],
+    enforcementMode: "action-content",
+  });
+  const session = await engine.createSession({ policy });
+  const page = driver.actionPages[0];
+  assert.ok(page);
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+  driver.navigateDestination = (target) => target.setUrl("https://www.fixture.invalid/start");
+  await session.navigate(tab.id, "https://www.fixture.invalid/start");
+  const initial = await session.snapshot({ maxBytes: 16_384 });
+  const oldRef = snapshotRefFor(initial.text, "One");
+  assert.equal(page.actionAriaCalls, 1);
+
+  await session.pause();
+  assert.equal(session.state, "paused");
+  await expectCode(session.navigate(tab.id, "https://www.fixture.invalid/next"), "policy_denied");
+  assert.equal(driver.navigateCalls, 1);
+  await expectCode(session.snapshot({ maxBytes: 16_384 }), "policy_denied");
+  assert.equal(page.actionAriaCalls, 1);
+  await expectCode(session.close(), "policy_denied");
+  assert.equal(page.closeCalls, 0);
+
+  page.childFrameUrls.push("https://denied.invalid/frame");
+  await expectCode(session.resume(), "policy_denied");
+  assert.equal(session.state, "paused");
+  page.childFrameUrls.length = 0;
+  page.setUrl("https://denied.invalid/handback");
+  await expectCode(session.resume(), "policy_denied");
+  assert.equal(session.state, "paused");
+
+  page.setUrl("https://www.fixture.invalid/after");
+  await session.resume();
+  assert.equal(session.state, "active");
+  await expectCode(session.continueSnapshot({ tabId: tab.id, cursor: "cur_fake" }), "stale_ref");
+  const fresh = await session.snapshot({ maxBytes: 16_384 });
+  assert.equal(page.actionAriaCalls, 2);
+  const freshRef = snapshotRefFor(fresh.text, "One");
+  assert.notEqual(freshRef, oldRef);
+  await session.close();
+  assert.equal(page.closeCalls, 1);
+  engine.dispose();
 });

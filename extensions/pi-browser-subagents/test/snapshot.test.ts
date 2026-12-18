@@ -1103,3 +1103,54 @@ test("keeps per-tab snapshots isolated until replacement or session-wide invalid
   );
   assert.equal(snapA2.snapshotId.includes(" "), false);
 });
+
+test("action/content policies preserve bounded frozen snapshots and stale-ref invalidation", async () => {
+  const parsed = normalizeNativePolicy({
+    capabilities: ["navigate", "snapshot"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+  });
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.equal(parsed.policy.enforcementMode, "action-content");
+  const manager = makeManager({ policy: parsed.policy });
+  const page = new FakePage(longListTree(24));
+  const first = await manager.capture({
+    tabId: TAB_A,
+    generation: 0,
+    source: page,
+    maxBytes: 256,
+  });
+  assert.equal(first.truncated, true);
+  assert.ok(first.nextCursor);
+  const frozenCursor = first.nextCursor;
+  const oldRefs = new Set(refsIn(first.text));
+  const continued = await manager.continue({ tabId: TAB_A, generation: 0, cursor: frozenCursor });
+  assert.equal(continued.snapshotId, first.snapshotId);
+  assert.equal(continued.bytes <= 256, true);
+  assert.equal(page.snapshotCalls, 1);
+
+  manager.invalidate("navigation", TAB_A);
+  await expectCode(
+    manager.continue({ tabId: TAB_A, generation: 0, cursor: frozenCursor }),
+    "stale_ref",
+  );
+  const rebuilt = await manager.capture({
+    tabId: TAB_A,
+    generation: 1,
+    source: page,
+    maxBytes: 512,
+  });
+  const newRefs = refsIn(rebuilt.text);
+  assert.ok(newRefs.length > 0);
+  for (const ref of newRefs) assert.equal(oldRefs.has(ref), false, `ref ${ref} was reused`);
+  manager.invalidate("mutation", TAB_A);
+  await expectCode(
+    manager.resolveRef({ tabId: TAB_A, generation: 1, ref: newRefs[0] as string, source: page }),
+    "stale_ref",
+  );
+  await expectCode(
+    manager.continue({ tabId: TAB_A, generation: 1, cursor: rebuilt.nextCursor ?? "cur_missing" }),
+    "stale_ref",
+  );
+});

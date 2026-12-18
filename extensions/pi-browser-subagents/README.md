@@ -215,6 +215,41 @@ needs `mcp__foo__*` in its `tools` list. The default `browser` avoids the common
 The extension always adds `--extension` and the token env. The token is never
 placed in argv, run metadata, the system prompt, or tool results.
 
+## Native action/content Playwright driver (Phase 3 remediation, local only)
+
+The approved FR5 revision adds an explicit trusted `action-content` enforcement
+mode distinct from the strict default. Strict `pre-request` policies are
+unchanged and still refused by the per-page Playwright driver before any
+browser/context/page/detach access; `action-content` must be opted into
+explicitly in the trusted policy and never silently downgrades a strict policy.
+`src/native/playwright-driver.ts` now provides a concrete
+`PlaywrightSessionDriver` (behind `openPlaywrightDriverSession`) for verified
+owned pages with bounded direct navigation (`page.goto`, 15 s timeout/abort)
+and read-only snapshots, using the existing fresh-page identity registry and
+detach lifecycle. It keeps every pre-request flag `false`, excludes history,
+popups, interactive actions, tabs/close, screenshots, evaluation, transfers,
+raw CDP and shared-context hooks, and fails closed on unsupported capabilities,
+schemes, frames, unknown identity and navigation/frame races.
+
+**This is action/content enforcement, not network isolation.** Direct
+navigation URLs are validated before dispatch, and actual page plus relevant
+child-frame origins are rechecked after navigation/redirect, before content
+reads/output, and on handback; however browser-generated requests (redirects,
+service workers, subframes and popup initial requests) can reach other origins
+before checks run. Popup initial requests are handled as potentially already
+sent and are never adopted or closed. DOM mutations that do not change the page/
+frame URL are not observable without excluded hooks/evaluation.
+
+Local synthetic tests live in `test/{playwright-driver,policy,session,snapshot}.test.ts`
+(fake browser/context/page objects only; no real browser, VM, network, profile or
+token). **Live status is unverified**: all Phase 2-7 live gates remain blocked,
+separate macOS principal and VNC takeover/handback remain NOT RUN / UNVERIFIED,
+all agents remain unqualified (0/6), and no activation, registration, config/
+agent edit, deployment or push was made. `npm run test:vm -- --child` still
+refuses with exit `2` when prerequisites are absent. See
+[`docs/native-rollout.md`](docs/native-rollout.md) for exact API fields, limits,
+test commands and results.
+
 ## Native backend selection and rollback (Phases 5 and 7 local only)
 
 `browser.backend` is validated before any token read, MCP registration or

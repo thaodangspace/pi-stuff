@@ -300,6 +300,10 @@ export class OwnershipRegistry {
       if (pageHandle) this.#rememberSeen(pageHandle, input?.identity);
       return failure("invalid_configuration", "Invalid popup policy");
     }
+    if ((input.policy as NormalizedNativePolicy).enforcementMode === "action-content") {
+      if (pageHandle) this.#rememberSeen(pageHandle, input?.identity);
+      return failure("policy_denied", "Popups are not supported in action/content enforcement mode");
+    }
     const capability = checkCapability(input.policy, "popups");
     if (!capability.allowed) {
       if (pageHandle) this.#rememberSeen(pageHandle, input?.identity);

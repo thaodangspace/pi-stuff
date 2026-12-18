@@ -21,13 +21,19 @@ import {
 import {
   boundOutput,
   checkCapability,
+  evaluateDocumentOrigin,
   evaluateFrame,
   evaluateNavigation,
+  evaluatePageContentOrigins,
   evaluateRequest,
+  missingActionContentEnforcement,
   missingEnforcement,
   normalizeNativePolicy,
+  requiredActionContentEnforcement,
   requiredEnforcement,
+  type ActionContentEnforcementSupport,
   type BoundedOutput,
+  type EnforcementMode,
   type EnforcementSupport,
   type NativeErrorCode,
   type NormalizedNativePolicy,
@@ -38,6 +44,7 @@ import {
 import {
   SnapshotManager,
   type SnapshotAriaOptions,
+  type SnapshotInvalidationReason,
   type SnapshotLocator,
   type SnapshotPage,
   type SnapshotResult,
@@ -83,12 +90,20 @@ export interface PopupAdmission {
 export type PopupListener = (popup: PopupEvent) => Promise<PopupAdmission> | PopupAdmission;
 
 /**
- * Trusted driver boundary. A driver must enforce the supplied guards before
- * any network access (documents, redirects, frames and popup initial requests)
- * and must declare any guarantee it cannot provide as false.
+ * Trusted driver boundary. In the default strict `pre-request` mode a driver
+ * must enforce the supplied guards before any network access (documents,
+ * redirects, frames and popup initial requests) and must declare any guarantee
+ * it cannot provide as false. An explicit `action-content` driver declares
+ * `enforcementMode: "action-content"` plus every action/content guarantee and
+ * capability, keeps all pre-request flags false, and enforces policy on direct
+ * targets before dispatch and on actual page/frame origins afterwards.
  */
 export interface SessionDriver {
   readonly enforcement: Partial<EnforcementSupport>;
+  /** Omission means strict `pre-request`; explicit action/content is distinct. */
+  readonly enforcementMode?: EnforcementMode;
+  readonly actionContentEnforcement?: Partial<ActionContentEnforcementSupport>;
+  readonly actionContentCapabilities?: readonly string[];
   createFreshPage(): Promise<FreshPage>;
   verifyPage(page: NativePageHandle, identity: string): boolean;
   installPageGuard(page: NativePageHandle, guard: PreRequestGuard): PageGuardHandle | Promise<PageGuardHandle>;
@@ -469,6 +484,7 @@ class NativeSessionImpl implements NativeSession {
   readonly #snapshots: SnapshotManager;
   readonly #freshSnapshotTabs = new Set<string>();
   readonly #snapshotSources = new WeakMap<object, SnapshotPage>();
+  readonly #contentFingerprints = new Map<string, string>();
   #tail = Promise.resolve();
   readonly #instruments = new Map<string, Array<() => void>>();
   #state: SessionState = "connecting";
@@ -720,14 +736,121 @@ class NativeSessionImpl implements NativeSession {
   }
 
   #evaluateTopLevelOrigin(url: unknown): PolicyDecision {
-    if (this.#policy.capabilities.includes("navigate")) {
-      return evaluateNavigation(this.#policy, url);
+    return evaluateDocumentOrigin(this.#policy, url);
+  }
+
+  #invalidateSnapshots(reason: SnapshotInvalidationReason, tabId?: string): void {
+    this.#snapshots.invalidate(reason, tabId);
+    if (
+      tabId === undefined ||
+      reason === "tab_switch" ||
+      reason === "disconnect" ||
+      reason === "handback" ||
+      reason === "closed"
+    ) {
+      this.#contentFingerprints.clear();
+    } else {
+      this.#contentFingerprints.delete(tabId);
     }
-    const probePolicy: NormalizedNativePolicy = {
-      ...this.#policy,
-      capabilities: Object.freeze(["navigate"] as const),
+  }
+
+  #inspectActionContentState(
+    page: NativePageHandle,
+    source: SnapshotPage,
+  ): { url: string; frameUrls: string[]; fingerprint: string } {
+    let pageUrl: unknown;
+    try {
+      pageUrl = page.url();
+    } catch {
+      throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+    }
+    if (typeof pageUrl !== "string" || pageUrl.length === 0) {
+      throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+    }
+    const maybe = source as unknown as { frames?: unknown };
+    if (typeof maybe.frames !== "function") {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    let frames: unknown;
+    try {
+      frames = (maybe.frames as () => unknown).call(source);
+    } catch {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    if (!Array.isArray(frames) || frames.length === 0) {
+      throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+    }
+    const frameUrls: string[] = [];
+    for (const frame of frames) {
+      if (!isRecord(frame)) {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      const isDetached = frame.isDetached;
+      if (typeof isDetached !== "function") {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      let detached: unknown;
+      try {
+        detached = (isDetached as () => unknown).call(frame);
+      } catch {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      if (typeof detached !== "boolean") {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      if (detached) continue;
+      const parentFrame = frame.parentFrame;
+      if (typeof parentFrame !== "function") {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      let parent: unknown;
+      try {
+        parent = (parentFrame as () => unknown).call(frame);
+      } catch {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      if (parent === null) continue;
+      const urlFn = frame.url;
+      if (typeof urlFn !== "function") {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      let frameUrl: unknown;
+      try {
+        frameUrl = (urlFn as () => unknown).call(frame);
+      } catch {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      if (typeof frameUrl !== "string") {
+        throw new NativeSessionError("unexpected_error", "Page frames could not be verified");
+      }
+      frameUrls.push(frameUrl);
+    }
+    return {
+      url: pageUrl,
+      frameUrls,
+      fingerprint: JSON.stringify([pageUrl, frameUrls]),
     };
-    return evaluateNavigation(probePolicy, url);
+  }
+
+  #assertActionContentState(
+    tabId: string,
+    page: NativePageHandle,
+    source: SnapshotPage,
+  ): { fingerprint: string } {
+    const verified = this.#context.ownership.verifyForOperation(tabId, this.id);
+    if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
+    if (verified.tab.page !== page) {
+      throw new NativeSessionError("ownership_lost", "Page identity could not be verified");
+    }
+    const state = this.#inspectActionContentState(page, source);
+    const decision = evaluatePageContentOrigins(this.#policy, {
+      url: state.url,
+      frameUrls: state.frameUrls,
+    });
+    if (!decision.allowed) {
+      throw new NativeSessionError(decision.code, decision.message);
+    }
+    return { fingerprint: state.fingerprint };
   }
 
   #assertFreshSnapshot(tabId: string): void {
@@ -860,31 +983,36 @@ class NativeSessionImpl implements NativeSession {
   async #installTabInstruments(tabId: string, page: NativePageHandle): Promise<void> {
     let guard: PageGuardHandle | undefined;
     try {
-      const result = await this.#context.driver.installPageGuard(page, this.#makeGuard(tabId));
-      if (!result || typeof result !== "object" || typeof result.dispose !== "function") {
-        throw new NativeSessionError("unsupported_enforcement", "Page request enforcement is unavailable");
+      if (this.#policy.enforcementMode !== "action-content") {
+        const result = await this.#context.driver.installPageGuard(page, this.#makeGuard(tabId));
+        if (!result || typeof result !== "object" || typeof result.dispose !== "function") {
+          throw new NativeSessionError("unsupported_enforcement", "Page request enforcement is unavailable");
+        }
+        guard = result;
       }
-      guard = result;
       const unsubscribe = await this.#context.driver.installPopupListener(page, this.#makePopupListener(tabId));
       if (typeof unsubscribe !== "function") {
-        throw new NativeSessionError("unsupported_enforcement", "Popup opener enforcement is unavailable");
+        throw new NativeSessionError("unsupported_enforcement", "Popup enforcement is unavailable");
       }
-      this.#instruments.set(tabId, [
-        () => {
+      const disposers: Array<() => void> = [];
+      if (guard) {
+        const installedGuard = guard;
+        disposers.push(() => {
           try {
-            guard?.dispose();
+            installedGuard.dispose();
           } catch {
             // Best-effort disposal of a closed page hook.
           }
-        },
-        () => {
-          try {
-            unsubscribe();
-          } catch {
-            // Best-effort disposal of a closed page listener.
-          }
-        },
-      ]);
+        });
+      }
+      disposers.push(() => {
+        try {
+          unsubscribe();
+        } catch {
+          // Best-effort disposal of a closed page listener.
+        }
+      });
+      this.#instruments.set(tabId, disposers);
     } catch (error) {
       try {
         guard?.dispose();
@@ -1032,7 +1160,12 @@ class NativeSessionImpl implements NativeSession {
   ): Promise<void> {
     const result = await this.#dispatchCall(sideEffect, tabId, signal, call);
     const error = this.#driverResultError(result);
-    if (error) throw error;
+    if (error) {
+      if (sideEffect && error.code === "outcome_unknown") {
+        this.#context.ownership.markUncertain(tabId, this.id);
+      }
+      throw error;
+    }
   }
 
   #operationSignal(options: SessionOperationOptions | undefined): AbortSignal | undefined {
@@ -1049,10 +1182,19 @@ class NativeSessionImpl implements NativeSession {
       const decision = evaluateNavigation(this.#policy, url);
       if (!decision.allowed) throw new NativeSessionError("policy_denied", decision.message);
       const page = verified.tab.page;
-      this.#snapshots.invalidate("navigation", tabId);
+      this.#invalidateSnapshots("navigation", tabId);
       await this.#callDriver(true, tabId, signal, (opSignal) =>
         this.#context.driver.navigate(page, decision.normalizedUrl, { signal: opSignal }),
       );
+      if (this.#policy.enforcementMode === "action-content") {
+        try {
+          const source = this.#getSnapshotSource(page);
+          this.#assertActionContentState(tabId, page, source);
+        } catch (error) {
+          this.#invalidateSnapshots("navigation", tabId);
+          throw error;
+        }
+      }
       const bumped = this.#context.ownership.bumpGeneration(tabId, this.id);
       if (!bumped.ok) throw new NativeSessionError(bumped.code, bumped.message);
       return { value: { tabId, generation: bumped.tab.generation } };
@@ -1078,7 +1220,7 @@ class NativeSessionImpl implements NativeSession {
       }
       const decision = evaluateNavigation(this.#policy, rawDestination);
       if (!decision.allowed) throw new NativeSessionError("policy_denied", decision.message);
-      this.#snapshots.invalidate("navigation", tabId);
+      this.#invalidateSnapshots("navigation", tabId);
       await this.#callDriver(true, tabId, signal, (opSignal) =>
         direction === "back"
           ? this.#context.driver.goBack(page, { signal: opSignal })
@@ -1107,7 +1249,7 @@ class NativeSessionImpl implements NativeSession {
       const previous = this.activeTabId;
       const tab = await this.#createAndRegisterFreshTab();
       this.#activeTabId = tab.id;
-      if (previous !== tab.id) this.#snapshots.invalidate("tab_switch");
+      if (previous !== tab.id) this.#invalidateSnapshots("tab_switch");
       return { value: tab };
     });
   }
@@ -1140,7 +1282,7 @@ class NativeSessionImpl implements NativeSession {
       }
       if (!closed.ok) {
         if (closed.code === "outcome_unknown") {
-          this.#snapshots.invalidate("closed", tabId);
+          this.#invalidateSnapshots("closed", tabId);
           this.#freshSnapshotTabs.delete(tabId);
         }
         if (closed.code === "cancelled") {
@@ -1149,7 +1291,7 @@ class NativeSessionImpl implements NativeSession {
         throw new NativeSessionError(closed.code, closed.message);
       }
       this.#disposeInstruments(closed.tab.tab.id);
-      this.#snapshots.invalidate("closed", closed.tab.tab.id);
+      this.#invalidateSnapshots("closed", closed.tab.tab.id);
       this.#freshSnapshotTabs.delete(closed.tab.tab.id);
       if (this.#activeTabId === closed.tab.tab.id) this.#activeTabId = null;
       return { value: closed.tab };
@@ -1166,7 +1308,7 @@ class NativeSessionImpl implements NativeSession {
       if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
       const previous = this.activeTabId;
       this.#activeTabId = id;
-      if (previous !== id) this.#snapshots.invalidate("tab_switch");
+      if (previous !== id) this.#invalidateSnapshots("tab_switch");
       return { value: { tabId: id, generation: verified.tab.info.generation } };
     });
   }
@@ -1196,8 +1338,17 @@ class NativeSessionImpl implements NativeSession {
         throw invalidConfiguration("Invalid interactive filter");
       }
       const target = this.#resolveTarget(tabId);
-      const result = await this.#dispatchCall(false, target.tabId, signal, (opSignal) =>
-        this.#snapshots.capture({
+      let contentBefore: { fingerprint: string } | null = null;
+      if (this.#policy.enforcementMode === "action-content") {
+        try {
+          contentBefore = this.#assertActionContentState(target.tabId, target.page, target.source);
+        } catch (error) {
+          this.#invalidateSnapshots("navigation", target.tabId);
+          throw error;
+        }
+      }
+      const result = await this.#dispatchCall(false, target.tabId, signal, async (opSignal) => {
+        const captured = await this.#snapshots.capture({
           tabId: target.tabId,
           generation: target.info.generation,
           source: target.source,
@@ -1206,8 +1357,21 @@ class NativeSessionImpl implements NativeSession {
           ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes as number } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs as number } : {}),
           signal: opSignal,
-        }),
-      );
+        });
+        if (this.#policy.enforcementMode === "action-content") {
+          try {
+            const contentAfter = this.#assertActionContentState(target.tabId, target.page, target.source);
+            if (!contentBefore || contentAfter.fingerprint !== contentBefore.fingerprint) {
+              throw new NativeSessionError("stale_ref", "Reference or cursor is stale; request a new snapshot");
+            }
+          } catch (error) {
+            this.#invalidateSnapshots("navigation", target.tabId);
+            throw error;
+          }
+        }
+        return captured;
+      });
+      if (contentBefore) this.#contentFingerprints.set(target.tabId, contentBefore.fingerprint);
       this.#freshSnapshotTabs.delete(target.tabId);
       return { value: result, outputBytes: result.bytes, truncated: result.truncated };
     });
@@ -1235,14 +1399,40 @@ class NativeSessionImpl implements NativeSession {
       }
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
-      const result = await this.#dispatchCall(false, target.tabId, signal, (opSignal) =>
-        this.#snapshots.continue({
+      let contentBefore: { fingerprint: string } | null = null;
+      if (this.#policy.enforcementMode === "action-content") {
+        try {
+          contentBefore = this.#assertActionContentState(target.tabId, target.page, target.source);
+        } catch (error) {
+          this.#invalidateSnapshots("navigation", target.tabId);
+          throw error;
+        }
+        const expected = this.#contentFingerprints.get(target.tabId);
+        if (expected === undefined || expected !== contentBefore.fingerprint) {
+          this.#invalidateSnapshots("navigation", target.tabId);
+          throw new NativeSessionError("stale_ref", "Reference or cursor is stale; request a new snapshot");
+        }
+      }
+      const result = await this.#dispatchCall(false, target.tabId, signal, async (opSignal) => {
+        const continued = await this.#snapshots.continue({
           tabId: target.tabId,
           generation: target.info.generation,
           cursor: input.cursor as string,
           signal: opSignal,
-        }),
-      );
+        });
+        if (this.#policy.enforcementMode === "action-content") {
+          try {
+            const contentAfter = this.#assertActionContentState(target.tabId, target.page, target.source);
+            if (!contentBefore || contentAfter.fingerprint !== contentBefore.fingerprint) {
+              throw new NativeSessionError("stale_ref", "Reference or cursor is stale; request a new snapshot");
+            }
+          } catch (error) {
+            this.#invalidateSnapshots("navigation", target.tabId);
+            throw error;
+          }
+        }
+        return continued;
+      });
       return { value: result, outputBytes: result.bytes, truncated: result.truncated };
     });
   }
@@ -1281,7 +1471,7 @@ class NativeSessionImpl implements NativeSession {
         if (typeof locator.click !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
-        this.#snapshots.invalidate("mutation", target.tabId);
+        this.#invalidateSnapshots("mutation", target.tabId);
         await locator.click({ timeout: timeoutMs, signal: opSignal });
       });
       return { value: { tabId: target.tabId, generation: target.info.generation } };
@@ -1326,7 +1516,7 @@ class NativeSessionImpl implements NativeSession {
         if (typeof locator.fill !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
-        this.#snapshots.invalidate("mutation", target.tabId);
+        this.#invalidateSnapshots("mutation", target.tabId);
         await locator.fill(text, { timeout: timeoutMs, signal: opSignal });
       });
       return { value: { tabId: target.tabId, generation: target.info.generation } };
@@ -1371,7 +1561,7 @@ class NativeSessionImpl implements NativeSession {
         if (typeof locator.selectOption !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
-        this.#snapshots.invalidate("mutation", target.tabId);
+        this.#invalidateSnapshots("mutation", target.tabId);
         await locator.selectOption(values, { timeout: timeoutMs, signal: opSignal });
       });
       return { value: { tabId: target.tabId, generation: target.info.generation } };
@@ -1417,7 +1607,7 @@ class NativeSessionImpl implements NativeSession {
           if (typeof locator.press !== "function") {
             throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
           }
-          this.#snapshots.invalidate("mutation", target.tabId);
+          this.#invalidateSnapshots("mutation", target.tabId);
           await locator.press(key, { timeout: timeoutMs, signal: opSignal });
           return;
         }
@@ -1427,7 +1617,7 @@ class NativeSessionImpl implements NativeSession {
         if (!page.keyboard || typeof page.keyboard.press !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
-        this.#snapshots.invalidate("mutation", target.tabId);
+        this.#invalidateSnapshots("mutation", target.tabId);
         await page.keyboard.press(key);
       });
       return { value: { tabId: target.tabId, generation: target.info.generation } };
@@ -1460,7 +1650,7 @@ class NativeSessionImpl implements NativeSession {
         if (!page.mouse || typeof page.mouse.wheel !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
-        this.#snapshots.invalidate("mutation", target.tabId);
+        this.#invalidateSnapshots("mutation", target.tabId);
         await page.mouse.wheel(deltaX, deltaY);
       });
       return { value: { tabId: target.tabId, generation: target.info.generation } };
@@ -1646,9 +1836,16 @@ class NativeSessionImpl implements NativeSession {
             throw new NativeSessionError("policy_denied", "Page origin is not permitted by policy after handback");
           }
           const source = this.#snapshotSourceForHandback(verified.tab.page);
-          if (source) this.#validateFramesAfterHandback(source);
+          if (this.#policy.enforcementMode === "action-content") {
+            if (!source) {
+              throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+            }
+            this.#assertActionContentState(tab.id, verified.tab.page, source);
+          } else if (source) {
+            this.#validateFramesAfterHandback(source);
+          }
         }
-        this.#snapshots.invalidate("handback");
+        this.#invalidateSnapshots("handback");
         this.#freshSnapshotTabs.clear();
         for (const tab of this.#context.ownership.listTabs(this.id)) {
           if (tab.state === "open") this.#freshSnapshotTabs.add(tab.id);
@@ -1700,7 +1897,7 @@ class NativeSessionImpl implements NativeSession {
           cleanup: cleanupAudit(this.#closeReport),
         };
       }
-      this.#snapshots.invalidate("closed");
+      this.#invalidateSnapshots("closed");
       this.#freshSnapshotTabs.clear();
       const report = await this.#cleanup(signal);
       this.#state = "closed";
@@ -1728,7 +1925,7 @@ class NativeSessionImpl implements NativeSession {
     this.#fault = fault;
     this.#activeController?.abort();
     const lostTabs = this.#context.ownership.markLostBySession(this.id);
-    this.#snapshots.invalidate("disconnect");
+    this.#invalidateSnapshots("disconnect");
     this.#freshSnapshotTabs.clear();
     this.#state = "disconnected";
     this.#activeTabId = null;
@@ -1855,13 +2052,58 @@ export class NativeSessionEngine {
     if (!parsed.ok) {
       throw new NativeSessionError(parsed.code, `Invalid native policy: ${parsed.issues.join("; ")}`);
     }
-    const required = requiredEnforcement(parsed.policy);
-    const missing = missingEnforcement(required, this.#driver.enforcement);
-    if (missing.length > 0) {
-      throw new NativeSessionError(
-        "unsupported_enforcement",
-        `Missing required enforcement: ${missing.join(", ")}`,
+    const driverMode = this.#driver.enforcementMode;
+    if (driverMode !== undefined && driverMode !== "pre-request" && driverMode !== "action-content") {
+      throw new NativeSessionError("unsupported_enforcement", "Native driver enforcement mode is not supported");
+    }
+    if (parsed.policy.enforcementMode === "action-content") {
+      if (driverMode !== "action-content") {
+        throw new NativeSessionError(
+          "unsupported_enforcement",
+          "Action/content policy requires a driver with explicit action/content enforcement",
+        );
+      }
+      const requiredAction = requiredActionContentEnforcement(parsed.policy);
+      const missingAction = missingActionContentEnforcement(
+        requiredAction,
+        this.#driver.actionContentEnforcement,
       );
+      if (missingAction.length > 0) {
+        throw new NativeSessionError(
+          "unsupported_enforcement",
+          `Missing required action/content enforcement: ${missingAction.join(", ")}`,
+        );
+      }
+      if (!Array.isArray(this.#driver.actionContentCapabilities)) {
+        throw new NativeSessionError("unsupported_enforcement", "Action/content capabilities are unavailable");
+      }
+      const supported = new Set<string>();
+      for (const capability of this.#driver.actionContentCapabilities) {
+        if (typeof capability === "string") supported.add(capability);
+      }
+      for (const capability of parsed.policy.capabilities) {
+        if (!supported.has(capability)) {
+          throw new NativeSessionError(
+            "unsupported_capability",
+            "Capability is not supported by the driver in action/content enforcement mode",
+          );
+        }
+      }
+    } else {
+      if (driverMode === "action-content") {
+        throw new NativeSessionError(
+          "unsupported_enforcement",
+          "Action/content driver cannot satisfy a strict pre-request policy",
+        );
+      }
+      const required = requiredEnforcement(parsed.policy);
+      const missing = missingEnforcement(required, this.#driver.enforcement);
+      if (missing.length > 0) {
+        throw new NativeSessionError(
+          "unsupported_enforcement",
+          `Missing required enforcement: ${missing.join(", ")}`,
+        );
+      }
     }
     if (options.signal?.aborted) {
       throw new NativeSessionError("cancelled", "Session creation was cancelled");
