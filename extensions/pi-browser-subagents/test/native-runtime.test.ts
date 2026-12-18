@@ -391,6 +391,74 @@ test("explicit native config resolves a policy constrained by tool allowlist and
   }
 });
 
+test("native config resolves wait/scroll only with explicit allowlisted tools and never grants press", async () => {
+  const content = NATIVE_AGENT.replace(
+    "  - browser_click\n",
+    "  - browser_click\n  - browser_wait\n  - browser_scroll\n",
+  ).replace(
+    "      - click\n",
+    "      - click\n      - wait\n      - scroll\n",
+  );
+  const { agent, root } = await loadedNativeAgent(content);
+  try {
+    assert.deepEqual(agent.browser?.native?.capabilities, [
+      "navigate",
+      "frames",
+      "snapshot",
+      "click",
+      "wait",
+      "scroll",
+    ]);
+    const resolution = await resolveNativeRuntimePolicy(agent);
+    assert.equal(resolution.ok, true, resolution.ok ? "" : resolution.message);
+    if (!resolution.ok) return;
+    assert.deepEqual([...resolution.policy.capabilities], [
+      "navigate",
+      "frames",
+      "snapshot",
+      "click",
+      "wait",
+      "scroll",
+    ]);
+    assert.deepEqual(resolution.toolNames, [
+      "browser_open",
+      "browser_snapshot",
+      "browser_click",
+      "browser_wait",
+      "browser_scroll",
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+
+  const missingTool = content.replace("  - browser_scroll\n", "");
+  const missingFixture = await loadedNativeAgent(missingTool);
+  try {
+    const resolution = await resolveNativeRuntimePolicy(missingFixture.agent);
+    assert.equal(resolution.ok, false);
+    if (!resolution.ok) {
+      assert.equal(resolution.code, "unsupported_capability");
+      assert.match(resolution.message, /tools allowlist|capability/i);
+      assert.equal(resolution.message.includes(SECRET_TOKEN), false);
+    }
+  } finally {
+    await rm(missingFixture.root, { recursive: true, force: true });
+  }
+
+  const pressContent = content
+    .replace("  - browser_scroll\n", "  - browser_scroll\n  - browser_press\n")
+    .replace("      - scroll\n", "      - scroll\n      - press\n");
+  const pressFixture = await loadedNativeAgent(pressContent);
+  try {
+    assert.ok(pressFixture.agent.browser?.nativeError);
+    const resolution = await resolveNativeRuntimePolicy(pressFixture.agent);
+    assert.equal(resolution.ok, false);
+    if (!resolution.ok) assert.equal(resolution.message.includes(SECRET_TOKEN), false);
+  } finally {
+    await rm(pressFixture.root, { recursive: true, force: true });
+  }
+});
+
 test("native config rejects grant escalation, forbidden fields, and unqualified/implicit permissions", async () => {
   const cases: Array<{ label: string; content: string; match: RegExp }> = [
     {

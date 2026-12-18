@@ -56,9 +56,12 @@ const MAX_REASON_LENGTH = 64;
 
 /**
  * Maps each supported native tool to the single explicit capability that must
- * be granted before that tool is registered. History, popup, press/scroll/wait,
- * tab management, close, evaluation, screenshot/frame fallback and unknown
- * tools are excluded from child registration rather than granted implicitly.
+ * be granted before that tool is registered. Bounded `browser_wait` and
+ * ref-targeted `browser_scroll` require their own explicit capabilities.
+ * History, popup, keyboard `browser_press` (focus-changing locator dispatch or
+ * global keyboard is not demonstrably safe in action/content mode), tab
+ * management, close, evaluation, frame fallback and unknown tools are excluded
+ * from child registration rather than granted implicitly.
  * `browser_read_main_document` is only present for an explicit main-document-only
  * policy (its sole granted capability) and never alongside interaction tools.
  */
@@ -68,6 +71,8 @@ export const NATIVE_CHILD_TOOL_CAPABILITIES = Object.freeze({
   browser_click: "click",
   browser_type: "type",
   browser_select: "select",
+  browser_wait: "wait",
+  browser_scroll: "scroll",
   browser_screenshot: "screenshot",
   browser_read_main_document: "read_main_document",
 } as const satisfies Partial<

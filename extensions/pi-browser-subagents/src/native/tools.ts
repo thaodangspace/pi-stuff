@@ -436,7 +436,7 @@ const PressParams = Type.Object({
     }),
   ),
   key: Type.String({
-    description: "Validated key name or modifier combination, for example PageDown",
+    description: "Validated key name or modifier combination, for example PageDown (strict/legacy mode only; excluded in action/content mode)",
     minLength: 1,
     maxLength: NATIVE_ACTION_DEFAULTS.maxKeyLength,
   }),
@@ -445,16 +445,23 @@ const PressParams = Type.Object({
 
 const ScrollParams = Type.Object({
   tabId: TabIdOptional,
+  ref: Type.Optional(
+    Type.String({
+      description: "Current visible ref to scroll into view; required in action/content mode",
+      minLength: 1,
+      maxLength: MAX_ROOT_REF_LENGTH,
+    }),
+  ),
   deltaX: Type.Optional(
     Type.Number({
-      description: "Bounded horizontal wheel delta",
+      description: "Bounded horizontal wheel delta (strict/legacy mode only; rejected in action/content mode)",
       minimum: -NATIVE_ACTION_DEFAULTS.maxScrollDelta,
       maximum: NATIVE_ACTION_DEFAULTS.maxScrollDelta,
     }),
   ),
   deltaY: Type.Optional(
     Type.Number({
-      description: "Bounded vertical wheel delta",
+      description: "Bounded vertical wheel delta (strict/legacy mode only; rejected in action/content mode)",
       minimum: -NATIVE_ACTION_DEFAULTS.maxScrollDelta,
       maximum: NATIVE_ACTION_DEFAULTS.maxScrollDelta,
     }),
@@ -807,7 +814,7 @@ export function createNativeToolDefinitions(session: NativeSession): NativeToolD
       name: "browser_press",
       label: "Browser Press",
       description:
-        "Press one validated key on an owned tab, optionally focusing a current snapshot ref first.",
+        "Press one validated key on an owned tab, optionally focusing a current snapshot ref first. Strict/legacy mode only; keyboard press is excluded in action/content mode because focus-changing locator press and global keyboard dispatch are not demonstrably safe.",
       parameters: PressParams,
       async execute(_toolCallId, params, signal) {
         try {
@@ -845,18 +852,23 @@ export function createNativeToolDefinitions(session: NativeSession): NativeToolD
     {
       name: "browser_scroll",
       label: "Browser Scroll",
-      description: "Scroll an owned page by a bounded wheel delta.",
+      description:
+        "Scroll an owned page. In action/content mode requires a current snapshot ref and scrolls it into view with a bounded ref-targeted locator action (never global wheel coordinates); strict/legacy mode accepts a bounded wheel delta.",
       parameters: ScrollParams,
       async execute(_toolCallId, params, signal) {
         try {
           const input = requireParams(params);
           const tabId = optionalTabId(input.tabId);
+          const ref = input.ref === undefined ? undefined : requireSrcRef(input.ref);
           const deltaX = validateOptionalScrollDelta(input.deltaX);
           const deltaY = validateOptionalScrollDelta(input.deltaY);
-          if (deltaX === 0 && deltaY === 0) throw invalid("Invalid scroll delta");
+          if (deltaX === 0 && deltaY === 0 && ref === undefined) {
+            throw invalid("Invalid scroll delta");
+          }
           const timeoutMs = validateOptionalTimeout(input.timeoutMs);
           const outcome = await session.scroll({
             tabId,
+            ...(ref === undefined ? {} : { ref }),
             deltaX,
             deltaY,
             timeoutMs,
@@ -867,6 +879,7 @@ export function createNativeToolDefinitions(session: NativeSession): NativeToolD
             operation: "browser_scroll",
             tabId: outcome.tabId,
             generation: outcome.generation,
+            ...(ref === undefined ? {} : { ref }),
             deltaX,
             deltaY,
           });

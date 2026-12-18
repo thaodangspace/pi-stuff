@@ -1351,19 +1351,28 @@ class SessionActionPage extends FakePage implements SnapshotPage<SnapshotLocator
   readonly childFrameUrls: string[] = [];
   readonly locatorCounts = new Map<string, number>();
   snapshotHook?: (page: SessionActionPage) => void;
-  actionHook?: (page: SessionActionPage, action: "click" | "fill" | "select") => void;
+  actionHook?: (page: SessionActionPage, action: "click" | "fill" | "select" | "wait" | "scroll") => void;
   screenshotHook?: (page: SessionActionPage) => void;
+  countHook?: (page: SessionActionPage, ref: string) => void;
+  waitHook?: (page: SessionActionPage, options: { timeout: number; signal: AbortSignal }) => Promise<void>;
+  scrollHook?: (page: SessionActionPage, options: { timeout: number; signal: AbortSignal }) => Promise<void>;
+  waitError: Error | null = null;
+  scrollError: Error | null = null;
   screenshotData: Uint8Array = Buffer.from("PNGDATA");
   actionAriaCalls = 0;
   actionGetByRefCalls = 0;
   clickCalls = 0;
   fillCalls = 0;
   selectCalls = 0;
+  waitCalls = 0;
+  scrollCalls = 0;
   locatorScreenshotCalls = 0;
   pageScreenshotCalls = 0;
   readonly clickedRawRefs: string[] = [];
   readonly filledValues: string[] = [];
   readonly selectedValues: string[][] = [];
+  readonly waitCallsList: Array<{ rawRef: string; state: string; timeout: number; signal: AbortSignal }> = [];
+  readonly scrollCallsList: Array<{ rawRef: string; options: { timeout: number; signal: AbortSignal } }> = [];
 
   constructor(identity: string) {
     super(identity, "about:blank");
@@ -1379,7 +1388,10 @@ class SessionActionPage extends FakePage implements SnapshotPage<SnapshotLocator
     this.actionGetByRefCalls += 1;
     return {
       ariaSnapshotJSON: async () => structuredClone(this.snapshotTree),
-      count: async () => this.locatorCounts.get(ref) ?? 1,
+      count: async () => {
+        this.countHook?.(this, ref);
+        return this.locatorCounts.get(ref) ?? 1;
+      },
       click: async (_options: { timeout: number; signal: AbortSignal }) => {
         this.clickCalls += 1;
         this.clickedRawRefs.push(ref);
@@ -1399,12 +1411,35 @@ class SessionActionPage extends FakePage implements SnapshotPage<SnapshotLocator
         this.actionHook?.(this, "select");
         return [...values];
       },
+      waitFor: async (options: {
+        state: "attached" | "detached" | "visible" | "hidden";
+        timeout: number;
+        signal: AbortSignal;
+      }) => {
+        this.waitCalls += 1;
+        this.waitCallsList.push({
+          rawRef: ref,
+          state: options.state,
+          timeout: options.timeout,
+          signal: options.signal,
+        });
+        this.actionHook?.(this, "wait");
+        if (this.waitError) throw this.waitError;
+        if (this.waitHook) await this.waitHook(this, options);
+      },
+      scrollIntoViewIfNeeded: async (options: { timeout: number; signal: AbortSignal }) => {
+        this.scrollCalls += 1;
+        this.scrollCallsList.push({ rawRef: ref, options });
+        this.actionHook?.(this, "scroll");
+        if (this.scrollError) throw this.scrollError;
+        if (this.scrollHook) await this.scrollHook(this, options);
+      },
       screenshot: async (_options: { type: "png"; timeout: number; signal: AbortSignal }) => {
         this.locatorScreenshotCalls += 1;
         this.screenshotHook?.(this);
         return Buffer.from(this.screenshotData);
       },
-    } as SnapshotLocator;
+    } as unknown as SnapshotLocator;
   }
 
   async screenshot(_options: {
@@ -1450,6 +1485,8 @@ class SessionActionDriver extends FakeDriver {
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ];
   readonly actionPages: SessionActionPage[] = [];
@@ -1553,7 +1590,7 @@ test("action/content mode requires explicit matching driver mode and guarantees 
   assert.equal(missingActionCapability.createFreshCalls, 0);
   missingActionEngine.dispose();
 
-  for (const capability of ["history", "popups", "press", "scroll", "wait", "tabs", "close"]) {
+  for (const capability of ["history", "popups", "press", "tabs", "close"]) {
     const driver = new SessionActionDriver();
     const engine = makeEngine(driver);
     await expectCode(
@@ -1873,4 +1910,238 @@ test("action/content sessions enforce granted ref actions, screenshots, pause an
   await peer.close();
   assert.equal(peerPage.closeCalls, 1);
   engine.dispose();
+});
+
+
+test("action/content wait and ref scroll require explicit capabilities, current refs and revalidate origins", async () => {
+  const driver = new SessionActionDriver();
+  const engine = makeEngine(driver, { operationTimeoutMs: 300 });
+  const policy = makePolicy({
+    capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+    enforcementMode: "action-content",
+  });
+  const limitedPolicy = makePolicy({
+    capabilities: ["navigate", "frames", "snapshot"],
+    enforcementMode: "action-content",
+  });
+  const session = await engine.createSession({ policy });
+  const limited = await engine.createSession({ policy: limitedPolicy });
+  const tab = session.ownedTabs()[0];
+  const limitedTab = limited.ownedTabs()[0];
+  const page = driver.actionPages[0];
+  const limitedPage = driver.actionPages[1];
+  assert.ok(tab);
+  assert.ok(limitedTab);
+  assert.ok(page);
+  assert.ok(limitedPage);
+  try {
+    await session.navigate(tab.id, "https://www.fixture.invalid/form");
+    await limited.navigate(limitedTab.id, "https://www.fixture.invalid/limited");
+
+    const limitedSnap = await limited.snapshot({ maxBytes: 16_384 });
+    const limitedRef = snapshotRefFor(limitedSnap.text, "One");
+    await expectCode(limited.wait({ tabId: limitedTab.id, ref: limitedRef }), "policy_denied");
+    await expectCode(limited.scroll({ tabId: limitedTab.id, ref: limitedRef }), "policy_denied");
+    assert.equal(limitedPage.waitCalls, 0, "ungranted wait never resolves or dispatches");
+    assert.equal(limitedPage.scrollCalls, 0, "ungranted scroll never resolves or dispatches");
+
+    await expectCode(session.wait({ tabId: tab.id } as never), "invalid_configuration");
+    await expectCode(session.scroll({ tabId: tab.id }), "invalid_configuration");
+    assert.equal(page.waitCalls, 0);
+    assert.equal(page.scrollCalls, 0);
+
+    const snap = await session.snapshot({ maxBytes: 16_384 });
+    const ref = snapshotRefFor(snap.text, "One");
+    const waited = await session.wait({ tabId: tab.id, ref, state: "visible", timeoutMs: 200 });
+    assert.equal(waited.tabId, tab.id);
+    assert.equal(page.waitCalls, 1);
+    assert.deepEqual(
+      { rawRef: page.waitCallsList[0]?.rawRef, state: page.waitCallsList[0]?.state, timeout: page.waitCallsList[0]?.timeout },
+      { rawRef: "e1", state: "visible", timeout: 200 },
+    );
+    assert.ok(page.waitCallsList[0]?.signal instanceof AbortSignal);
+
+    const scrolled = await session.scroll({ tabId: tab.id, ref, timeoutMs: 180 });
+    assert.equal(scrolled.tabId, tab.id);
+    assert.equal(page.scrollCalls, 1);
+    assert.equal(page.scrollCallsList[0]?.rawRef, "e1");
+    assert.equal(page.scrollCallsList[0]?.options.timeout, 180);
+    assert.ok(page.scrollCallsList[0]?.options.signal instanceof AbortSignal);
+    await expectCode(session.wait({ tabId: tab.id, ref }), "stale_ref");
+    assert.equal(page.waitCalls, 1, "scroll invalidation prevents ref reuse");
+
+    const snap2 = await session.snapshot({ maxBytes: 16_384 });
+    const ref2 = snapshotRefFor(snap2.text, "One");
+    await expectCode(
+      session.scroll({ tabId: tab.id, ref: ref2, deltaY: 100 }),
+      "invalid_configuration",
+    );
+    assert.equal(page.scrollCalls, 1, "wheel delta is rejected in action/content mode");
+    await expectCode(session.wait({ tabId: tab.id, ref: "r99999" }), "stale_ref");
+    await expectCode(session.scroll({ tabId: tab.id, ref: "r99999" }), "stale_ref");
+    assert.equal(page.waitCalls, 1);
+    assert.equal(page.scrollCalls, 1);
+
+    page.setUrl("https://denied.invalid/race?secret=SECRET_RACE");
+    const originError = await expectCode(session.wait({ tabId: tab.id, ref: ref2 }), "policy_denied");
+    assert.equal(originError.message.includes("SECRET"), false);
+    assert.equal(page.waitCalls, 1, "denied page origin is rejected before dispatch");
+    page.setUrl("https://www.fixture.invalid/form");
+
+    const snap3 = await session.snapshot({ maxBytes: 16_384 });
+    const ref3 = snapshotRefFor(snap3.text, "One");
+    page.childFrameUrls.push("https://denied.invalid/frame");
+    await expectCode(session.scroll({ tabId: tab.id, ref: ref3 }), "policy_denied");
+    assert.equal(page.scrollCalls, 1, "denied frame origin is rejected before dispatch");
+    page.childFrameUrls.length = 0;
+
+    const snap4 = await session.snapshot({ maxBytes: 16_384 });
+    const ref4 = snapshotRefFor(snap4.text, "One");
+    await session.pause();
+    await expectCode(session.wait({ tabId: tab.id, ref: ref4 }), "policy_denied");
+    await expectCode(session.scroll({ tabId: tab.id, ref: ref4 }), "policy_denied");
+    assert.equal(page.waitCalls, 1);
+    assert.equal(page.scrollCalls, 1);
+    await session.resume();
+    await expectCode(session.wait({ tabId: tab.id, ref: ref4 }), "stale_ref");
+    const snap5 = await session.snapshot({ maxBytes: 16_384 });
+    const ref5 = snapshotRefFor(snap5.text, "One");
+    await session.wait({ tabId: tab.id, ref: ref5, timeoutMs: 120 });
+    assert.equal(page.waitCalls, 2);
+
+    page.waitError = Object.assign(new Error("SECRET_WAIT_TIMEOUT"), { name: "TimeoutError" });
+    const waitTimeout = await expectCode(session.wait({ tabId: tab.id, ref: ref5, timeoutMs: 20 }), "timeout");
+    assert.equal(waitTimeout.message.includes("SECRET"), false);
+    assert.equal(page.waitCalls, 3, "wait timeout is never replayed");
+    page.waitError = null;
+
+    page.scrollError = Object.assign(new Error("SECRET_SCROLL_TIMEOUT"), { name: "TimeoutError" });
+    const scrollTimeout = await expectCode(session.scroll({ tabId: tab.id, ref: ref5, timeoutMs: 20 }), "outcome_unknown");
+    assert.equal(scrollTimeout.message.includes("SECRET"), false);
+    assert.equal(page.scrollCalls, 2, "scroll timeout is never replayed");
+    assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+    page.scrollError = null;
+  } finally {
+    await session.close();
+    await limited.close();
+    engine.dispose();
+  }
+});
+
+test("action/content wait and scroll reject origin races before/after dispatch and ignore late results after disconnect", async () => {
+  const driver = new SessionActionDriver();
+  const engine = makeEngine(driver, { operationTimeoutMs: 300 });
+  const policy = makePolicy({
+    capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+    enforcementMode: "action-content",
+  });
+  const session = await engine.createSession({ policy });
+  const tab = session.ownedTabs()[0];
+  const page = driver.actionPages[0];
+  assert.ok(tab);
+  assert.ok(page);
+  try {
+    await session.navigate(tab.id, "https://www.fixture.invalid/form");
+    const snap = await session.snapshot({ maxBytes: 16_384 });
+    const ref = snapshotRefFor(snap.text, "One");
+    page.countHook = (target) => {
+      target.countHook = undefined;
+      target.setUrl("https://denied.invalid/pre-dispatch?secret=SECRET_PRE");
+    };
+    const preDispatch = await expectCode(session.wait({ tabId: tab.id, ref }), "policy_denied");
+    assert.equal(preDispatch.message.includes("SECRET"), false);
+    assert.equal(page.waitCalls, 0, "pre-dispatch origin race never dispatches");
+    page.setUrl("https://www.fixture.invalid/form");
+
+    const snap2 = await session.snapshot({ maxBytes: 16_384 });
+    const ref2 = snapshotRefFor(snap2.text, "One");
+    page.actionHook = (target, action) => {
+      if (action === "wait") target.setUrl("https://denied.invalid/after-wait?secret=SECRET_WAIT");
+    };
+    const waitRace = await expectCode(session.wait({ tabId: tab.id, ref: ref2 }), "policy_denied");
+    assert.equal(waitRace.message.includes("SECRET"), false);
+    assert.equal(page.waitCalls, 1);
+    assert.equal(session.ownedTabs()[0]?.state, "open");
+    page.actionHook = undefined;
+    page.setUrl("https://www.fixture.invalid/form");
+    await expectCode(session.wait({ tabId: tab.id, ref: ref2 }), "stale_ref");
+    assert.equal(page.waitCalls, 1, "wait race invalidates and never replays");
+
+    const snap3 = await session.snapshot({ maxBytes: 16_384 });
+    const ref3 = snapshotRefFor(snap3.text, "One");
+    page.actionHook = (target, action) => {
+      if (action === "scroll") target.setUrl("https://denied.invalid/after-scroll?secret=SECRET_SCROLL");
+    };
+    const scrollRace = await expectCode(session.scroll({ tabId: tab.id, ref: ref3 }), "policy_denied");
+    assert.equal(scrollRace.message.includes("SECRET"), false);
+    assert.equal(page.scrollCalls, 1);
+    assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+    await expectCode(session.scroll({ tabId: tab.id, ref: ref3 }), "outcome_unknown");
+    assert.equal(page.scrollCalls, 1, "uncertain scroll is never replayed");
+  } finally {
+    await session.close();
+    engine.dispose();
+  }
+
+  const faultDriver = new SessionActionDriver();
+  const faultEngine = makeEngine(faultDriver, { operationTimeoutMs: 500 });
+  const faultSession = await faultEngine.createSession({ policy });
+  const faultTab = faultSession.ownedTabs()[0];
+  const faultPage = faultDriver.actionPages[0];
+  assert.ok(faultTab);
+  assert.ok(faultPage);
+  try {
+    await faultSession.navigate(faultTab.id, "https://www.fixture.invalid/form");
+    const faultSnap = await faultSession.snapshot({ maxBytes: 16_384 });
+    const faultRef = snapshotRefFor(faultSnap.text, "One");
+    let releaseWait!: () => void;
+    const waitGate = new Promise<void>((resolve) => {
+      releaseWait = resolve;
+    });
+    faultPage.waitHook = () => waitGate;
+    const pendingWait = faultSession.wait({ tabId: faultTab.id, ref: faultRef });
+    while (faultPage.waitCalls === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    faultDriver.emitFault("tunnel_lost");
+    await expectCode(pendingWait, "connection_unavailable");
+    releaseWait();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(faultPage.waitCalls, 1, "late wait result after disconnect is ignored");
+    assert.equal(faultSession.state, "disconnected");
+    assert.equal(faultPage.closeCalls, 0);
+  } finally {
+    const report = await faultSession.close();
+    assert.equal(report.unconfirmed, true);
+    faultEngine.dispose();
+  }
+
+  const scrollFaultDriver = new SessionActionDriver();
+  const scrollFaultEngine = makeEngine(scrollFaultDriver, { operationTimeoutMs: 500 });
+  const scrollFaultSession = await scrollFaultEngine.createSession({ policy });
+  const scrollFaultTab = scrollFaultSession.ownedTabs()[0];
+  const scrollFaultPage = scrollFaultDriver.actionPages[0];
+  assert.ok(scrollFaultTab);
+  assert.ok(scrollFaultPage);
+  try {
+    await scrollFaultSession.navigate(scrollFaultTab.id, "https://www.fixture.invalid/form");
+    const faultSnap = await scrollFaultSession.snapshot({ maxBytes: 16_384 });
+    const faultRef = snapshotRefFor(faultSnap.text, "One");
+    let releaseScroll!: () => void;
+    const scrollGate = new Promise<void>((resolve) => {
+      releaseScroll = resolve;
+    });
+    scrollFaultPage.scrollHook = () => scrollGate;
+    const pendingScroll = scrollFaultSession.scroll({ tabId: scrollFaultTab.id, ref: faultRef });
+    while (scrollFaultPage.scrollCalls === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    scrollFaultDriver.emitFault("tunnel_lost");
+    await expectCode(pendingScroll, "outcome_unknown");
+    releaseScroll();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(scrollFaultPage.scrollCalls, 1, "late scroll result after disconnect is ignored");
+    assert.equal(scrollFaultSession.state, "disconnected");
+    assert.equal(scrollFaultPage.closeCalls, 0);
+  } finally {
+    const report = await scrollFaultSession.close();
+    assert.equal(report.unconfirmed, true);
+    scrollFaultEngine.dispose();
+  }
 });

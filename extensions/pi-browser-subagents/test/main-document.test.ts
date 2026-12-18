@@ -82,6 +82,8 @@ test("main-document policy is explicit, exact and rejects incompatible grants", 
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ]);
 
@@ -109,6 +111,8 @@ test("main-document policy is explicit, exact and rejects incompatible grants", 
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ]);
 
@@ -643,6 +647,8 @@ test("main-document Playwright driver/session/tool reads approved main frame onl
       "click",
       "type",
       "select",
+      "wait",
+      "scroll",
       "screenshot",
     ]);
     assert.deepEqual(

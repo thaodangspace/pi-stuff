@@ -3036,3 +3036,130 @@ All six browser agents remain **unqualified (0/6)**; production native
 selection stays fail-closed, no agent/default/MCP removal was changed, and the
 next step is resolving the per-agent technical gaps plus authorized live
 Phase 2-7 gates/human-only gates before any per-agent migration.
+
+## Opt-in action-content bounded wait and ref-targeted scroll (local code only; base `f19f1fb`; not qualification)
+
+Status: explicit opt-in `wait` and `scroll` capabilities added to the existing
+`action-content` mode across policy, Playwright driver declaration, session
+engine, tool layer, isolated Pi child mapping, prompt wording and docs. Local
+code only: no production registration/activation, agent/config/setup/skill
+edits, live VM/browser/network/account/profile/token access, permission change,
+deployment or push. Strict `pre-request` paths and main-document-only read mode
+remain unchanged. Historical entries above are chronological records; this
+section describes the current support. The pinned benchmark/native-canary
+fixtures and `bench/fixtures/native-canaries/manifest.json` were read but not
+edited, preserving all historical fixture facts and version pins; the pre-existing
+untracked `agents/slack/index.md` remains untouched. All six browser agents
+remain unqualified (`0/6`); all live Phase 2-7 gates, separate
+macOS-local-principal probe and manual VNC takeover/handback remain
+blocked/pending or NOT RUN / UNVERIFIED.
+
+### Current action-content capabilities and exact safety contract
+
+- `NATIVE_ACTION_CONTENT_CAPABILITIES` is exactly
+  `["navigate","frames","snapshot","click","type","select","wait","scroll","screenshot"]`
+  (same alias exported as `PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES`).
+  `NATIVE_CHILD_TOOL_CAPABILITIES` now additionally maps
+  `browser_wait -> wait` and `browser_scroll -> scroll`; every tool still
+  requires its own explicit capability and explicit matching tool allowlist
+  entry in runtime resolution. No capability or tool is defaulted or inferred.
+- `browser_press` remains excluded from action/content mode, child mapping and
+  runtime resolution. Playwright `locator.press` focuses the target element
+  (a focus change and potential composer/input interaction) and
+  `page.keyboard.press` is global keyboard dispatch; no safe public
+  non-focusing key dispatch was demonstrated. Strict/legacy synthetic session
+  behavior for `press` is unchanged.
+- `browser_scroll` in action/content mode requires a current visible snapshot
+  `ref` and accepts no wheel deltas; it resolves the ref uniquely through the
+  existing snapshot manager and uses only public
+  `locator.scrollIntoViewIfNeeded({ timeout, signal })` with a bounded timeout.
+  It never reads or dispatches `page.mouse.wheel` or page-global coordinates, so
+  it cannot scroll an unknown/third-party frame by hit-testing. In strict
+  synthetic mode the existing bounded delta path is unchanged. Missing refs or
+  non-zero deltas in action/content mode fail with `invalid_configuration`
+  before any target/page dispatch; ungranted `scroll` fails `policy_denied`
+  before ref resolution/access.
+- `browser_wait` requires a current visible snapshot `ref`, one of the declared
+  states (`attached`, `detached`, `visible`, `hidden`) and a bounded timeout; it
+  uses only public `locator.waitFor({ state, timeout, signal })` with no
+  arbitrary script, selector or condition. Missing/unknown refs fail before
+  dispatch (`invalid_configuration` / `stale_ref`); ungranted `wait` fails
+  `policy_denied` before target access.
+- Both operations check capability before target/ref/page access, verify fresh
+  owned tab/page identity and allowed actual page plus child-frame origins
+  before dispatch and after dispatch/read (including on wait failure/timeout so
+  a navigation race is surfaced), revalidate immediately before dispatch,
+  invalidate snapshots on mutation/navigation, bump generation when verified
+  page/frame state changed after dispatch, and never replay. Scroll is a
+  side-effect action: timeout/cancellation/disconnect during in-flight dispatch
+  marks the tab uncertain (`outcome_unknown`) and late results are ignored.
+  Wait is non-side-effect: bounded timeout reports `timeout` and disconnect
+  reports `connection_unavailable` without marking uncertain; a page/frame
+  change during wait invalidates and reports `stale_ref`/`policy_denied`.
+  Paused sessions deny both before dispatch; handback clears snapshots and
+  requires a fresh snapshot before either ref operation can dispatch.
+- Policy/default behavior: wait/scroll are accepted only with explicit
+  `enforcementMode: "action-content"` and explicit capability lists; they remain
+  rejected in strict `pre-request` policies by the Playwright driver and cannot
+  be mixed with `read_main_document`. `wait` default timeout remains
+  `NATIVE_ACTION_DEFAULTS.waitTimeoutMs` (`5000`); `actionTimeoutMs` (`5000`)
+  and `maxTimeoutMs` (`60000`) bound scroll. No new driver/lifecycle defaults or
+  API methods were needed: wait/scroll use the existing public snapshot source
+  and locator boundary, and the driver declares the two capabilities in its
+  existing action/content capability list.
+- Tool/prompt/child: `browser_scroll` schema gains optional `ref` (required by
+  session validation in action/content mode); `browser_wait` contract is
+  unchanged. Active native prompts advertise wait/scroll wording only when those
+  capabilities are explicitly granted. Isolated child registration includes
+  `browser_wait`/`browser_scroll` only for their validated capabilities and
+  never registers `browser_press`.
+
+### Verification and negative controls
+
+- Policy/driver/session/tool tests updated/added for exact capability lists,
+  removed wait/scroll from excluded lists with replacement negative controls
+  (`press`, `history`, `popups`, `tabs`, `close` still refused), missing refs,
+  unknown/stale refs, ungranted operations with zero dispatch, pre-dispatch and
+  post-dispatch page/frame origin races, delta rejection, pause/handback fresh
+  snapshot, bounded timeout, disconnect/late-result no-replay, and absence of
+  global wheel/keyboard calls.
+- `test/native-child.test.ts` adds a separate-process isolated Pi SDK child
+  scenario (`bounded-actions`) driving the actual `NativeSessionEngine` with a
+  fake `SessionDriver`/page through real Pi tool dispatch: positive granted
+  `browser_wait`/`browser_scroll`; negative missing ref, stale/unknown ref,
+  denied origin race, wheel-delta rejection, ungranted `browser_press` absent,
+  paused session denial, handback stale snapshot, bounded wait timeout, single
+  cleanup/detach/dispose and zero global wheel/keyboard dispatches.
+- `test/playwright-driver.test.ts` adds an end-to-end `PlaywrightSessionDriver`
+  + engine wait/scroll positive path and preflight negative controls for
+  `press`. `test/native-runtime.test.ts` verifies explicit wait/scroll
+  config/tool-allowlist constraint and `press` rejection; `test/config.test.ts`
+  and `test/prompt.test.ts` add config refusal and active prompt wording checks;
+  `test/main-document.test.ts` keeps the main-document-only capability list and
+  behavior unchanged for its mode.
+
+Commands from `extensions/pi-browser-subagents` on 2026-12-18:
+
+```bash
+npm run typecheck && npm test
+# pass (tsc --noEmit); 209 tests, 0 failures
+node --test test/session.test.ts test/tools.test.ts test/playwright-driver.test.ts \
+  test/native-child.test.ts test/policy.test.ts test/main-document.test.ts \
+  test/native-runtime.test.ts test/config.test.ts test/prompt.test.ts \
+  test/native-canaries.test.ts
+# pass: focused suites, 0 failures
+cd ../.. && git diff --check
+# pass
+```
+
+Current support limitations and blockers: action/content is still only
+post-detection origin/content enforcement, not pre-request/network isolation;
+browser-generated requests, redirects, service workers, subframes and initial
+popups can reach other origins before checks. Scroll is ref-targeted
+`scrollIntoViewIfNeeded`, not arbitrary pixel/delta scrolling; `browser_press`
+and history/popups/tabs/close remain excluded. Local fake-driver/isolated-child
+evidence is not live browser/VM qualification. All live Phase 2-7 gates,
+per-agent paired qualification/canaries, separate-principal negative probe,
+manual VNC takeover/handback and any default switch remain blocked/pending;
+production registration stays fail-closed and no real agent/MCP/legacy removal
+or fixture change was made.

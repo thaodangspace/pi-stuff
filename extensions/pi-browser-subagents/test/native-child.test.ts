@@ -77,6 +77,14 @@ const ACTION_CONTENT_POLICY = Object.freeze({
   enforcementMode: "action-content",
 });
 
+const BOUNDED_ACTION_POLICY = Object.freeze({
+  capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+  allowedOrigins: ["https://fixture.invalid"],
+  allowedSchemes: ["https"],
+  maxOutputBytes: 16_384,
+  enforcementMode: "action-content",
+});
+
 const MAIN_DOCUMENT_POLICY = Object.freeze({
   capabilities: ["read_main_document"],
   allowedOrigins: ["https://fixture.invalid"],
@@ -188,8 +196,25 @@ class SyntheticLocator implements SnapshotLocator {
     this.page.pressCount += 1;
   }
 
-  async waitFor(): Promise<void> {
+  async waitFor(options: {
+    state: string;
+    timeout: number;
+    signal: AbortSignal;
+  }): Promise<void> {
     this.page.waitCount += 1;
+    this.page.waitOptions.push({ rawRef: this.rawRef, ...options });
+    if (this.page.waitTimedOut) {
+      throw Object.assign(new Error("SECRET_WAIT_TIMEOUT"), { name: "TimeoutError" });
+    }
+  }
+
+  async scrollIntoViewIfNeeded(options: {
+    timeout: number;
+    signal: AbortSignal;
+  }): Promise<void> {
+    this.page.scrollCount += 1;
+    this.page.scrollRefs.push(this.rawRef);
+    this.page.scrollOptions.push(options);
   }
 
   async screenshot(): Promise<Buffer> {
@@ -210,10 +235,29 @@ class SyntheticPage implements NativePageHandle, SnapshotPage<SyntheticLocator> 
   selectCount = 0;
   pressCount = 0;
   waitCount = 0;
+  scrollCount = 0;
   screenshotCount = 0;
+  waitTimedOut = false;
+  mouseWheelCalls = 0;
+  pageKeyPresses = 0;
+  readonly waitOptions: Array<{ rawRef: string; state: string; timeout: number; signal: AbortSignal }> = [];
+  readonly scrollRefs: string[] = [];
+  readonly scrollOptions: Array<{ timeout: number; signal: AbortSignal }> = [];
   readonly clickRefs: string[] = [];
   readonly fillValues: Array<{ rawRef: string; value: string }> = [];
   readonly selectValues: Array<{ rawRef: string; values: string[] }> = [];
+  readonly mouse = {
+    wheel: async (): Promise<void> => {
+      this.mouseWheelCalls += 1;
+      throw new Error("SECRET_GLOBAL_WHEEL");
+    },
+  };
+  readonly keyboard = {
+    press: async (): Promise<void> => {
+      this.pageKeyPresses += 1;
+      throw new Error("SECRET_GLOBAL_KEYBOARD");
+    },
+  };
 
   constructor(identity: string, url = "about:blank") {
     this.identity = identity;
@@ -618,6 +662,7 @@ interface ChildScenarioConfig {
     | "active"
     | "paused"
     | "main-document"
+    | "bounded-actions"
     | "invalid-policy"
     | "unsupported-capability"
     | "activation-fail";
@@ -656,7 +701,9 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
             }
           : scenario === "main-document"
             ? MAIN_DOCUMENT_POLICY
-            : ACTION_CONTENT_POLICY;
+            : scenario === "bounded-actions"
+              ? BOUNDED_ACTION_POLICY
+              : ACTION_CONTENT_POLICY;
 
     const settingsManager = SettingsManager.inMemory({
       compaction: { enabled: false },
@@ -779,7 +826,12 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
     let rawResultLeak = false;
     let thirdPartyMarkerLeak = false;
     let eventsUnsubscribe: (() => void) | null = null;
-    if (scenario === "active" || scenario === "paused" || scenario === "main-document") {
+    if (
+      scenario === "active" ||
+      scenario === "paused" ||
+      scenario === "main-document" ||
+      scenario === "bounded-actions"
+    ) {
       eventsUnsubscribe = session.subscribe((event: any) => {
         if (event?.type !== "tool_execution_end") return;
         const result = event.result;
@@ -804,6 +856,8 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
           linkCount: Array.isArray(details?.links) ? details.links.length : null,
           bytes: typeof details?.bytes === "number" ? details.bytes : null,
           truncated: typeof details?.truncated === "boolean" ? details.truncated : null,
+          ref: typeof details?.ref === "string" ? details.ref : null,
+          state: typeof details?.state === "string" ? details.state : null,
         });
       });
     }
@@ -844,6 +898,58 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
       });
       await promptTool("browser_read_main_document", { selector: "#RAW_SECRET_SELECTOR" });
       await promptTool("browser_click", { ref: "r1" });
+    } else if (scenario === "bounded-actions") {
+      const activePage = resourcesRef.driver?.pages[0];
+      if (!activePage || !resourcesRef.session) throw new Error("bounded fixture page missing");
+      await promptTool("browser_open", { url: "https://fixture.invalid/form" });
+      await promptTool("browser_snapshot", { maxBytes: 8192 });
+      const snapshotText = lastToolResultText(session, "browser_snapshot");
+      const incrementLine = snapshotText
+        .split("\n")
+        .find((line) => line.includes('button "Increment"'));
+      const match = /\[ref=(r[0-9]+)\]/.exec(incrementLine ?? "");
+      snapshotRef = match?.[1] ?? null;
+      if (!snapshotRef) throw new Error("snapshot ref missing");
+      await promptTool("browser_wait", { ref: snapshotRef, state: "visible", timeoutMs: 250 });
+      await promptTool("browser_wait", { state: "visible" });
+      await promptTool("browser_wait", { ref: "r99999", state: "visible" });
+      activePage.setUrl("https://denied.invalid/race?token=RAW_SECRET_URL");
+      await promptTool("browser_wait", { ref: snapshotRef });
+      activePage.setUrl("https://fixture.invalid/form");
+      await promptTool("browser_snapshot", { maxBytes: 8192 });
+      const secondText = lastToolResultText(session, "browser_snapshot");
+      const secondLine = secondText
+        .split("\n")
+        .find((line) => line.includes('button "Increment"'));
+      const secondRef = /\[ref=(r[0-9]+)\]/.exec(secondLine ?? "")?.[1] ?? null;
+      if (!secondRef) throw new Error("second snapshot ref missing");
+      await promptTool("browser_scroll", { ref: secondRef, timeoutMs: 200 });
+      await promptTool("browser_scroll", {});
+      await promptTool("browser_scroll", { ref: secondRef, deltaY: 100 });
+      await promptTool("browser_wait", { ref: secondRef, state: "visible" });
+      await promptTool("browser_press", { ref: secondRef, key: "PageDown" });
+      await promptTool("browser_snapshot", { maxBytes: 8192 });
+      const thirdText = lastToolResultText(session, "browser_snapshot");
+      const thirdLine = thirdText
+        .split("\n")
+        .find((line) => line.includes('button "Increment"'));
+      const thirdRef = /\[ref=(r[0-9]+)\]/.exec(thirdLine ?? "")?.[1] ?? null;
+      if (!thirdRef) throw new Error("third snapshot ref missing");
+      await resourcesRef.session.pause();
+      await promptTool("browser_wait", { ref: thirdRef });
+      await promptTool("browser_scroll", { ref: thirdRef });
+      await resourcesRef.session.resume();
+      await promptTool("browser_wait", { ref: thirdRef });
+      await promptTool("browser_snapshot", { maxBytes: 8192 });
+      const fourthText = lastToolResultText(session, "browser_snapshot");
+      const fourthLine = fourthText
+        .split("\n")
+        .find((line) => line.includes('button "Increment"'));
+      const fourthRef = /\[ref=(r[0-9]+)\]/.exec(fourthLine ?? "")?.[1] ?? null;
+      if (!fourthRef) throw new Error("fourth snapshot ref missing");
+      activePage.waitTimedOut = true;
+      await promptTool("browser_wait", { ref: fourthRef, timeoutMs: 20 });
+      activePage.waitTimedOut = false;
     }
 
     if (eventsUnsubscribe) eventsUnsubscribe();
@@ -891,6 +997,11 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
             closeCalls: page?.closeCalls ?? 0,
             closed: page?.closed ?? false,
             fillCount: page?.fillCount ?? 0,
+            waitCount: page?.waitCount ?? 0,
+            scrollCount: page?.scrollCount ?? 0,
+            pressCount: page?.pressCount ?? 0,
+            mouseWheelCalls: page?.mouseWheelCalls ?? 0,
+            pageKeyPresses: page?.pageKeyPresses ?? 0,
             readMainDocumentCalls: mainDocumentDriver?.readMainDocumentCalls ?? 0,
             gotoCalls: mainDocumentPage?.gotoCalls ?? 0,
             framesCalls: mainDocumentPage?.framesCalls ?? 0,
@@ -1132,6 +1243,13 @@ if (IS_CHILD_MODE) {
     const invalid = validateNativeChildPolicy({ capabilities: "navigate" });
     assert.equal(invalid.ok, false);
 
+    const pressUnsupported = validateNativeChildPolicy({
+      ...ACTION_CONTENT_POLICY,
+      capabilities: ["navigate", "press"],
+    });
+    assert.equal(pressUnsupported.ok, false);
+    assert.equal(pressUnsupported.ok ? null : pressUnsupported.code, "unsupported_capability");
+
     assert.deepEqual(
       permittedNativeChildToolNames(ACTION_CONTENT_POLICY),
       ["browser_open", "browser_snapshot", "browser_click"],
@@ -1145,9 +1263,19 @@ if (IS_CHILD_MODE) {
       "browser_select",
       "browser_screenshot",
     ]);
+    assert.deepEqual(permittedNativeChildToolNames({
+      ...ACTION_CONTENT_POLICY,
+      capabilities: ["snapshot", "wait", "scroll"],
+    }), [
+      "browser_snapshot",
+      "browser_wait",
+      "browser_scroll",
+    ]);
     assert.deepEqual(permittedNativeChildToolNames(strictOmitted), []);
     assert.equal(Object.keys(NATIVE_CHILD_TOOL_CAPABILITIES).includes("browser_back"), false);
     assert.equal(NATIVE_CHILD_TOOL_NAMES.includes("browser_back" as never), false);
+    assert.equal(Object.keys(NATIVE_CHILD_TOOL_CAPABILITIES).includes("browser_press"), false);
+    assert.equal(NATIVE_CHILD_TOOL_NAMES.includes("browser_press" as never), false);
   });
 
   test("resource dependencies refuse invalid policy before opening and redact activation failures", async () => {
@@ -1534,6 +1662,115 @@ if (IS_CHILD_MODE) {
     assert.equal(cleanup.closed, 1);
     assert.equal(cleanup.unconfirmed, false);
     assert.equal(result.sessionResourceState, "closed");
+  });
+
+  test("isolated Pi SDK child drives granted wait/scroll through the real engine and denies implicit or unsafe actions", async () => {
+    const { result, stdout, stderr } = await runSdkSubprocess("bounded-actions");
+    assert.equal(stderr, "");
+    assert.equal(stdout.includes("RAW_SECRET"), false);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.activeToolsBeforeBind, []);
+    assert.deepEqual(result.activeToolsAfterBind, [
+      "browser_open",
+      "browser_scroll",
+      "browser_snapshot",
+      "browser_wait",
+    ]);
+    assert.deepEqual(result.registeredNames, [
+      "browser_open",
+      "browser_scroll",
+      "browser_snapshot",
+      "browser_wait",
+    ]);
+    assert.equal(result.openCount, 1);
+    assert.equal(result.sessionPersisted, false);
+    assert.equal(result.sessionFileIsNull, true);
+    assert.equal(result.tempFileCount, 0);
+    assert.equal(result.rawResultLeak, false);
+    const driver = result.driver as Record<string, unknown>;
+    assert.equal(driver.navigateCalls, 1, "denied navigation must not reach the driver");
+    assert.equal(driver.snapshotCalls, 4);
+    assert.equal(driver.waitCount, 2, "wait dispatches once on success and once on timeout only");
+    assert.equal(driver.scrollCount, 1, "scroll dispatches once only with a current ref");
+    assert.equal(driver.pressCount, 0);
+    assert.equal(driver.mouseWheelCalls, 0, "action/content scroll never uses global mouse wheel");
+    assert.equal(driver.pageKeyPresses, 0, "ungranted browser_press is absent and never dispatches");
+    assert.equal(driver.pageCount, 1);
+    assert.equal(driver.closeCalls, 1);
+    assert.equal(driver.closed, true);
+
+    const events = result.toolEvents as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      events.map((entry) => entry.toolName),
+      [
+        "browser_open",
+        "browser_snapshot",
+        "browser_wait",
+        "browser_wait",
+        "browser_wait",
+        "browser_wait",
+        "browser_snapshot",
+        "browser_scroll",
+        "browser_scroll",
+        "browser_scroll",
+        "browser_wait",
+        "browser_press",
+        "browser_snapshot",
+        "browser_wait",
+        "browser_scroll",
+        "browser_wait",
+        "browser_snapshot",
+        "browser_wait",
+      ],
+    );
+    assert.equal(events[0]?.isError, false);
+    assert.equal(events[1]?.isError, false);
+    assert.equal(events[2]?.isError, false);
+    assert.equal(events[2]?.operation, "browser_wait");
+    assert.equal(events[2]?.state, "visible");
+    assert.equal(events[3]?.isError, true);
+    assert.equal(events[3]?.code, null, "missing required ref is rejected before tool dispatch");
+    assert.equal(events[4]?.isError, true);
+    assert.equal(events[4]?.code, "stale_ref", "unknown ref is rejected");
+    assert.equal(events[5]?.isError, true);
+    assert.equal(events[5]?.code, "policy_denied", "origin race rejects wait before dispatch");
+    assert.equal(events[6]?.isError, false);
+    assert.equal(events[7]?.isError, false);
+    assert.equal(events[7]?.operation, "browser_scroll");
+    assert.equal(typeof events[7]?.ref, "string");
+    assert.equal(events[8]?.isError, true);
+    assert.equal(events[8]?.code, "invalid_configuration", "missing scroll ref is rejected");
+    assert.equal(events[9]?.isError, true);
+    assert.equal(events[9]?.code, "invalid_configuration", "wheel delta is rejected in action/content mode");
+    assert.equal(events[10]?.isError, true);
+    assert.equal(events[10]?.code, "stale_ref", "scroll invalidated the old ref");
+    assert.equal(events[11]?.isError, true, "browser_press is absent without a supported safe capability");
+    assert.equal(events[12]?.isError, false);
+    assert.equal(events[13]?.isError, true);
+    assert.equal(events[13]?.code, "policy_denied", "paused session denies wait before dispatch");
+    assert.equal(events[14]?.isError, true);
+    assert.equal(events[14]?.code, "policy_denied", "paused session denies scroll before dispatch");
+    assert.equal(events[15]?.isError, true);
+    assert.equal(events[15]?.code, "stale_ref", "handback requires a fresh snapshot");
+    assert.equal(events[16]?.isError, false);
+    assert.equal(events[17]?.isError, true);
+    assert.equal(events[17]?.code, "timeout", "bounded wait timeout is reported without replay");
+
+    assert.equal(result.cleanupReportCount, 1);
+    assert.equal(result.detachCalls, 1);
+    assert.equal(result.disposeCalls, 1);
+    assert.deepEqual(result.blockedMessages, []);
+    const report = result.report as Record<string, unknown>;
+    assert.equal(report.pausedPreserved, false);
+    assert.equal(report.closeAttempted, true);
+    assert.equal(report.closeCompleted, true);
+    assert.equal(report.detachCompleted, true);
+    assert.equal(report.disposed, true);
+    const cleanup = report.cleanup as Record<string, unknown>;
+    assert.equal(cleanup.closed, 1);
+    assert.equal(cleanup.unconfirmed, false);
+    assert.equal(result.sessionResourceState, "closed");
+    assert.equal(result.engineDisposed, true);
   });
 
   test("isolated Pi SDK child preserves paused sessions on shutdown", async () => {

@@ -199,6 +199,47 @@ test("qualified active native runtime advertises native tools, policy and origin
   }
 });
 
+test("qualified active native runtime advertises bounded wait and ref-targeted scroll wording only when granted", async () => {
+  const root = await scratch();
+  try {
+    const nativeBrowser = browser({
+      backend: "native",
+      token: null,
+      error: NATIVE_BACKEND_BLOCKED_REASON,
+      controlDir: null,
+      closeOnSettle: false,
+      allowedOrigins: ["https://*.reddit.com"],
+      blockedOrigins: [],
+      nativeError: null,
+      native: {
+        enforcementMode: "action-content",
+        capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+      },
+    });
+    const prompt = await buildAgentPrompt(agentFor(root, nativeBrowser), {
+      nativeRuntime: {
+        active: true,
+        toolNames: ["browser_open", "browser_snapshot", "browser_wait", "browser_scroll"],
+        policy: {
+          capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+          allowedOrigins: ["https://*.reddit.com"],
+          blockedOrigins: [],
+          mainDocumentOnly: false,
+          allowedMainDocumentUrls: [],
+        },
+      },
+    });
+    assert.match(prompt, /Registered tools: browser_open, browser_snapshot, browser_wait, browser_scroll/);
+    assert.match(prompt, /Granted capabilities: navigate, frames, snapshot, wait, scroll/);
+    assert.match(prompt, /wait boundedly for a declared element state on a current snapshot ref/);
+    assert.match(prompt, /scroll boundedly using a current snapshot ref/);
+    assert.match(prompt, /global wheel coordinates and arbitrary scroll are not used/);
+    assert.doesNotMatch(prompt, /browser_press|browser_click/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("qualified active main-document native runtime reports its read-only scope", async () => {
   const root = await scratch();
   try {

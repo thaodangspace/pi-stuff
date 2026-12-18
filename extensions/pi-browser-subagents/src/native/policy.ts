@@ -69,9 +69,12 @@ export const NATIVE_ENFORCEMENT_MODES: readonly EnforcementMode[] = Object.freez
 /**
  * Capabilities the local Playwright action/content driver can enforce on a
  * verified owned page. Individually granted ref actions (`click`, `type`,
- * `select`) and explicit bounded `screenshot` are supported on verified
- * current refs/pages. History, popups, press/scroll/wait, tab management and
- * close stay excluded and fail closed in this mode.
+ * `select`), bounded ref state `wait`, bounded ref-targeted `scroll` and
+ * explicit bounded `screenshot` are supported on verified current refs/pages.
+ * History, popups, keyboard `press` (focus-changing locator dispatch or global
+ * keyboard), tab management and close stay excluded and fail closed in this
+ * mode. Scroll is ref-targeted only and never uses page-global wheel
+ * coordinates because those could dispatch into an unknown frame.
  */
 export const NATIVE_ACTION_CONTENT_CAPABILITIES = Object.freeze([
   "navigate",
@@ -80,6 +83,8 @@ export const NATIVE_ACTION_CONTENT_CAPABILITIES = Object.freeze([
   "click",
   "type",
   "select",
+  "wait",
+  "scroll",
   "screenshot",
 ] as const);
 

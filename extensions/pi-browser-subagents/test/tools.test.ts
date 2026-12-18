@@ -248,6 +248,16 @@ class FakeToolLocator implements SnapshotLocator {
     }
   }
 
+  async scrollIntoViewIfNeeded(options: {
+    timeout: number;
+    signal: AbortSignal;
+  }): Promise<void> {
+    this.page.scrollsInView.push({ rawRef: this.rawRef, options });
+    if (this.page.scrollTimeout) {
+      throw Object.assign(new Error("SECRET_SCROLL_TIMEOUT"), { name: "TimeoutError" });
+    }
+  }
+
   async screenshot(options: {
     type?: "png" | "jpeg" | "webp";
     timeout: number;
@@ -289,12 +299,14 @@ class FakeToolPage implements NativePageHandle, SnapshotPage<FakeToolLocator> {
   pageScreenshots: Array<Record<string, unknown>> = [];
   pageKeys: string[] = [];
   wheels: Array<{ deltaX: number; deltaY: number }> = [];
+  scrollsInView: Array<{ rawRef: string; options: { timeout: number; signal: AbortSignal } }> = [];
   screenshotData: Uint8Array = Buffer.from("PNGDATA");
   failSnapshot: string | null = null;
   clickThrows = false;
   fillThrows = false;
   pressThrows = false;
   waitTimeout = false;
+  scrollTimeout = false;
   screenshotThrows = false;
   screenshotHook?: (page: FakeToolPage) => void;
   urlThrows = false;
@@ -519,6 +531,8 @@ class ActionContentToolDriver extends FakeToolDriver {
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ];
 
@@ -1545,5 +1559,122 @@ test("action/content tool capability grants are individual and screenshots prese
       await session.close();
       engine.dispose();
     }
+  }
+});
+
+
+test("action/content tools allow explicitly granted wait and ref scroll and reject missing refs, press and implicit access", async () => {
+  const { engine, session, page } = await actionToolSession({
+    capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+  });
+  try {
+    const tools = toolRegistry(session);
+    const opened = await call(tools, "browser_open", {
+      url: "https://www.fixture.invalid/form?token=SECRET_QUERY",
+    });
+    assert.equal(opened.isError, undefined);
+
+    const snapshot = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    assert.equal(snapshot.isError, undefined);
+    const buttonRef = refOnLine(
+      (snapshot.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+
+    await expectToolError(call(tools, "browser_scroll", {}), "invalid_configuration");
+    await expectToolError(call(tools, "browser_wait", { state: "visible" }), "invalid_configuration");
+    await expectToolError(call(tools, "browser_scroll", { deltaY: 100 }), "invalid_configuration");
+    await expectToolError(
+      call(tools, "browser_scroll", { ref: buttonRef, deltaY: 100 }),
+      "invalid_configuration",
+    );
+    assert.equal(page.scrollsInView.length, 0);
+    assert.equal(page.waits.length, 0);
+    assert.equal(page.wheels.length, 0);
+
+    await expectToolError(call(tools, "browser_press", { key: "PageDown" }), "policy_denied");
+    await expectToolError(call(tools, "browser_press", { ref: buttonRef, key: "PageDown" }), "policy_denied");
+    await expectToolError(call(tools, "browser_back", {}), "policy_denied");
+    await expectToolError(call(tools, "browser_tabs", { action: "list" }), "policy_denied");
+    await expectToolError(call(tools, "browser_click", { ref: buttonRef }), "policy_denied");
+    assert.equal(page.pageKeys.length, 0);
+    assert.equal(page.wheels.length, 0);
+    assert.equal(page.clicks.length, 0);
+
+    const scrolled = await call(tools, "browser_scroll", { ref: buttonRef, timeoutMs: 120 });
+    assert.equal(scrolled.isError, undefined);
+    const scrollDetails = scrolled.details as NativeToolDetails;
+    assert.equal(scrollDetails.operation, "browser_scroll");
+    assert.equal(scrollDetails.ref, buttonRef);
+    assert.equal(page.scrollsInView.length, 1);
+    assert.equal(page.scrollsInView[0]?.rawRef, "e1");
+    assert.equal(page.scrollsInView[0]?.options.timeout, 120);
+    assert.ok(page.scrollsInView[0]?.options.signal instanceof AbortSignal);
+    assert.equal(page.wheels.length, 0, "action/content scroll never uses page-global wheel coordinates");
+
+    await expectToolError(call(tools, "browser_wait", { ref: buttonRef, state: "visible" }), "stale_ref");
+    assert.equal(page.waits.length, 0, "scroll invalidation blocks old refs before wait dispatch");
+
+    const snapshot2 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const buttonRef2 = refOnLine(
+      (snapshot2.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    const waited = await call(tools, "browser_wait", {
+      ref: buttonRef2,
+      state: "visible",
+      timeoutMs: 250,
+    });
+    assert.equal(waited.isError, undefined);
+    const waitDetails = waited.details as NativeToolDetails;
+    assert.equal(waitDetails.operation, "browser_wait");
+    assert.equal(waitDetails.ref, buttonRef2);
+    assert.equal(waitDetails.state, "visible");
+    assert.equal(page.waits.length, 1);
+    assert.equal(page.waits[0]?.rawRef, "e1");
+    assert.equal(page.waits[0]?.state, "visible");
+    assert.equal(page.waits[0]?.timeout, 250);
+    assert.ok(page.waits[0]?.signal instanceof AbortSignal);
+
+    page.waitTimeout = true;
+    const timeoutResult = await call(tools, "browser_wait", {
+      ref: buttonRef2,
+      timeoutMs: 30,
+    });
+    await expectToolError(timeoutResult, "timeout");
+    assert.equal(page.waits.length, 2, "wait timeout is never replayed");
+    page.waitTimeout = false;
+
+    page.setUrl("https://denied.invalid/race?secret=SECRET_RACE");
+    await expectToolError(call(tools, "browser_wait", { ref: buttonRef2 }), "policy_denied");
+    assert.equal(page.waits.length, 2, "denied origin rejects wait before dispatch");
+    page.setUrl("https://www.fixture.invalid/form");
+
+    const snapshot3 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const buttonRef3 = refOnLine(
+      (snapshot3.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    await session.pause();
+    await expectToolError(call(tools, "browser_wait", { ref: buttonRef3 }), "policy_denied");
+    await expectToolError(call(tools, "browser_scroll", { ref: buttonRef3 }), "policy_denied");
+    assert.equal(page.waits.length, 2);
+    assert.equal(page.scrollsInView.length, 1);
+    await session.resume();
+    await expectToolError(call(tools, "browser_wait", { ref: buttonRef3 }), "stale_ref");
+
+    const pressPolicy = normalizeNativePolicy({
+      capabilities: ["navigate", "press"],
+      allowedOrigins: ["https://*.fixture.invalid"],
+      enforcementMode: "action-content",
+    });
+    assert.equal(pressPolicy.ok, false);
+    if (!pressPolicy.ok) assert.equal(pressPolicy.code, "unsupported_capability");
+  } finally {
+    await session.close();
+    engine.dispose();
   }
 });

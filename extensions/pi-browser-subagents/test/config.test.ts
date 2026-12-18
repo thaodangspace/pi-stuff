@@ -582,6 +582,13 @@ Research.
       match: /invalid|unsupported/,
     },
     {
+      label: "unsupported keyboard press capability in action/content mode",
+      content: base
+        .replace("      - navigate\n", "      - navigate\n      - press\n")
+        .replace("  - browser_open\n", "  - browser_open\n  - browser_press\n"),
+      match: /invalid|unsupported/,
+    },
+    {
       label: "mixed main-document capability",
       content: base.replace(
         "      - navigate\n",

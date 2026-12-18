@@ -282,6 +282,9 @@ export interface PressRequest {
 
 export interface ScrollRequest {
   tabId?: string;
+  /** Current visible ref; required in action/content mode for ref-targeted scroll. */
+  ref?: string;
+  /** Bounded wheel delta in strict/legacy mode only; rejected in action/content mode. */
   deltaX?: number;
   deltaY?: number;
   timeoutMs?: number;
@@ -1798,6 +1801,12 @@ class NativeSessionImpl implements NativeSession {
       }
       this.#assertActive();
       this.#requireCapability("press");
+      if (this.#policy.enforcementMode === "action-content") {
+        throw new NativeSessionError(
+          "unsupported_capability",
+          "Keyboard press is not supported in action/content enforcement mode",
+        );
+      }
       const tabId = validateOptionalTabId(input.tabId);
       const ref = input.ref === undefined ? undefined : validateRefValue(input.ref);
       const key = validateKeyValue(input.key);
@@ -1855,12 +1864,70 @@ class NativeSessionImpl implements NativeSession {
       this.#assertActive();
       this.#requireCapability("scroll");
       const tabId = validateOptionalTabId(input.tabId);
+      const actionContent = this.#policy.enforcementMode === "action-content";
+      const ref = actionContent ? validateRefValue(input.ref) : undefined;
       const deltaX = validateScrollDelta(input.deltaX);
       const deltaY = validateScrollDelta(input.deltaY);
-      if (deltaX === 0 && deltaY === 0) throw invalidConfiguration("Invalid scroll delta");
-      validateActionTimeout(input.timeoutMs, NATIVE_ACTION_DEFAULTS.actionTimeoutMs);
+      const timeoutMs = validateActionTimeout(
+        input.timeoutMs,
+        NATIVE_ACTION_DEFAULTS.actionTimeoutMs,
+      );
+      if (actionContent) {
+        if (deltaX !== 0 || deltaY !== 0) {
+          throw invalidConfiguration("Invalid scroll delta");
+        }
+      } else if (deltaX === 0 && deltaY === 0) {
+        throw invalidConfiguration("Invalid scroll delta");
+      }
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
+      if (actionContent) {
+        const expectedFingerprint = this.#actionContentBefore(
+          target.tabId,
+          target.page,
+          target.source,
+          true,
+        );
+        let generation = target.info.generation;
+        await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
+          const resolved = await this.#snapshots.resolveRef({
+            tabId: target.tabId,
+            generation: target.info.generation,
+            ref: ref as string,
+            source: target.source,
+            signal: opSignal,
+          });
+          const locator = resolved.locator as unknown as {
+            scrollIntoViewIfNeeded?: (options: {
+              timeout: number;
+              signal: AbortSignal;
+            }) => Promise<void>;
+          };
+          if (typeof locator.scrollIntoViewIfNeeded !== "function") {
+            throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+          }
+          if (expectedFingerprint !== null) {
+            this.#revalidateActionContentBeforeDispatch(
+              target.tabId,
+              target.page,
+              target.source,
+              expectedFingerprint,
+            );
+          }
+          this.#invalidateSnapshots("mutation", target.tabId);
+          await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs, signal: opSignal });
+          if (expectedFingerprint !== null) {
+            const nextGeneration = this.#revalidateActionContentAfterDispatch(
+              target.tabId,
+              target.page,
+              target.source,
+              expectedFingerprint,
+            );
+            if (nextGeneration !== null) generation = nextGeneration;
+          }
+        });
+        return { value: { tabId: target.tabId, generation } };
+      }
       await this.#dispatchCall(true, target.tabId, signal, async () => {
         const page = target.source as unknown as {
           mouse?: { wheel?: (deltaX: number, deltaY: number) => Promise<void> };
@@ -1896,6 +1963,12 @@ class NativeSessionImpl implements NativeSession {
       );
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
+      const expectedFingerprint = this.#actionContentBefore(
+        target.tabId,
+        target.page,
+        target.source,
+        true,
+      );
       await this.#dispatchCall(false, target.tabId, signal, async (opSignal) => {
         const resolved = await this.#snapshots.resolveRef({
           tabId: target.tabId,
@@ -1914,7 +1987,35 @@ class NativeSessionImpl implements NativeSession {
         if (typeof locator.waitFor !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
-        await locator.waitFor({ state, timeout: timeoutMs, signal: opSignal });
+        if (expectedFingerprint !== null) {
+          this.#revalidateActionContentBeforeDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+        }
+        try {
+          await locator.waitFor({ state, timeout: timeoutMs, signal: opSignal });
+        } catch (error) {
+          if (expectedFingerprint !== null) {
+            this.#revalidateActionContentAfterRead(
+              target.tabId,
+              target.page,
+              target.source,
+              expectedFingerprint,
+            );
+          }
+          throw error;
+        }
+        if (expectedFingerprint !== null) {
+          this.#revalidateActionContentAfterRead(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+        }
       });
       return { value: { tabId: target.tabId, generation: target.info.generation } };
     });

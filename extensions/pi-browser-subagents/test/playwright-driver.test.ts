@@ -666,6 +666,24 @@ class ActionLocator {
     return [...values];
   }
 
+  async waitFor(options: {
+    state: "attached" | "detached" | "visible" | "hidden";
+    timeout: number;
+    signal: AbortSignal;
+  }): Promise<void> {
+    this.page.waitCalls += 1;
+    this.page.waits.push({ rawRef: this.rawRef, state: options.state, options });
+    if (this.page.actionFailure) throw new Error(this.page.actionFailure);
+    this.page.actionHook?.(this.page, "wait", this.rawRef);
+  }
+
+  async scrollIntoViewIfNeeded(options: { timeout: number; signal: AbortSignal }): Promise<void> {
+    this.page.scrollCalls += 1;
+    this.page.scrolls.push({ rawRef: this.rawRef, options });
+    if (this.page.actionFailure) throw new Error(this.page.actionFailure);
+    this.page.actionHook?.(this.page, "scroll", this.rawRef);
+  }
+
   async screenshot(options: ActionLocatorOptions = {}): Promise<unknown> {
     this.page.locatorScreenshotCalls += 1;
     this.page.locatorScreenshots.push({ rawRef: this.rawRef, options });
@@ -692,7 +710,7 @@ class ActionPage {
   locatorCountHook?: (page: ActionPage, rawRef: string) => void;
   actionHook?: (
     page: ActionPage,
-    action: "click" | "fill" | "select",
+    action: "click" | "fill" | "select" | "wait" | "scroll",
     rawRef: string,
   ) => void;
   screenshotHook?: (page: ActionPage) => void;
@@ -705,6 +723,15 @@ class ActionPage {
   readonly clicks: Array<{ rawRef: string; options: ActionLocatorOptions }> = [];
   readonly fills: Array<{ rawRef: string; value: string; options: ActionLocatorOptions }> = [];
   readonly selects: Array<{ rawRef: string; values: string[]; options: ActionLocatorOptions }> = [];
+  readonly waits: Array<{
+    rawRef: string;
+    state: "attached" | "detached" | "visible" | "hidden";
+    options: { timeout: number; signal: AbortSignal };
+  }> = [];
+  readonly scrolls: Array<{
+    rawRef: string;
+    options: { timeout: number; signal: AbortSignal };
+  }> = [];
   readonly locatorScreenshots: Array<{ rawRef: string; options: ActionLocatorOptions }> = [];
   readonly pageScreenshots: ActionLocatorOptions[] = [];
   gotoCalls = 0;
@@ -714,6 +741,8 @@ class ActionPage {
   clickCalls = 0;
   fillCalls = 0;
   selectCalls = 0;
+  waitCalls = 0;
+  scrollCalls = 0;
   locatorScreenshotCalls = 0;
   pageScreenshotCalls = 0;
   closeCalls = 0;
@@ -974,6 +1003,8 @@ test("strict policies stay refused and action/content preflight exposes honest d
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ]);
   assert.equal(Object.isFrozen(PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES), true);
@@ -981,6 +1012,9 @@ test("strict policies stay refused and action/content preflight exposes honest d
   assert.equal(Object.isFrozen(PLAYWRIGHT_ACTION_CONTENT_DEFAULTS), true);
   assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /network isolation/i);
   assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /before detection/i);
+  assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /scrollIntoViewIfNeeded/);
+  assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /page-global mouse wheel/);
+  assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /keyboard press/);
   for (const key of NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS) {
     assert.equal(PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT[key], true);
   }
@@ -1074,6 +1108,8 @@ test("strict policies stay refused and action/content preflight exposes honest d
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ]) {
     const positivePolicy = actionPolicyInput({ capabilities: [capability] });
@@ -1086,8 +1122,6 @@ test("strict policies stay refused and action/content preflight exposes honest d
     "history",
     "popups",
     "press",
-    "scroll",
-    "wait",
     "tabs",
     "close",
   ]) {
@@ -1139,6 +1173,8 @@ test("action/content Playwright driver works end-to-end through the engine on a 
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ]);
   for (const key of ALL_ENFORCEMENT_KEYS) {
@@ -2300,4 +2336,55 @@ test("action/content action failures redact raw errors and audit records never c
     engine.dispose();
     driver.dispose();
   }
+});
+
+
+test("action/content Playwright driver supports bounded wait and ref-targeted scroll through the engine", async () => {
+  const browser = new ActionBrowser();
+  const context = new ActionContext();
+  const policy = actionPolicy({
+    capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+  });
+  let detachCalls = 0;
+  const driver = await openPlaywrightDriverSession({
+    policy,
+    connection: makeActionHost(browser, async () => {
+      detachCalls += 1;
+    }),
+    context: context as unknown as BrowserContext,
+  });
+  const engine = new NativeSessionEngine({ driver });
+  const session = await engine.createSession({ policy });
+  const page = context.created[0];
+  assert.ok(page);
+  try {
+    const tab = session.ownedTabs()[0];
+    assert.ok(tab);
+    await session.navigate(tab.id, "https://www.fixture.invalid/form");
+    const snapshot = await session.snapshot({ maxBytes: 16_384 });
+    const ref = snapshotRef(snapshot.text, "Allowed Action");
+    assert.ok(ref);
+    await session.wait({ tabId: tab.id, ref, state: "visible", timeoutMs: 180 });
+    assert.equal(page.waitCalls, 1);
+    assert.equal(page.waits[0]?.rawRef, "e1");
+    assert.equal(page.waits[0]?.state, "visible");
+    assert.equal(page.waits[0]?.options.timeout, 180);
+    assert.ok(page.waits[0]?.options.signal instanceof AbortSignal);
+
+    await session.scroll({ tabId: tab.id, ref, timeoutMs: 160 });
+    assert.equal(page.scrollCalls, 1);
+    assert.equal(page.scrolls[0]?.rawRef, "e1");
+    assert.equal(page.scrolls[0]?.options.timeout, 160);
+    assert.ok(page.scrolls[0]?.options.signal instanceof AbortSignal);
+    await expectSessionCode(session.wait({ tabId: tab.id, ref }), "stale_ref");
+    assert.equal(page.waitCalls, 1, "scroll invalidates the snapshot without replay");
+    assert.equal((page as unknown as { mouse?: unknown }).mouse, undefined);
+    assert.equal((page as unknown as { keyboard?: unknown }).keyboard, undefined);
+  } finally {
+    const report = await session.close();
+    assert.equal(report.closed, 1);
+    assert.equal(page.closeCalls, 1);
+    engine.dispose();
+  }
+  assert.equal(detachCalls, 0, "session close never detaches the shared connection");
 });

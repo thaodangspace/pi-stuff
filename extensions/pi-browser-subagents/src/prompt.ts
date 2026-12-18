@@ -75,6 +75,12 @@ function nativeActivePrompt(
     if (capabilities.has("click") || capabilities.has("type") || capabilities.has("select")) {
       lines.push("- You may click, type, or select only when the task explicitly requires it.");
     }
+    if (capabilities.has("wait")) {
+      lines.push("- You may wait boundedly for a declared element state on a current snapshot ref.");
+    }
+    if (capabilities.has("scroll")) {
+      lines.push("- You may scroll boundedly using a current snapshot ref; global wheel coordinates and arbitrary scroll are not used.");
+    }
     if (capabilities.has("screenshot")) {
       lines.push("- Take a screenshot only when the task explicitly asks for a visual result.");
     }

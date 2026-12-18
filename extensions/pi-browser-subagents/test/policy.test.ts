@@ -302,6 +302,8 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     "click",
     "type",
     "select",
+    "wait",
+    "scroll",
     "screenshot",
   ]);
   assert.equal(Object.isFrozen(NATIVE_ACTION_CONTENT_CAPABILITIES), true);
@@ -352,6 +354,32 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
   assert.equal(actionContent.policy.enforcementMode, "action-content");
   assert.deepEqual(actionContent.policy.capabilities, ["navigate", "frames", "snapshot"]);
 
+  const boundedActions = normalizeNativePolicy({
+    capabilities: ["navigate", "frames", "snapshot", "wait", "scroll"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+  });
+  assert.equal(boundedActions.ok, true);
+  if (boundedActions.ok) {
+    assert.deepEqual(boundedActions.policy.capabilities, [
+      "navigate",
+      "frames",
+      "snapshot",
+      "wait",
+      "scroll",
+    ]);
+  }
+  const pressAction = normalizeNativePolicy({
+    capabilities: ["navigate", "press"],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+  });
+  assert.equal(pressAction.ok, false);
+  if (!pressAction.ok) {
+    assert.equal(pressAction.code, "unsupported_capability");
+    assert.ok(pressAction.issues.some((issue) => /not supported in action\/content/.test(issue)));
+  }
+
   const noPreRequest = requiredEnforcement(actionContent.policy);
   assert.deepEqual(noPreRequest, {
     preRequestNavigation: false,
@@ -380,7 +408,17 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     "rejectsPopupAdoption",
   ]);
 
-  for (const capability of ["navigate", "frames", "snapshot", "click", "type", "select", "screenshot"]) {
+  for (const capability of [
+    "navigate",
+    "frames",
+    "snapshot",
+    "click",
+    "type",
+    "select",
+    "wait",
+    "scroll",
+    "screenshot",
+  ]) {
     const individuallyGranted = normalizeNativePolicy({
       capabilities: [capability],
       allowedOrigins: ["https://*.fixture.invalid"],
@@ -397,8 +435,6 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     "history",
     "popups",
     "press",
-    "scroll",
-    "wait",
     "tabs",
     "close",
     "evaluate",

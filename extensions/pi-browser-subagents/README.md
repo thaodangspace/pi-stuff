@@ -227,15 +227,21 @@ explicitly in the trusted policy and never silently downgrades a strict policy.
 public Playwright operations: direct navigation (`page.goto`, 15 s
 timeout/abort), read-only snapshots, individually granted current-ref
 `browser_click` (`locator.click`), `browser_type` (`locator.fill`, never presses
-Enter or submits), `browser_select` (`locator.selectOption`, never submits) and
-explicit bounded `browser_screenshot` (public page/locator PNG screenshot, no
-path). The action/content capability allowlist is exactly `navigate`, `frames`,
-`snapshot`, `click`, `type`, `select`, `screenshot`; history, popups,
-press/scroll/wait, tabs, close, evaluation, upload/download/file transfer,
+Enter or submits), `browser_select` (`locator.selectOption`, never submits),
+bounded `browser_wait` (`locator.waitFor` with a declared state and bounded
+timeout, no arbitrary script), bounded ref-targeted `browser_scroll`
+(`locator.scrollIntoViewIfNeeded` only; never page-global `mouse.wheel`
+coordinates that could target an unknown frame) and explicit bounded
+`browser_screenshot` (public page/locator PNG screenshot, no path). The
+action/content capability allowlist is exactly `navigate`, `frames`, `snapshot`,
+`click`, `type`, `select`, `wait`, `scroll`, `screenshot`; history, popups,
+keyboard `press` (Playwright locator press focuses the target and global
+keyboard can reach a composer or submit; no non-focusing safe public key
+dispatch is available), tabs, close, evaluation, upload/download/file transfer,
 dialog/hover and unknown capabilities remain excluded and fail closed. No
 capability is granted by default: the policy must list each capability
-individually, and actions require a current snapshot ref from a session that
-also granted `snapshot`.
+individually, and actions/waits/scrolls require a current snapshot ref from a
+session that also granted `snapshot`.
 
 Action/content requires the trusted driver guarantees
 `directNavigationPreDispatch`, `postNavigationOriginRevalidation`,
@@ -243,11 +249,13 @@ Action/content requires the trusted driver guarantees
 `outputOriginRevalidation`, `refActionPreDispatch`, `refActionPostDispatch`,
 `rejectsHistoryDestinations`, `rejectsPopupAdoption` and
 `rejectsUnsupportedActions`; every pre-request flag remains honestly `false`.
-Before a ref action or screenshot dispatches, the engine re-verifies the current
-owned tab/page identity, the public `getByRef` target resolves uniquely
-(`count() === 1`, else `stale_ref`), the snapshot-bound page/frame URL
-fingerprint still matches, and actual page plus relevant child-frame origins
-are allowed. The checks repeat immediately before dispatch and before output.
+Before a ref action, wait or ref-targeted scroll dispatches, the engine
+re-verifies the current owned tab/page identity, the public `getByRef` target
+resolves uniquely (`count() === 1`, else `stale_ref`), the snapshot-bound
+page/frame URL fingerprint still matches, and actual page plus relevant
+child-frame origins are allowed. The checks repeat immediately before dispatch
+and after dispatch/read/output; mutation/navigation invalidates refs, wait/scroll
+timeouts or disconnects never replay, and a paused session denies both.
 A denied origin/frame/page race returns a generic error with no content/secret
 leakage; post-action navigation to an allowed origin invalidates snapshots and
 bumps generation, while post-action denied/unverifiable changes invalidate and
@@ -328,8 +336,11 @@ shared-context hook or implicit permissions.
 - `NATIVE_CHILD_TOOL_CAPABILITIES` maps each permitted tool to one explicit
   capability: `browser_open -> navigate`, `browser_snapshot -> snapshot`,
   `browser_click -> click`, `browser_type -> type`, `browser_select -> select`,
-  `browser_screenshot -> screenshot`. Back/press/scroll/wait/tabs/close and
-  unknown/unsupported operations are never registered implicitly.
+  `browser_wait -> wait`, `browser_scroll -> scroll`,
+  `browser_screenshot -> screenshot`. Back/press/tabs/close and
+  unknown/unsupported operations are never registered implicitly; keyboard
+  `browser_press` remains excluded in action/content mode rather than granted
+  for parity.
   `permittedNativeChildToolNames`, `createPermittedNativeChildToolDefinitions`
   and `registerNativeChildTools` expose/register only that subset; tool
   execution has a safe redacted catch-all for unexpected throws.
@@ -517,9 +528,10 @@ browser:
 - Capabilities must be listed in `browser.native.capabilities` AND backed by
   the existing `NATIVE_CHILD_TOOL_CAPABILITIES` mapping to an allowlisted
   native tool (`browser_open`, `browser_snapshot`, `browser_click`,
-  `browser_type`, `browser_select`, `browser_screenshot`,
-  `browser_read_main_document`); `frames` is explicit-only (no standalone
-  tool). Missing tools, MCP-only `mcp__browser__*` lists, capability mismatch,
+  `browser_type`, `browser_select`, `browser_wait`, `browser_scroll`,
+  `browser_screenshot`, `browser_read_main_document`); `frames` is
+  explicit-only (no standalone tool) and keyboard `browser_press` is never
+  mapped in action/content mode. Missing tools, MCP-only `mcp__browser__*` lists, capability mismatch,
   `read_main_document` mixed with other capabilities, query/fragment URLs and
   invalid/omitted enforcement fail closed (`invalid_configuration`/
   `unsupported_capability`). Existing `BrowserConfig.native`/`nativeError` and
