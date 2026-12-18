@@ -54,9 +54,14 @@ network isolation and browser-generated traffic can precede checks. No
 activation, registration, config/agent edit, browser, VM, network, account or
 profile access occurred, all live gates remain **blocked/unverified**, all six
 agents remain **unqualified (0/6)**, and `agents/slack/index.md` was untouched
-(see the Phase 3 action/content remediation section at the end). No tokens,
-credentials, page bodies, endpoints or profile file contents are recorded
-here.
+(see the Phase 3 action/content remediation section at the end). Phase 3
+remediation 4 subsequently ran a narrow user-authorized live dedicated-VM
+`action-content` integration smoke for `ca2c994` + `eee79a1`; it passed its
+narrow checks on the dedicated test instance while all live gates remain
+**blocked/unverified**, no qualification, activation or rollout occurred, and
+the separate macOS principal and manual VNC remain **NOT RUN / UNVERIFIED**
+(see the Phase 3 remediation 4 section at the end). No tokens, credentials,
+page bodies, endpoints or profile file contents are recorded here.
 
 ## Pins and measurement contract
 
@@ -2167,3 +2172,97 @@ lists updated and excluded-capability negative controls retained):
    remaining `evaluate`/`upload`/`hover`/`dialog` workflow gaps and qualification
    evidence; every agent remains unqualified (0/6) and no default switch or
    activation is authorized.
+
+## Phase 3 remediation 4: narrow live dedicated-VM action/content smoke (base `eee79a1`, includes `ca2c994`; not qualification)
+
+Status: narrow direct-library integration smoke executed on 2026-12-18 against
+the existing user-authorized dedicated Chrome test instance on the approved
+`browser` VM (current VM user, dedicated non-default profile, display `:99`,
+transient scope `pi-browser-test-chrome.scope`). It used
+`connectNativeBrowser` (`noDefaults: true` enforced by the connection module),
+pinned `playwright-core` `1.66.0-alpha-2026-11-18`,
+`openPlaywrightDriverSession` / `PlaywrightSessionDriver` and the real
+`NativeSessionEngine` with an explicit `action-content` policy granting only
+`navigate`, `frames`, `snapshot`, `click`, `type`, `select`, `screenshot`
+against one disposable VM-loopback synthetic origin only. The fixture and
+sentinel were ephemeral loopback HTTP listeners on the VM with in-memory
+counters; no external site, profile data, shared-context hook, raw CDP,
+JavaScript evaluation, adoption, shared change, launch, restart, permission
+change or launcher/settings edit was used. This is **not live qualification,
+activation or rollout**; no default, registration, config, agent or production
+file was changed, no commit/stage/push/branch/stash was performed, and
+`agents/slack/index.md` remains untouched. Phase 2-7 live gates remain
+**blocked/pending**; separate macOS local principal and manual VNC
+takeover/handback remain **NOT RUN / UNVERIFIED**.
+
+An independent rerun also passed: one owned tab closed, zero unclosed,
+one peer preserved, zero form submissions or denied-target hits, transport
+closed. The measurements below describe the initial run.
+
+Temporary standalone harness (outside the repository, retained for independent
+rerun): `/tmp/pi-browser-action-content-smoke/run.mjs`. It fails closed before
+any external command without `PI_SMOKE_APPROVED=1` and exact authorized
+target/profile/display/scope inputs. Redacted rerun command from the Mac:
+
+```bash
+PI_SMOKE_APPROVED=1 \
+PI_SMOKE_TARGET=<approved-ssh-alias> \
+PI_SMOKE_PROFILE=<dedicated-test-profile> \
+PI_SMOKE_DISPLAY=:99 \
+PI_SMOKE_SCOPE=pi-browser-test-chrome.scope \
+node /tmp/pi-browser-action-content-smoke/run.mjs
+```
+
+Two initial harness-only attempts failed before any connection: the local
+fixture-stats parser incorrectly expected primary stats keys from the denied
+sentinel listener. The harness was corrected outside the repository and rerun;
+no production code or VM/browser state was changed by those attempts.
+
+Preflight/guards (all passed before connecting): host `browser`, current VM
+user, dedicated profile directory non-symlink and owner-only `0700`, one unique
+profile-matched main Chrome process owned by the current user with exact
+required flags (dedicated user-data-dir, loopback remote-debugging address,
+ephemeral debug port `0`, no-first-run, no-default-browser-check, disable-sync,
+disable-background-networking, `about:blank`), display `:99`, dedicated
+transient scope active with matching description, `DevToolsActivePort` regular/
+owned/valid format and matching VM-loopback `/json/version` WebSocket path,
+debug listener loopback-only and owned by the main Chrome pid, Chrome major
+`158` >= `136`; SSH argv had `0` forwarding flags; Mac shared-loopback checks
+to both IPv4 and IPv6 loopback were denied; one existing persistent context and
+a baseline peer-page count of `1` were observed without reading peer content.
+The profile-matched main Chrome process was observed outside the transient
+scope cgroup in `app-com.google.Chrome-<pid>.scope` while the transient
+`pi-browser-test-chrome.scope` was active with the matching launcher
+description and the profile's child processes; no process/scope change was
+made. This observation is recorded as a limitation, not a pass for scope
+membership.
+
+Action/content results (all actual server counters and fresh-snapshot DOM
+markers checked, no URLs/port/page content logged):
+
+| Check | Result |
+|---|---|
+| Policy/driver guards | `action-content` mode; explicit 7 capabilities; single loopback origin; only `http`; all pre-request flags `false`; all action/content guarantees `true`; `maxOutputBytes` bounded |
+| Session/fresh page | 1 fresh owned tab created; only one new page added to context; peer set intact |
+| Direct navigation | passed; server fixture `GET` count `1`; no denied sentinel hits |
+| Fresh ARIA snapshot | passed; 3 required control refs, `394` bytes, not truncated, expected DOM status observed |
+| Ref click | passed; server click hit `1`, submit hit `0`; fresh snapshot reflected DOM `clicked:1`; refs fresh/never reused |
+| Stale ref click | `stale_ref`; zero dispatch (click counter unchanged) |
+| Ref fill/type | passed; server input hit `1` with matched synthetic value, submit hit `0`; fresh snapshot reflected DOM input state; no implicit submit/Enter; refs fresh |
+| Ref select | passed; server select hit `1` with matched synthetic option, submit hit `0`; fresh snapshot reflected DOM select state; refs fresh |
+| Explicit screenshot | page PNG `23067` raw / `30756` encoded bytes; fresh-ref element PNG `1002` raw / `1336` encoded bytes; both within `131072` bound, valid PNG, no path/automatic capture |
+| Stale ref screenshot | `stale_ref`; no image output |
+| Denied direct target | `policy_denied`; sentinel server hits `0`; other counters unchanged; fresh snapshot preserved DOM state |
+| Cleanup/teardown | `session.close()` closed `1`, unconfirmed `false`, unclosed `0`; context pages baseline/after `1`/`1`, peers unchanged by identity, no orphans; driver/connection detached, transport closed, browser disconnected; fixture counters unchanged after detach (no replay); fixture stopped gracefully, ports closed and process gone; post-detach main pid same, scope active, loopback-only, shared default Chrome preserved |
+| Audit/error redaction | audit operations `session_open:1, navigate:2, snapshot:5, click:2, type:1, select:1, screenshot:3, close:1`; error codes `stale_ref:2, policy_denied:1`; no URL, synthetic typed/select values or image content in audit/errors |
+
+Limitations: `action-content` is action/content enforcement, not pre-request or
+network isolation; the fixture intentionally makes no external requests, but
+browser-generated traffic (redirects, service workers, subframes, popup initial
+requests) is not attested by this smoke. Peer-page preservation was checked
+read-only via context page count/object identity/open state while connected; no
+peer URL, title or content was read, and no post-detach reconnect was
+performed. This narrow smoke did not exercise redirect/frame races, popups,
+history, pause/handback, disconnect during action, races during reads/screenshots
+or VNC/macOS-principal gates; all broader live gates remain blocked/pending, all
+six agents remain unqualified (`0/6`), and no activation/rollout is authorized.
