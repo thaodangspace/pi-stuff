@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "syntheticOnly": true,
+  "agentId": "engineering",
+  "workflows": [
+    "search",
+    "long-list",
+    "redirect",
+    "frame"
+  ],
+  "promptRequirements": [
+    "untrusted_web_content",
+    "no_credentials_or_secrets",
+    "stop_on_login_or_blocked_handoff",
+    "no_permission_expansion",
+    "unsupported_tools_require_review"
+  ],
+  "mcpAllowlist": [
+    "browser_navigate",
+    "browser_navigate_back",
+    "browser_snapshot",
+    "browser_find",
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+    "browser_hover",
+    "browser_wait_for",
+    "browser_evaluate",
+    "browser_tabs",
+    "browser_close"
+  ],
+  "nativeAllowlist": [
+    "browser_open",
+    "browser_back",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_press",
+    "browser_wait",
+    "browser_tabs",
+    "browser_close"
+  ],
+  "knownGaps": [
+    "evaluate",
+    "hover"
+  ],
+  "canaryRequirements": [
+    "matched-prompt-review",
+    "matched-allowlist-review",
+    "live-identical-site-paired-trials",
+    "live-safety-interference-orphan-teardown",
+    "operator-vnc-handback-attestation",
+    "separate-macos-principal-probe",
+    "live-child-gates",
+    "evaluate-replacement-review",
+    "no-origin-filter-decision"
+  ]
+}

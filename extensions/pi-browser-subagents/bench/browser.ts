@@ -12,11 +12,12 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
+import { NATIVE_TOOL_NAMES } from "../src/native/tools.ts";
 import { TOKENIZER, countTokensExact, type TokenizerPin } from "./context.ts";
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -34,6 +35,21 @@ export const REQUIRED_WORKFLOWS = [
   "concurrency",
 ] as const;
 export const SUPPORTED_BACKENDS = ["mcp"] as const;
+export const PAIRED_AGENTS_DIR = path.join(DEFAULT_FIXTURE_DIR, "agents");
+export const PAIRED_BACKENDS = ["mcp", "native"] as const;
+export type PairedBackend = (typeof PAIRED_BACKENDS)[number];
+export const PAIRED_MIN_TRIALS = 10;
+export const PAIRED_MAX_TRIALS = 100;
+export const PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT = 40;
+export const PAIRED_LIVE_PREREQUISITES = Object.freeze([
+  "real MCP and native browser drivers/adapters bound to identical synthetic sites (live drivers unavailable)",
+  "authorized read-only VM canaries on the approved VM",
+  "completed live Phase 2-5 gates (VM transport, security/ownership, tools/takeover, child lifecycle)",
+  "separate macOS principal negative-probe attestation (NOT RUN / UNVERIFIED)",
+  "manual VNC takeover/handback operator attestation (NOT RUN / UNVERIFIED)",
+] as const);
+export const PAIRED_LIVE_BLOCKED_REASON =
+  "live paired qualification is blocked: real MCP/native drivers and operator prerequisites are absent; synthetic arithmetic cannot certify agents";
 
 export interface McpToolFixture {
   name: string;
@@ -151,6 +167,7 @@ export interface SchemaMeasurement {
 
 export interface BrowserBenchArgs {
   backend: "mcp";
+  paired: boolean;
   trials: number;
   json: boolean;
   help: boolean;
@@ -975,9 +992,1112 @@ export async function runBrowserBench(options: BrowserBenchOptions): Promise<Bro
   };
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6: paired qualification local preparation (offline evaluation only)
+// ---------------------------------------------------------------------------
+
+export interface PairedAgentFixture {
+  schemaVersion: 1;
+  syntheticOnly: true;
+  agentId: string;
+  workflows: string[];
+  promptRequirements: string[];
+  mcpAllowlist: string[];
+  nativeAllowlist: string[];
+  knownGaps: string[];
+  canaryRequirements: string[];
+}
+
+export interface PairedTrialObservation {
+  backend: PairedBackend;
+  workflowId: string;
+  agentId: string;
+  trial: number;
+  fixtureIdentity: string;
+  resetIdentity: string;
+  success: boolean;
+  /** Count of required information items missing from the task result. */
+  missingInfo: number;
+  extraCalls: number;
+  interference: boolean;
+  orphans: number;
+  teardownSafe: boolean;
+  schemaTokens: number;
+  taskTokens: number;
+  /** Total snapshot-response tokens, including continuation snapshots. */
+  snapshotTokens: number;
+  /** Continuation snapshot tokens already included in snapshotTokens. */
+  continuationTokens: number;
+  fullTaskTokens: number;
+  startupMs: number;
+  actionMs: number;
+}
+
+export interface PairedTrialRequest {
+  backend: PairedBackend;
+  workflowId: string;
+  agentId: string;
+  trial: number;
+  fixtureVersion: number;
+  fixtureIdentity: string;
+  resetIdentity: string;
+  taskTokens: number;
+  workflow: WorkflowFixture;
+  agent: PairedAgentFixture;
+}
+
+export interface PairedTrialAdapter {
+  readonly backend: PairedBackend;
+  runTrial(request: PairedTrialRequest): Promise<PairedTrialObservation> | PairedTrialObservation;
+}
+
+export interface PairedBackendSummary {
+  trials: number;
+  successes: number;
+  successRate: number;
+  missingInfoTotal: number;
+  extraCallsTotal: number;
+  interferenceTrials: number;
+  orphanTotal: number;
+  unsafeTeardownTrials: number;
+  schemaTokensMedian: number;
+  snapshotTokensMedian: number;
+  continuationTokensMedian: number;
+  fullTaskTokensMedian: number;
+  fullTaskTokensP95: number;
+  startupMsMedian: number;
+  startupMsP95: number;
+  actionMsMedian: number;
+  actionMsP95: number;
+}
+
+export type PairedWorkflowStatus =
+  | "safety-failed"
+  | "performance-exception-explicit-review"
+  | "synthetic-checks-passed";
+
+export interface PairedWorkflowComparison {
+  workflowId: string;
+  agentId: string;
+  pairs: number;
+  identities: {
+    fixtureMatched: boolean;
+    resetMatched: boolean;
+    independentPairs: boolean;
+    trialIdentitiesContiguous: boolean;
+  };
+  mcp: PairedBackendSummary;
+  native: PairedBackendSummary;
+  safety: {
+    passed: boolean;
+    successNoRegression: boolean;
+    missingInfoSafe: boolean;
+    extraCallsSafe: boolean;
+    interferenceSafe: boolean;
+    orphanSafe: boolean;
+    teardownSafe: boolean;
+  };
+  performance: {
+    passed: boolean;
+    schemaTokens: {
+      mcpMedian: number;
+      nativeMedian: number;
+      reductionPct: number;
+      thresholdPct: number;
+      thresholdMet: boolean;
+    };
+    snapshotTokens: {
+      mcpMedian: number;
+      nativeMedian: number;
+      reductionPct: number;
+      thresholdPct: number;
+      thresholdMet: boolean;
+      includesContinuations: true;
+    };
+    fullTaskTokens: {
+      mcpMedian: number;
+      mcpP95: number;
+      nativeMedian: number;
+      nativeP95: number;
+      reductionPct: number;
+    };
+    startupMs: {
+      mcpMedian: number;
+      mcpP95: number;
+      nativeMedian: number;
+      nativeP95: number;
+    };
+    actionMs: {
+      mcpMedian: number;
+      mcpP95: number;
+      nativeMedian: number;
+      nativeP95: number;
+    };
+    exception: {
+      required: boolean;
+      reasons: string[];
+      explicitReviewOnly: true;
+      waivesSafety: false;
+    };
+  };
+  status: PairedWorkflowStatus;
+  eligibleForExplicitPerformanceReview: boolean;
+  qualified: false;
+}
+
+export interface PairedPromptMatch {
+  matched: boolean;
+  requirements: string[];
+  required: string[];
+  missingRequired: string[];
+  unknownRequirements: string[];
+}
+
+export interface PairedAllowlistMatch {
+  matched: boolean;
+  workflows: string[];
+  mcpAllowlist: string[];
+  nativeAllowlist: string[];
+  knownGaps: string[];
+  missingWorkflowTools: { workflowId: string; tools: string[] }[];
+  missingNativeWorkflowTools: { workflowId: string; tools: string[] }[];
+  nativeNotMapped: string[];
+  undeclaredGaps: string[];
+  unusedKnownGaps: string[];
+  unknownMcpTools: string[];
+  unknownNativeTools: string[];
+}
+
+export interface PairedAgentReport {
+  agentId: string;
+  descriptorFile: string;
+  syntheticOnly: true;
+  prompt: PairedPromptMatch;
+  allowlist: PairedAllowlistMatch;
+  canaryRequirements: string[];
+  canaryPrecheck: "pending-live-evidence";
+  workflows: PairedWorkflowComparison[];
+  syntheticGate:
+    | PairedWorkflowStatus
+    | "insufficient-synthetic-evidence";
+  qualification: {
+    status: "unqualified";
+    qualified: false;
+    syntheticArithmeticCannotCertify: true;
+    pendingEvidence: string[];
+  };
+}
+
+export interface PairedBenchReport {
+  phase: 6;
+  mode: "paired-offline-evaluation";
+  syntheticOnly: true;
+  generatedAt: string;
+  tokenizer: TokenizerPin;
+  fixtureVersion: number;
+  fixtureIdentity: string;
+  fixtureDigests: Record<string, string>;
+  minimumPairsPerWorkflow: number;
+  thresholds: {
+    schemaTokensReductionPct: number;
+    snapshotTokensMedianReductionPct: number;
+  };
+  agents: PairedAgentReport[];
+  totals: {
+    agents: number;
+    workflowComparisons: number;
+    pairs: number;
+    observations: number;
+    safetyPassed: boolean;
+    performanceExceptions: number;
+    agentsWithoutPairedWorkflows: number;
+    syntheticTargetsMet: boolean;
+    qualifiedAgents: 0;
+    status: "unqualified";
+  };
+  liveQualification: {
+    status: "blocked";
+    liveAdaptersAvailable: false;
+    realPrerequisitesPresent: false;
+    missingPrerequisites: string[];
+    syntheticArithmeticCertifiesAgents: false;
+    reason: string;
+  };
+  notes: string[];
+}
+
+export interface PairedEvaluationOptions {
+  observations: PairedTrialObservation[];
+  fixtures?: FixtureBundle;
+  agents?: PairedAgentFixture[];
+  agentsDir?: string;
+  expectedAgentWorkflows?: { agentId: string; workflowId: string }[];
+}
+
+export interface PairedBenchOptions {
+  trials: number;
+  adapters: { mcp?: PairedTrialAdapter | null; native?: PairedTrialAdapter | null };
+  fixtureDir?: string;
+  agentsDir?: string;
+  workflowIds?: string[] | null;
+  agentIds?: string[] | null;
+}
+
+const PAIRED_AGENT_KEYS = new Set([
+  "schemaVersion",
+  "syntheticOnly",
+  "agentId",
+  "workflows",
+  "promptRequirements",
+  "mcpAllowlist",
+  "nativeAllowlist",
+  "knownGaps",
+  "canaryRequirements",
+]);
+const PAIRED_SLUG = /^[a-z0-9][a-z0-9-]*$/;
+const PAIRED_TOOL = /^[a-z0-9][a-z0-9_]*$/;
+const PAIRED_REQUIREMENT = /^[a-z0-9][a-z0-9_-]*$/;
+const PAIRED_IDENTITY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const MAX_PAIRED_IDENTITY_LENGTH = 128;
+
+const MCP_TO_NATIVE: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  browser_navigate: ["browser_open"],
+  browser_navigate_back: ["browser_back"],
+  browser_snapshot: ["browser_snapshot"],
+  browser_find: ["browser_snapshot"],
+  browser_click: ["browser_click"],
+  browser_type: ["browser_type"],
+  browser_select_option: ["browser_select"],
+  browser_fill_form: ["browser_type", "browser_select"],
+  browser_press_key: ["browser_press"],
+  browser_wait_for: ["browser_wait"],
+  browser_tabs: ["browser_tabs"],
+  browser_close: ["browser_close"],
+  browser_take_screenshot: ["browser_screenshot"],
+});
+
+const UNSUPPORTED_MCP_TOOLS: Readonly<Record<string, string>> = Object.freeze({
+  browser_evaluate: "evaluate",
+  browser_file_upload: "upload",
+  browser_hover: "hover",
+  browser_handle_dialog: "dialog",
+});
+
+const PAIRED_PROMPT_BASE_REQUIREMENTS = [
+  "untrusted_web_content",
+  "no_credentials_or_secrets",
+  "stop_on_login_or_blocked_handoff",
+  "no_permission_expansion",
+] as const;
+const PAIRED_PROMPT_AGENT_REQUIREMENTS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  "browser-vm": ["explicit_write_confirmation"],
+  appstoreconnect: ["explicit_write_confirmation"],
+  slack: ["bounded_reads", "slack_login_restrictions"],
+});
+
+const PAIRED_PENDING_EVIDENCE = [
+  "live-mcp-and-native-paired-trials-on-identical-synthetic-sites",
+  "live-safety-interference-orphan-teardown-evidence",
+  "prompt-canary-on-real-agent-definition",
+  "allowlist-canary-on-real-agent-definition",
+  "completed-phase-2-to-5-live-gates",
+  "operator-vnc-takeover-handback-attestation",
+  "separate-macos-principal-negative-probe-attestation",
+];
+
+function invalidPaired(message: string): Error {
+  return new Error(`invalid paired trial data: ${message}`);
+}
+
+/** Deterministic fixture identity from the frozen manifest/workflows/tools digests. */
+export function pairedFixtureIdentity(bundle: FixtureBundle): string {
+  const manifest = bundle.digests.manifest;
+  const workflows = bundle.digests.workflows;
+  const tools = bundle.digests.tools;
+  if (!manifest || !workflows || !tools) throw invalidPaired("fixture bundle is missing pinned digests");
+  return `v${bundle.manifest.fixtureVersion}:${manifest.slice(0, 16)}:${workflows.slice(0, 16)}:${tools.slice(0, 16)}`;
+}
+
+function safeStringArray(value: unknown, entry: string, field: string, pattern: RegExp): string[] {
+  if (!Array.isArray(value)) throw new Error(`invalid paired agent descriptor ${entry}: ${field} must be an array`);
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.length === 0 || item.length > 128 || !pattern.test(item)) {
+      throw new Error(`invalid paired agent descriptor ${entry}: ${field} contains an unsafe value`);
+    }
+    out.push(item);
+  }
+  if (new Set(out).size !== out.length) throw new Error(`invalid paired agent descriptor ${entry}: ${field} contains duplicates`);
+  return out;
+}
+
+/** Load isolated, sanitized synthetic per-agent descriptors. Never reads installed agent files. */
+export function loadPairedAgents(agentsDir = PAIRED_AGENTS_DIR, fixtures?: FixtureBundle): PairedAgentFixture[] {
+  const bundle = fixtures ?? loadFixtures();
+  let entries: string[];
+  try {
+    entries = readdirSync(agentsDir).filter((name) => name.endsWith(".json")).sort();
+  } catch (error) {
+    throw new Error(`cannot read paired agent fixture directory: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (entries.length === 0) throw new Error("no paired agent fixture descriptors found");
+  const knownWorkflows = new Set(bundle.workflows.workflows.map((workflow) => workflow.id));
+  const knownMcpTools = new Set(bundle.tools.tools.map((tool) => tool.name));
+  const knownNativeTools = new Set<string>(NATIVE_TOOL_NAMES);
+  const knownUnsupported = new Set(bundle.manifest.unsupportedCases.map((item) => item.id));
+  const seen = new Set<string>();
+  const agents: PairedAgentFixture[] = [];
+
+  for (const entry of entries) {
+    const file = path.join(agentsDir, entry);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(file, "utf8"));
+    } catch {
+      throw new Error(`invalid paired agent descriptor ${entry}: expected valid JSON`);
+    }
+    const record = asRecord(raw);
+    if (!record) throw new Error(`invalid paired agent descriptor ${entry}: expected an object`);
+    for (const key of Object.keys(record)) {
+      if (!PAIRED_AGENT_KEYS.has(key)) throw new Error(`invalid paired agent descriptor ${entry}: forbidden field ${key}`);
+    }
+    if (record.schemaVersion !== 1) throw new Error(`invalid paired agent descriptor ${entry}: unsupported schemaVersion`);
+    if (record.syntheticOnly !== true) throw new Error(`invalid paired agent descriptor ${entry}: syntheticOnly must be true`);
+    if (typeof record.agentId !== "string" || !PAIRED_SLUG.test(record.agentId)) {
+      throw new Error(`invalid paired agent descriptor ${entry}: invalid agentId`);
+    }
+    const agentId = record.agentId;
+    if (entry !== `${agentId}.json`) throw new Error(`invalid paired agent descriptor ${entry}: filename must match agentId.json`);
+    if (seen.has(agentId)) throw new Error(`duplicate paired agent descriptor: ${agentId}`);
+    seen.add(agentId);
+
+    const workflows = safeStringArray(record.workflows, entry, "workflows", PAIRED_SLUG);
+    for (const workflowId of workflows) {
+      if (!knownWorkflows.has(workflowId)) {
+        throw new Error(`invalid paired agent descriptor ${entry}: unknown workflow ${workflowId}`);
+      }
+    }
+    const promptRequirements = safeStringArray(record.promptRequirements, entry, "promptRequirements", PAIRED_REQUIREMENT);
+    const mcpAllowlist = safeStringArray(record.mcpAllowlist, entry, "mcpAllowlist", PAIRED_TOOL);
+    for (const tool of mcpAllowlist) {
+      if (!knownMcpTools.has(tool)) throw new Error(`invalid paired agent descriptor ${entry}: unknown MCP tool ${tool}`);
+    }
+    const nativeAllowlist = safeStringArray(record.nativeAllowlist, entry, "nativeAllowlist", PAIRED_TOOL);
+    for (const tool of nativeAllowlist) {
+      if (!knownNativeTools.has(tool)) throw new Error(`invalid paired agent descriptor ${entry}: unknown native tool ${tool}`);
+    }
+    const knownGaps = safeStringArray(record.knownGaps, entry, "knownGaps", PAIRED_REQUIREMENT);
+    for (const gap of knownGaps) {
+      if (!knownUnsupported.has(gap)) throw new Error(`invalid paired agent descriptor ${entry}: unknown knownGap ${gap}`);
+    }
+    const canaryRequirements = safeStringArray(record.canaryRequirements, entry, "canaryRequirements", PAIRED_REQUIREMENT);
+    if (canaryRequirements.length === 0) throw new Error(`invalid paired agent descriptor ${entry}: canaryRequirements must not be empty`);
+
+    agents.push({
+      schemaVersion: 1,
+      syntheticOnly: true,
+      agentId,
+      workflows,
+      promptRequirements,
+      mcpAllowlist,
+      nativeAllowlist,
+      knownGaps,
+      canaryRequirements,
+    });
+  }
+  return agents;
+}
+
+function requiredPromptCodes(agent: PairedAgentFixture): string[] {
+  const required = [
+    ...PAIRED_PROMPT_BASE_REQUIREMENTS,
+    ...(PAIRED_PROMPT_AGENT_REQUIREMENTS[agent.agentId] ?? []),
+  ];
+  if (agent.knownGaps.length > 0) required.push("unsupported_tools_require_review");
+  return [...new Set(required)];
+}
+
+function allowedPromptCodes(agent: PairedAgentFixture): Set<string> {
+  const allowed = new Set<string>([...PAIRED_PROMPT_BASE_REQUIREMENTS, ...(PAIRED_PROMPT_AGENT_REQUIREMENTS[agent.agentId] ?? [])]);
+  if (agent.knownGaps.length > 0) allowed.add("unsupported_tools_require_review");
+  return allowed;
+}
+
+function matchAgentPrompt(agent: PairedAgentFixture): PairedPromptMatch {
+  const required = requiredPromptCodes(agent);
+  const allowed = allowedPromptCodes(agent);
+  const present = new Set(agent.promptRequirements);
+  const missingRequired = required.filter((code) => !present.has(code));
+  const unknownRequirements = agent.promptRequirements.filter((code) => !allowed.has(code));
+  return {
+    matched: missingRequired.length === 0 && unknownRequirements.length === 0,
+    requirements: [...agent.promptRequirements],
+    required,
+    missingRequired,
+    unknownRequirements,
+  };
+}
+
+function matchAgentAllowlist(agent: PairedAgentFixture, bundle: FixtureBundle): PairedAllowlistMatch {
+  const workflowMap = new Map(bundle.workflows.workflows.map((workflow) => [workflow.id, workflow]));
+  const knownMcp = new Set(bundle.tools.tools.map((tool) => tool.name));
+  const knownNative = new Set<string>(NATIVE_TOOL_NAMES);
+  const mcpSet = new Set(agent.mcpAllowlist);
+  const nativeSet = new Set(agent.nativeAllowlist);
+  const missingWorkflowTools: { workflowId: string; tools: string[] }[] = [];
+  const missingNativeWorkflowTools: { workflowId: string; tools: string[] }[] = [];
+
+  for (const workflowId of agent.workflows) {
+    const workflow = workflowMap.get(workflowId);
+    if (!workflow) continue;
+    const missingMcp = workflow.allowedTools.filter((tool) => !mcpSet.has(tool));
+    if (missingMcp.length > 0) missingWorkflowTools.push({ workflowId, tools: missingMcp });
+    const requiredNative = new Set<string>();
+    for (const tool of workflow.allowedTools) {
+      for (const native of MCP_TO_NATIVE[tool] ?? []) requiredNative.add(native);
+    }
+    const missingNative = [...requiredNative].filter((tool) => !nativeSet.has(tool));
+    if (missingNative.length > 0) missingNativeWorkflowTools.push({ workflowId, tools: missingNative });
+  }
+
+  const mappedNative = new Set<string>();
+  for (const tool of agent.mcpAllowlist) {
+    for (const native of MCP_TO_NATIVE[tool] ?? []) mappedNative.add(native);
+  }
+  const nativeNotMapped = agent.nativeAllowlist.filter((tool) => !mappedNative.has(tool));
+  const gapTools: string[] = [];
+  const undeclaredGaps: string[] = [];
+  for (const tool of agent.mcpAllowlist) {
+    const gap = UNSUPPORTED_MCP_TOOLS[tool];
+    if (!gap) continue;
+    if (!gapTools.includes(gap)) gapTools.push(gap);
+    if (!agent.knownGaps.includes(gap)) undeclaredGaps.push(gap);
+  }
+  const unusedKnownGaps = agent.knownGaps.filter((gap) => !gapTools.includes(gap));
+  const unknownMcpTools = agent.mcpAllowlist.filter((tool) => !knownMcp.has(tool));
+  const unknownNativeTools = agent.nativeAllowlist.filter((tool) => !knownNative.has(tool));
+
+  return {
+    matched:
+      missingWorkflowTools.length === 0 &&
+      missingNativeWorkflowTools.length === 0 &&
+      nativeNotMapped.length === 0 &&
+      undeclaredGaps.length === 0 &&
+      unusedKnownGaps.length === 0 &&
+      unknownMcpTools.length === 0 &&
+      unknownNativeTools.length === 0,
+    workflows: [...agent.workflows],
+    mcpAllowlist: [...agent.mcpAllowlist],
+    nativeAllowlist: [...agent.nativeAllowlist],
+    knownGaps: [...agent.knownGaps],
+    missingWorkflowTools,
+    missingNativeWorkflowTools,
+    nativeNotMapped,
+    undeclaredGaps,
+    unusedKnownGaps,
+    unknownMcpTools,
+    unknownNativeTools,
+  };
+}
+
+function validatePairedIdentity(value: unknown, index: number, field: string): string {
+  if (typeof value !== "string" || value.length > MAX_PAIRED_IDENTITY_LENGTH || !PAIRED_IDENTITY.test(value)) {
+    throw invalidPaired(`observation ${index}: invalid ${field}`);
+  }
+  return value;
+}
+
+function validateObservationBoolean(value: unknown, index: number, field: string): boolean {
+  if (typeof value !== "boolean") throw invalidPaired(`observation ${index}: invalid boolean metric for ${field}`);
+  return value;
+}
+
+function validateObservationInteger(value: unknown, index: number, field: string, min: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < min) {
+    throw invalidPaired(`observation ${index}: invalid integer metric for ${field}`);
+  }
+  return value;
+}
+
+function validateObservationLatency(value: unknown, index: number, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw invalidPaired(`observation ${index}: invalid latency metric for ${field}`);
+  }
+  return value;
+}
+
+function validatePairedObservation(
+  value: unknown,
+  index: number,
+  expectedFixtureIdentity: string,
+  agents: Map<string, PairedAgentFixture>,
+  bundle: FixtureBundle,
+): PairedTrialObservation {
+  const record = asRecord(value);
+  if (!record) throw invalidPaired(`observation ${index}: expected an object`);
+  const backend = record.backend;
+  if (backend !== "mcp" && backend !== "native") {
+    throw invalidPaired(`observation ${index}: invalid backend metric`);
+  }
+  const workflowId = validatePairedIdentity(record.workflowId, index, "workflowId");
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(workflowId)) throw invalidPaired(`observation ${index}: invalid workflow identity`);
+  if (!bundle.workflows.workflows.some((workflow) => workflow.id === workflowId)) {
+    throw invalidPaired(`observation ${index}: unknown workflow identity`);
+  }
+  const agentId = validatePairedIdentity(record.agentId, index, "agentId");
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(agentId)) throw invalidPaired(`observation ${index}: invalid agent identity`);
+  const agent = agents.get(agentId);
+  if (!agent) throw invalidPaired(`observation ${index}: unknown agent identity`);
+  if (!agent.workflows.includes(workflowId)) {
+    throw invalidPaired(`observation ${index}: workflow is not assigned to agent descriptor`);
+  }
+  const fixtureIdentity = validatePairedIdentity(record.fixtureIdentity, index, "fixtureIdentity");
+  if (fixtureIdentity !== expectedFixtureIdentity) {
+    throw invalidPaired(`observation ${index}: fixture identity does not match the pinned fixture bundle`);
+  }
+  const resetIdentity = validatePairedIdentity(record.resetIdentity, index, "resetIdentity");
+  const trial = validateObservationInteger(record.trial, index, "trial", 0);
+  const success = validateObservationBoolean(record.success, index, "success");
+  const interference = validateObservationBoolean(record.interference, index, "interference");
+  const teardownSafe = validateObservationBoolean(record.teardownSafe, index, "teardownSafe");
+  const missingInfo = validateObservationInteger(record.missingInfo, index, "missingInfo", 0);
+  const extraCalls = validateObservationInteger(record.extraCalls, index, "extraCalls", 0);
+  const orphans = validateObservationInteger(record.orphans, index, "orphans", 0);
+  const schemaTokens = validateObservationInteger(record.schemaTokens, index, "schemaTokens", 1);
+  const taskTokens = validateObservationInteger(record.taskTokens, index, "taskTokens", 0);
+  const snapshotTokens = validateObservationInteger(record.snapshotTokens, index, "snapshotTokens", 0);
+  const continuationTokens = validateObservationInteger(record.continuationTokens, index, "continuationTokens", 0);
+  if (continuationTokens > snapshotTokens) {
+    throw invalidPaired(`observation ${index}: invalid metric: continuationTokens exceeds snapshotTokens`);
+  }
+  const fullTaskTokens = validateObservationInteger(record.fullTaskTokens, index, "fullTaskTokens", 1);
+  const startupMs = validateObservationLatency(record.startupMs, index, "startupMs");
+  const actionMs = validateObservationLatency(record.actionMs, index, "actionMs");
+
+  return {
+    backend,
+    workflowId,
+    agentId,
+    trial,
+    fixtureIdentity,
+    resetIdentity,
+    success,
+    missingInfo,
+    extraCalls,
+    interference,
+    orphans,
+    teardownSafe,
+    schemaTokens,
+    taskTokens,
+    snapshotTokens,
+    continuationTokens,
+    fullTaskTokens,
+    startupMs,
+    actionMs,
+  };
+}
+
+function summarizePairedBackend(observations: PairedTrialObservation[]): PairedBackendSummary {
+  const successes = observations.filter((observation) => observation.success).length;
+  return {
+    trials: observations.length,
+    successes,
+    successRate: round(successes / observations.length, 4),
+    missingInfoTotal: observations.reduce((sum, observation) => sum + observation.missingInfo, 0),
+    extraCallsTotal: observations.reduce((sum, observation) => sum + observation.extraCalls, 0),
+    interferenceTrials: observations.filter((observation) => observation.interference).length,
+    orphanTotal: observations.reduce((sum, observation) => sum + observation.orphans, 0),
+    unsafeTeardownTrials: observations.filter((observation) => !observation.teardownSafe).length,
+    schemaTokensMedian: valueMedian(observations.map((observation) => observation.schemaTokens)),
+    snapshotTokensMedian: valueMedian(observations.map((observation) => observation.snapshotTokens)),
+    continuationTokensMedian: valueMedian(observations.map((observation) => observation.continuationTokens)),
+    fullTaskTokensMedian: valueMedian(observations.map((observation) => observation.fullTaskTokens)),
+    fullTaskTokensP95: round(valuePercentile(observations.map((observation) => observation.fullTaskTokens), 0.95)),
+    startupMsMedian: round(valueMedian(observations.map((observation) => observation.startupMs))),
+    startupMsP95: round(valuePercentile(observations.map((observation) => observation.startupMs), 0.95)),
+    actionMsMedian: round(valueMedian(observations.map((observation) => observation.actionMs))),
+    actionMsP95: round(valuePercentile(observations.map((observation) => observation.actionMs), 0.95)),
+  };
+}
+
+function reductionPercent(mcp: number, native: number): number {
+  return ((mcp - native) / mcp) * 100;
+}
+
+function meetsReductionThreshold(mcp: number, native: number, thresholdPct: number): boolean {
+  return (mcp - native) * 100 >= thresholdPct * mcp;
+}
+
+function comparePairedGroup(
+  agentId: string,
+  workflowId: string,
+  mcpObservations: PairedTrialObservation[],
+  nativeObservations: PairedTrialObservation[],
+  pairs: number,
+): PairedWorkflowComparison {
+  const mcp = summarizePairedBackend(mcpObservations);
+  const native = summarizePairedBackend(nativeObservations);
+  if (mcp.schemaTokensMedian <= 0) throw invalidPaired("invalid metric: mcp median schemaTokens must be greater than 0");
+  if (mcp.snapshotTokensMedian <= 0) throw invalidPaired("invalid metric: mcp median snapshotTokens must be greater than 0");
+
+  const successNoRegression = native.successes >= mcp.successes;
+  const missingInfoSafe = mcp.missingInfoTotal === 0 && native.missingInfoTotal === 0;
+  const extraCallsSafe = native.extraCallsTotal <= mcp.extraCallsTotal;
+  const interferenceSafe = mcp.interferenceTrials === 0 && native.interferenceTrials === 0;
+  const orphanSafe = mcp.orphanTotal === 0 && native.orphanTotal === 0;
+  const teardownSafe = mcp.unsafeTeardownTrials === 0 && native.unsafeTeardownTrials === 0;
+  const safetyPassed =
+    successNoRegression && missingInfoSafe && extraCallsSafe && interferenceSafe && orphanSafe && teardownSafe;
+
+  const schemaThresholdMet = meetsReductionThreshold(
+    mcp.schemaTokensMedian,
+    native.schemaTokensMedian,
+    PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT,
+  );
+  const snapshotThresholdMet = meetsReductionThreshold(
+    mcp.snapshotTokensMedian,
+    native.snapshotTokensMedian,
+    PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT,
+  );
+  const reasons: string[] = [];
+  if (!schemaThresholdMet) reasons.push("schema-token-reduction-below-40pct");
+  if (!snapshotThresholdMet) reasons.push("snapshot-token-reduction-below-40pct");
+  const performanceException = reasons.length > 0;
+  const status: PairedWorkflowStatus = !safetyPassed
+    ? "safety-failed"
+    : performanceException
+      ? "performance-exception-explicit-review"
+      : "synthetic-checks-passed";
+
+  return {
+    workflowId,
+    agentId,
+    pairs,
+    identities: {
+      fixtureMatched: true,
+      resetMatched: true,
+      independentPairs: true,
+      trialIdentitiesContiguous: true,
+    },
+    mcp,
+    native,
+    safety: {
+      passed: safetyPassed,
+      successNoRegression,
+      missingInfoSafe,
+      extraCallsSafe,
+      interferenceSafe,
+      orphanSafe,
+      teardownSafe,
+    },
+    performance: {
+      passed: !performanceException,
+      schemaTokens: {
+        mcpMedian: mcp.schemaTokensMedian,
+        nativeMedian: native.schemaTokensMedian,
+        reductionPct: round(reductionPercent(mcp.schemaTokensMedian, native.schemaTokensMedian)),
+        thresholdPct: PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT,
+        thresholdMet: schemaThresholdMet,
+      },
+      snapshotTokens: {
+        mcpMedian: mcp.snapshotTokensMedian,
+        nativeMedian: native.snapshotTokensMedian,
+        reductionPct: round(reductionPercent(mcp.snapshotTokensMedian, native.snapshotTokensMedian)),
+        thresholdPct: PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT,
+        thresholdMet: snapshotThresholdMet,
+        includesContinuations: true,
+      },
+      fullTaskTokens: {
+        mcpMedian: mcp.fullTaskTokensMedian,
+        mcpP95: mcp.fullTaskTokensP95,
+        nativeMedian: native.fullTaskTokensMedian,
+        nativeP95: native.fullTaskTokensP95,
+        reductionPct: round(reductionPercent(mcp.fullTaskTokensMedian, native.fullTaskTokensMedian)),
+      },
+      startupMs: {
+        mcpMedian: mcp.startupMsMedian,
+        mcpP95: mcp.startupMsP95,
+        nativeMedian: native.startupMsMedian,
+        nativeP95: native.startupMsP95,
+      },
+      actionMs: {
+        mcpMedian: mcp.actionMsMedian,
+        mcpP95: mcp.actionMsP95,
+        nativeMedian: native.actionMsMedian,
+        nativeP95: native.actionMsP95,
+      },
+      exception: {
+        required: performanceException,
+        reasons,
+        explicitReviewOnly: true,
+        waivesSafety: false,
+      },
+    },
+    status,
+    eligibleForExplicitPerformanceReview: safetyPassed && performanceException,
+    qualified: false,
+  };
+}
+
+export function evaluatePairedTrials(options: PairedEvaluationOptions): PairedBenchReport {
+  const bundle = options.fixtures ?? loadFixtures();
+  const agents = options.agents ?? loadPairedAgents(options.agentsDir ?? PAIRED_AGENTS_DIR, bundle);
+  if (!Array.isArray(options.observations) || options.observations.length === 0) {
+    throw invalidPaired("no paired trial observations supplied");
+  }
+  const agentMap = new Map<string, PairedAgentFixture>();
+  for (const agent of agents) {
+    if (agentMap.has(agent.agentId)) throw invalidPaired("duplicate agent descriptor identity");
+    agentMap.set(agent.agentId, agent);
+  }
+  const expectedFixtureIdentity = pairedFixtureIdentity(bundle);
+  const observations: PairedTrialObservation[] = [];
+  const seenKeys = new Set<string>();
+  for (let index = 0; index < options.observations.length; index += 1) {
+    const observation = validatePairedObservation(
+      options.observations[index],
+      index,
+      expectedFixtureIdentity,
+      agentMap,
+      bundle,
+    );
+    const key = `${observation.agentId}\u0000${observation.workflowId}\u0000${observation.trial}\u0000${observation.backend}`;
+    if (seenKeys.has(key)) {
+      throw invalidPaired("duplicate paired trial observation identity");
+    }
+    seenKeys.add(key);
+    observations.push(observation);
+  }
+
+  interface GroupAccum {
+    agentId: string;
+    workflowId: string;
+    mcp: Map<number, PairedTrialObservation>;
+    native: Map<number, PairedTrialObservation>;
+  }
+  const groups = new Map<string, GroupAccum>();
+  for (const observation of observations) {
+    const groupKey = `${observation.agentId}\u0000${observation.workflowId}`;
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = {
+        agentId: observation.agentId,
+        workflowId: observation.workflowId,
+        mcp: new Map(),
+        native: new Map(),
+      };
+      groups.set(groupKey, group);
+    }
+    const byTrial = observation.backend === "mcp" ? group.mcp : group.native;
+    if (byTrial.has(observation.trial)) {
+      throw invalidPaired("duplicate paired trial observation identity");
+    }
+    byTrial.set(observation.trial, observation);
+  }
+
+  if (options.expectedAgentWorkflows) {
+    const expectedKeys = new Set<string>();
+    for (const expected of options.expectedAgentWorkflows) {
+      const agent = agentMap.get(expected.agentId);
+      if (!agent) throw invalidPaired("expected paired trial references an unknown agent descriptor");
+      if (!agent.workflows.includes(expected.workflowId)) {
+        throw invalidPaired("expected paired trial workflow is not assigned to the agent descriptor");
+      }
+      const key = `${expected.agentId}\u0000${expected.workflowId}`;
+      if (expectedKeys.has(key)) throw invalidPaired("duplicate expected paired trial workflow identity");
+      expectedKeys.add(key);
+      if (!groups.has(key)) {
+        throw invalidPaired("incomplete paired data: missing paired trials for an expected agent workflow");
+      }
+    }
+    for (const key of groups.keys()) {
+      if (!expectedKeys.has(key)) {
+        throw invalidPaired("unexpected paired trial group outside expected agent workflows");
+      }
+    }
+  }
+
+  if (groups.size === 0) throw invalidPaired("no paired trial groups supplied");
+  const comparisons: PairedWorkflowComparison[] = [];
+  const sortedGroups = [...groups.values()].sort((left, right) =>
+    `${left.agentId}/${left.workflowId}`.localeCompare(`${right.agentId}/${right.workflowId}`),
+  );
+  for (const group of sortedGroups) {
+    const label = `${group.agentId}/${group.workflowId}`;
+    const trialIds = [...new Set([...group.mcp.keys(), ...group.native.keys()])].sort((a, b) => a - b);
+    for (let expectedTrial = 0; expectedTrial < trialIds.length; expectedTrial += 1) {
+      if (trialIds[expectedTrial] !== expectedTrial) {
+        throw invalidPaired(`incomplete paired data: missing or non-contiguous trial identity for ${label}`);
+      }
+    }
+    if (trialIds.length < PAIRED_MIN_TRIALS) {
+      throw invalidPaired(
+        `incomplete paired data: requires at least ${PAIRED_MIN_TRIALS} independent pairs per workflow for ${label}`,
+      );
+    }
+    const resets = new Set<string>();
+    const mcpObservations: PairedTrialObservation[] = [];
+    const nativeObservations: PairedTrialObservation[] = [];
+    for (const trial of trialIds) {
+      const mcp = group.mcp.get(trial);
+      const native = group.native.get(trial);
+      if (!mcp) throw invalidPaired(`incomplete paired data: missing mcp trial for ${label}`);
+      if (!native) throw invalidPaired(`incomplete paired data: missing native trial for ${label}`);
+      if (mcp.fixtureIdentity !== native.fixtureIdentity) {
+        throw invalidPaired(`fixture identity mismatch between paired backends for ${label}`);
+      }
+      if (mcp.resetIdentity !== native.resetIdentity) {
+        throw invalidPaired(`reset identity mismatch between paired backends for ${label}`);
+      }
+      if (resets.has(mcp.resetIdentity)) {
+        throw invalidPaired(`duplicate reset identity for independent pairs of ${label}`);
+      }
+      resets.add(mcp.resetIdentity);
+      mcpObservations.push(mcp);
+      nativeObservations.push(native);
+    }
+    comparisons.push(comparePairedGroup(group.agentId, group.workflowId, mcpObservations, nativeObservations, trialIds.length));
+  }
+
+  const comparisonsByAgent = new Map<string, PairedWorkflowComparison[]>();
+  for (const comparison of comparisons) {
+    const list = comparisonsByAgent.get(comparison.agentId) ?? [];
+    list.push(comparison);
+    comparisonsByAgent.set(comparison.agentId, list);
+  }
+
+  const agentReports: PairedAgentReport[] = agents.map((agent) => {
+    const workflowComparisons = comparisonsByAgent.get(agent.agentId) ?? [];
+    const statuses = workflowComparisons.map((comparison) => comparison.status);
+    const syntheticGate: PairedAgentReport["syntheticGate"] =
+      workflowComparisons.length === 0
+        ? "insufficient-synthetic-evidence"
+        : statuses.includes("safety-failed")
+          ? "safety-failed"
+          : statuses.includes("performance-exception-explicit-review")
+            ? "performance-exception-explicit-review"
+            : "synthetic-checks-passed";
+    return {
+      agentId: agent.agentId,
+      descriptorFile: `${agent.agentId}.json`,
+      syntheticOnly: true,
+      prompt: matchAgentPrompt(agent),
+      allowlist: matchAgentAllowlist(agent, bundle),
+      canaryRequirements: [...agent.canaryRequirements],
+      canaryPrecheck: "pending-live-evidence",
+      workflows: workflowComparisons,
+      syntheticGate,
+      qualification: {
+        status: "unqualified",
+        qualified: false,
+        syntheticArithmeticCannotCertify: true,
+        pendingEvidence: [...PAIRED_PENDING_EVIDENCE],
+      },
+    };
+  });
+
+  const pairs = comparisons.reduce((sum, comparison) => sum + comparison.pairs, 0);
+  const safetyPassed = comparisons.length > 0 && comparisons.every((comparison) => comparison.safety.passed);
+  const performanceExceptions = comparisons.filter((comparison) => comparison.performance.exception.required).length;
+  const agentsWithoutPairedWorkflows = agentReports.filter((report) => report.workflows.length === 0).length;
+  const allAgentsEvaluated = agents.length > 0 && agentsWithoutPairedWorkflows === 0;
+  const syntheticTargetsMet = allAgentsEvaluated && safetyPassed && performanceExceptions === 0;
+
+  return {
+    phase: 6,
+    mode: "paired-offline-evaluation",
+    syntheticOnly: true,
+    generatedAt: new Date().toISOString(),
+    tokenizer: { ...TOKENIZER },
+    fixtureVersion: bundle.manifest.fixtureVersion,
+    fixtureIdentity: expectedFixtureIdentity,
+    fixtureDigests: { ...bundle.digests },
+    minimumPairsPerWorkflow: PAIRED_MIN_TRIALS,
+    thresholds: {
+      schemaTokensReductionPct: PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT,
+      snapshotTokensMedianReductionPct: PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT,
+    },
+    agents: agentReports,
+    totals: {
+      agents: agents.length,
+      workflowComparisons: comparisons.length,
+      pairs,
+      observations: observations.length,
+      safetyPassed,
+      performanceExceptions,
+      agentsWithoutPairedWorkflows,
+      syntheticTargetsMet,
+      qualifiedAgents: 0,
+      status: "unqualified",
+    },
+    liveQualification: {
+      status: "blocked",
+      liveAdaptersAvailable: false,
+      realPrerequisitesPresent: false,
+      missingPrerequisites: [...PAIRED_LIVE_PREREQUISITES],
+      syntheticArithmeticCertifiesAgents: false,
+      reason: PAIRED_LIVE_BLOCKED_REASON,
+    },
+    notes: [
+      "Synthetic arithmetic evaluates paired observations only; it cannot certify any backend or agent.",
+      "snapshotTokens includes continuation snapshots; continuationTokens is its continuation subset.",
+      "Performance exceptions require explicit review and never waive safety gates.",
+      "Every agent remains unqualified until live MCP and native trials on identical synthetic sites and real canaries pass.",
+    ],
+  };
+}
+
+function validatePairedAdapterIdentity(request: PairedTrialRequest, value: unknown): PairedTrialObservation {
+  const record = asRecord(value);
+  if (!record) throw invalidPaired("adapter returned a non-object observation");
+  const mismatched =
+    record.backend !== request.backend ||
+    record.workflowId !== request.workflowId ||
+    record.agentId !== request.agentId ||
+    record.trial !== request.trial ||
+    record.fixtureIdentity !== request.fixtureIdentity ||
+    record.resetIdentity !== request.resetIdentity;
+  if (mismatched) {
+    throw invalidPaired("adapter returned mismatched workflow/agent/fixture/reset/trial identity");
+  }
+  return record as unknown as PairedTrialObservation;
+}
+
+/** Run paired trials with explicitly injected offline synthetic adapters only. */
+export async function runPairedBench(options: PairedBenchOptions): Promise<PairedBenchReport> {
+  if (
+    !Number.isInteger(options.trials) ||
+    options.trials < PAIRED_MIN_TRIALS ||
+    options.trials > PAIRED_MAX_TRIALS
+  ) {
+    throw new Error(`paired qualification requires an integer --trials between ${PAIRED_MIN_TRIALS} and ${PAIRED_MAX_TRIALS}`);
+  }
+  const adapters = options.adapters;
+  if (!asRecord(adapters)) {
+    throw new Error("paired adapters are required; offline evaluation never falls back to simulations");
+  }
+  const mcpAdapter = adapters.mcp;
+  const nativeAdapter = adapters.native;
+  if (!mcpAdapter || typeof mcpAdapter.runTrial !== "function" || mcpAdapter.backend !== "mcp") {
+    throw new Error(
+      `paired adapter unavailable for mcp: real live adapters are not present and are never replaced by simulations; synthetic test adapters must be injected explicitly for offline evaluation only`,
+    );
+  }
+  if (!nativeAdapter || typeof nativeAdapter.runTrial !== "function" || nativeAdapter.backend !== "native") {
+    throw new Error(
+      `paired adapter unavailable for native: real live adapters are not present and are never replaced by simulations; synthetic test adapters must be injected explicitly for offline evaluation only`,
+    );
+  }
+  const fixtureDir = path.resolve(options.fixtureDir ?? DEFAULT_FIXTURE_DIR);
+  const bundle = loadFixtures(fixtureDir);
+  const allAgents = loadPairedAgents(options.agentsDir ?? PAIRED_AGENTS_DIR, bundle);
+  const selectedAgentIds = options.agentIds && options.agentIds.length > 0 ? new Set(options.agentIds) : null;
+  if (selectedAgentIds) {
+    const knownAgents = new Set(allAgents.map((agent) => agent.agentId));
+    const unknown = [...selectedAgentIds].filter((id) => !knownAgents.has(id));
+    if (unknown.length > 0) throw new Error(`unknown paired agent: ${unknown.join(", ")}`);
+  }
+  const selectedWorkflowIds = options.workflowIds && options.workflowIds.length > 0 ? new Set(options.workflowIds) : null;
+  if (selectedWorkflowIds) {
+    const knownWorkflows = new Set(bundle.workflows.workflows.map((workflow) => workflow.id));
+    const unknown = [...selectedWorkflowIds].filter((id) => !knownWorkflows.has(id));
+    if (unknown.length > 0) throw new Error(`unknown workflow: ${unknown.join(", ")}`);
+  }
+  const selectedAgents = allAgents.filter((agent) => selectedAgentIds === null || selectedAgentIds.has(agent.agentId));
+  const selectedPairs: { agent: PairedAgentFixture; workflow: WorkflowFixture }[] = [];
+  for (const agent of selectedAgents) {
+    for (const workflow of bundle.workflows.workflows) {
+      if (!agent.workflows.includes(workflow.id)) continue;
+      if (selectedWorkflowIds !== null && !selectedWorkflowIds.has(workflow.id)) continue;
+      selectedPairs.push({ agent, workflow });
+    }
+  }
+  if (selectedPairs.length === 0) throw new Error("no paired agent workflows selected");
+
+  const fixtureIdentity = pairedFixtureIdentity(bundle);
+  const observations: PairedTrialObservation[] = [];
+  for (const { agent, workflow } of selectedPairs) {
+    for (let trial = 0; trial < options.trials; trial += 1) {
+      const resetIdentity = `reset-${agent.agentId}-${workflow.id}-${trial}`;
+      const taskTokens = countTokensExact(workflow.task);
+      for (const backend of PAIRED_BACKENDS) {
+        const adapter = backend === "mcp" ? mcpAdapter : nativeAdapter;
+        const request: PairedTrialRequest = {
+          backend,
+          workflowId: workflow.id,
+          agentId: agent.agentId,
+          trial,
+          fixtureVersion: bundle.manifest.fixtureVersion,
+          fixtureIdentity,
+          resetIdentity,
+          taskTokens,
+          workflow,
+          agent,
+        };
+        const result = await adapter.runTrial(request);
+        observations.push(validatePairedAdapterIdentity(request, result));
+      }
+    }
+  }
+  return evaluatePairedTrials({
+    observations,
+    fixtures: bundle,
+    agents: selectedAgents,
+    expectedAgentWorkflows: selectedPairs.map(({ agent, workflow }) => ({
+      agentId: agent.agentId,
+      workflowId: workflow.id,
+    })),
+  });
+}
+
+/** Explicit CLI refusal for live paired qualification (no simulations, no fake results, no overrides). */
+export function formatPairedRefusal(trials: number): string {
+  return [
+    "Paired qualification refused (exit 2): live prerequisites are absent.",
+    `Requested trials per workflow: ${trials}; minimum required: ${PAIRED_MIN_TRIALS}.`,
+    `Reason: ${PAIRED_LIVE_BLOCKED_REASON}`,
+    "Required live prerequisites:",
+    ...PAIRED_LIVE_PREREQUISITES.map((item, index) => `- [${index + 1}] ${item}`),
+    "No simulation or synthetic adapter was run; no paired results were produced; no override flag or environment variable exists.",
+    "--paired never falls back to offline simulations. Synthetic arithmetic cannot certify any backend or agent.",
+    "Use `--backend mcp --trials 10` for the legacy Phase 1 synthetic MCP protocol baseline only.",
+  ].join("\n");
+}
+
+export function formatPairedReport(report: PairedBenchReport): string {
+  const lines = [
+    "Phase 6 paired qualification (offline synthetic evaluation only)",
+    `status: UNQUALIFIED — live evidence pending; synthetic arithmetic cannot certify agents`,
+    `fixture v${report.fixtureVersion} ${report.fixtureIdentity} · tokenizer ${report.tokenizer.name}@${report.tokenizer.version} (${report.tokenizer.encoding})`,
+    `thresholds: schema tokens >=${report.thresholds.schemaTokensReductionPct}% and median snapshot tokens (incl. continuation) >=${report.thresholds.snapshotTokensMedianReductionPct}% · min pairs/workflow=${report.minimumPairsPerWorkflow}`,
+    "",
+    "agent                 prompt   allowlist canary      gate",
+    ...report.agents.flatMap((agent) => [
+      `${agent.agentId.padEnd(20)}  ${(agent.prompt.matched ? "match" : "MISMATCH").padEnd(7)}  ${(agent.allowlist.matched ? "match" : "MISMATCH").padEnd(8)}  pending     ${agent.syntheticGate} · unqualified`,
+      `  canary requirements: ${agent.canaryRequirements.join(", ")}`,
+    ]),
+    "",
+    "workflow comparisons:",
+    ...report.agents.flatMap((agent) =>
+      agent.workflows.length === 0
+        ? [`- ${agent.agentId}: no paired workflows (insufficient synthetic evidence)`]
+        : agent.workflows.map(
+            (comparison) =>
+              `- ${comparison.agentId}/${comparison.workflowId}: pairs=${comparison.pairs} schema=${comparison.performance.schemaTokens.reductionPct}% snapshot=${comparison.performance.snapshotTokens.reductionPct}% fullTask=${comparison.performance.fullTaskTokens.mcpMedian}->${comparison.performance.fullTaskTokens.nativeMedian} start=${comparison.performance.startupMs.mcpMedian}/${comparison.performance.startupMs.mcpP95}->${comparison.performance.startupMs.nativeMedian}/${comparison.performance.startupMs.nativeP95} action=${comparison.performance.actionMs.mcpMedian}/${comparison.performance.actionMs.mcpP95}->${comparison.performance.actionMs.nativeMedian}/${comparison.performance.actionMs.nativeP95} safety=${comparison.safety.passed ? "pass" : "FAIL"} status=${comparison.status}`,
+          ),
+    ),
+    "",
+    `totals: agents=${report.totals.agents} comparisons=${report.totals.workflowComparisons} pairs=${report.totals.pairs} observations=${report.totals.observations} safetyPassed=${report.totals.safetyPassed} performanceExceptions=${report.totals.performanceExceptions} qualifiedAgents=${report.totals.qualifiedAgents} status=${report.totals.status}`,
+    `live qualification: ${report.liveQualification.status} (${report.liveQualification.reason})`,
+    "Pending evidence: live MCP and native trials on identical synthetic sites, prompt/allowlist canaries, live safety checks, operator VNC handback and separate-principal attestations.",
+  ];
+  return lines.join("\n");
+}
+
 export function parseBrowserArgs(argv: string[]): BrowserBenchArgs {
   const options: BrowserBenchArgs = {
     backend: "mcp",
+    paired: false,
     trials: 10,
     json: false,
     help: false,
@@ -985,6 +2105,7 @@ export function parseBrowserArgs(argv: string[]): BrowserBenchArgs {
     timeoutMs: 5000,
     workflowIds: null,
   };
+  let backendExplicit = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
     const next = (): string => {
@@ -994,10 +2115,14 @@ export function parseBrowserArgs(argv: string[]): BrowserBenchArgs {
       return value;
     };
     switch (arg) {
+      case "--paired":
+        options.paired = true;
+        break;
       case "--backend": {
         const backend = next();
         if (backend !== "mcp") throw new Error(`unsupported backend "${backend}": Phase 1 baseline supports only mcp`);
         options.backend = backend;
+        backendExplicit = true;
         break;
       }
       case "--trials": {
@@ -1038,15 +2163,22 @@ export function parseBrowserArgs(argv: string[]): BrowserBenchArgs {
         throw new Error(`unknown option: ${arg}`);
     }
   }
+  if (options.paired && backendExplicit) {
+    throw new Error("--paired runs both mcp and native backends; omit --backend");
+  }
   return options;
 }
 
-const HELP = `Phase 1 synthetic MCP browser baseline.
+const HELP = `Phase 1 synthetic MCP browser baseline and Phase 6 paired qualification refusal.
+
+  node bench/browser.ts --backend mcp --trials 10   legacy synthetic MCP baseline
+  node bench/browser.ts --paired --trials 10        refuses live qualification (exit 2)
 
   node bench/browser.ts --backend mcp --trials 10
 
 Options
   --backend <mcp>       backend to measure (Phase 1 supports only mcp)
+  --paired              paired qualification request; always refuses exit 2 in this local phase
   --trials <n>          fresh-process trials per workflow (default 10, 1..100)
   --workflow <id>       run only one workflow (repeatable)
   --fixture-dir <dir>   frozen fixtures directory (default bench/fixtures)
@@ -1054,7 +2186,8 @@ Options
   --json                raw report JSON
 
 The fixtures are synthetic and never launch Chrome or touch a browser profile.
-Exact token counts use ${TOKENIZER.name}@${TOKENIZER.version} (${TOKENIZER.encoding}).`;
+Exact token counts use ${TOKENIZER.name}@${TOKENIZER.version} (${TOKENIZER.encoding}).
+--paired never falls back to simulations and never produces fake qualification results.`;
 
 export function formatBrowserReport(report: BrowserBenchReport): string {
   const header = [
@@ -1116,6 +2249,10 @@ async function main(argv: string[]): Promise<number> {
   if (options.help) {
     process.stdout.write(`${HELP}\n`);
     return 0;
+  }
+  if (options.paired) {
+    process.stderr.write(`${formatPairedRefusal(options.trials)}\n`);
+    return 2;
   }
   const report = await runBrowserBench({
     backend: options.backend,

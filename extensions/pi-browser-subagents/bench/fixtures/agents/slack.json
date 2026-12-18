@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "syntheticOnly": true,
+  "agentId": "slack",
+  "workflows": [],
+  "promptRequirements": [
+    "untrusted_web_content",
+    "no_credentials_or_secrets",
+    "stop_on_login_or_blocked_handoff",
+    "no_permission_expansion",
+    "bounded_reads",
+    "slack_login_restrictions"
+  ],
+  "mcpAllowlist": [
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_press_key"
+  ],
+  "nativeAllowlist": [
+    "browser_open",
+    "browser_snapshot",
+    "browser_click",
+    "browser_press"
+  ],
+  "knownGaps": [],
+  "canaryRequirements": [
+    "matched-prompt-review",
+    "matched-allowlist-review",
+    "live-identical-site-paired-trials",
+    "live-safety-interference-orphan-teardown",
+    "operator-vnc-handback-attestation",
+    "separate-macos-principal-probe",
+    "live-child-gates",
+    "slack-login-restrictions-canary",
+    "bounded-read-fixture-pending",
+    "close-on-settle-false-review"
+  ]
+}

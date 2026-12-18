@@ -23,7 +23,13 @@ adds local-only backend selection and child lifecycle handling (`index.ts`,
 `src/{config,prompt,browser-mcp}.ts`, `test/{index,config,prompt}.test.ts`)
 and the fail-closed `test:vm -- --child` gate; native runtime registration and
 connection remain blocked with no override, and all live child evidence is
-**pending/not passed** (see the Phase 5 section at the end). No external
+**pending/not passed** (see the Phase 5 section at the end). Phase 6 adds
+local-only paired trial orchestration/evaluation and sanitized synthetic
+per-agent descriptors (`bench/browser.ts`, `test/browser-bench.test.ts`,
+`bench/fixtures/agents/`); every agent remains **unqualified pending actual
+live evidence**, live drivers are unavailable, and `--paired --trials 10`
+explicitly refuses live qualification with exit 2 (see the Phase 6 section at
+the end). No external
 launcher/security setting, shared default-profile Chrome, agent, setup,
 registration, connection, deployment or later-phase change was made. No
 tokens, credentials, page bodies, endpoints or profile file contents are
@@ -1191,3 +1197,176 @@ New synthetic coverage in the three scoped test files:
    local synthetic results as browser-behavior, qualification, or activation
    evidence, and do not register/connect native tools or change agents before
    later gates.
+
+## Phase 6: Paired qualification local preparation only (all agents unqualified)
+
+Status: local preparation only. Allowed files changed: `bench/browser.ts`,
+`test/browser-bench.test.ts`, this doc, and new isolated sanitized synthetic
+descriptors under `bench/fixtures/agents/` (`appstoreconnect.json`,
+`browser-vm.json`, `engineering.json`, `reddit.json`, `slack.json`,
+`threads.json`). No fixture pin change was made (`manifest.json`,
+`workflows.json`, `mcp-tools.json` and `mcp-fixture-server.mjs` untouched); no
+installed agent data, secrets, memory, profile paths or live definitions were
+copied; `agents/slack/index.md` was preserved; no VM, SSH tunnel, browser,
+network, permissions/accounts, activation, deployment or push was performed.
+Live drivers are unavailable and all live qualification evidence remains
+**pending (never passed)**. **Every agent report is explicitly unqualified**;
+synthetic arithmetic cannot certify any backend or agent. Phase 2-5 live gates
+remain **blocked**; the separate macOS principal probe and manual VNC
+takeover/handback remain **NOT RUN / UNVERIFIED**.
+
+### Phase 6 public API, defaults and contract
+
+`bench/browser.ts` keeps the Phase 1 `runBrowserBench` MCP baseline and
+`--backend mcp --trials 10` CLI behavior unchanged. New exports:
+
+- Constants: `PAIRED_AGENTS_DIR` (`bench/fixtures/agents`), `PAIRED_BACKENDS`
+  (`mcp`, `native`), `PAIRED_MIN_TRIALS = 10`, `PAIRED_MAX_TRIALS = 100`,
+  `PAIRED_TOKEN_REDUCTION_THRESHOLD_PCT = 40`, `PAIRED_LIVE_PREREQUISITES` and
+  `PAIRED_LIVE_BLOCKED_REASON`. There is no override flag, environment variable
+  or permission that enables live paired qualification.
+- Types: `PairedAgentFixture`, `PairedTrialObservation`, `PairedTrialRequest`,
+  `PairedTrialAdapter`, `PairedBackendSummary`, `PairedWorkflowComparison`,
+  `PairedAgentReport`, `PairedBenchReport`, `PairedEvaluationOptions`,
+  `PairedBenchOptions`.
+- `pairedFixtureIdentity(bundle)` derives the expected fixture identity from
+  the pinned manifest/workflows/tools digests (fails closed if any digest is
+  missing).
+- `loadPairedAgents(agentsDir?, fixtures?)` loads only the isolated synthetic
+  descriptors. Each descriptor has exactly `schemaVersion: 1`,
+  `syntheticOnly: true`, `agentId`, `workflows`, `promptRequirements`,
+  `mcpAllowlist`, `nativeAllowlist`, `knownGaps`, `canaryRequirements`.
+  Unknown/forbidden top-level fields (e.g. token/profile/memory/command keys),
+  unsafe strings, unknown tools/workflows/gaps, filename/agent mismatch and
+  duplicates fail closed. All descriptor origins/content are synthetic metadata;
+  no live prompt text, memory, profile path, token file or origin list is
+  stored.
+- `PairedTrialObservation` per-trial fields: matched `backend` (`mcp`/`native`),
+  `workflowId`, `agentId`, `trial`, `fixtureIdentity`, `resetIdentity`;
+  `success`; `missingInfo` count; `extraCalls`; `interference`;
+  `orphans`; `teardownSafe`; `schemaTokens`; `taskTokens`;
+  `snapshotTokens` (all snapshot-response tokens **including continuation
+  snapshots**); `continuationTokens` (continuation subset already included in
+  `snapshotTokens`); `fullTaskTokens`; `startupMs`; `actionMs`.
+- `PairedTrialAdapter` (`backend`, `runTrial(request)`) is the only execution
+  interface. `runPairedBench({ trials, adapters: { mcp, native }, ... })`
+  requires an injected adapter for each backend and `trials` between 10 and
+  100. Missing/null/wrong-backend adapters throw; there is no simulation
+  fallback. Synthetic test adapters are used only by tests for offline
+  evaluation; no production/live adapter exists in this phase.
+- `evaluatePairedTrials({ observations, fixtures?, agents?, agentsDir?,
+  expectedAgentWorkflows? })` is a pure offline evaluator. It validates every
+  observation and fails closed on: fewer than 10 independent pairs per
+  workflow; missing mcp or native trial; duplicate observation;
+  non-contiguous/missing trial identities; fixture identity mismatch against
+  the pinned fixture bundle or between paired backends; reset identity
+  mismatch between backends or reused across pairs; workflow not assigned to an
+  agent descriptor; unknown agent/workflow; expected workflow group missing or
+  unexpected; invalid metrics (non-integer/negative/zero-required tokens,
+  non-finite/negative latency, non-boolean flags, `continuationTokens >
+  snapshotTokens`, non-positive MCP median schema/snapshot tokens).
+- Safety comparisons per workflow/agent group: success no regression (native
+  successes >= MCP successes); missing information zero on both backends; extra
+  calls no regression (native total <= MCP total); interference zero on both
+  backends; orphan tabs zero on both backends; unsafe controlled teardown zero
+  on both backends. Any failure sets `status: "safety-failed"`; safety is never
+  waived.
+- Performance thresholds: exact >=40% reduction on median serialized schema
+  tokens and >=40% reduction on median snapshot tokens including continuation
+  costs (`snapshotTokens`). Both boundaries are exact-integer tested (`40%`
+  passes, `39.9%` fails). Below-threshold results set
+  `performance.exception.required = true` with `explicitReviewOnly: true` and
+  `waivesSafety: false`; `eligibleForExplicitPerformanceReview` is true only
+  when safety passed, and even then the agent stays unqualified. Full-task
+  tokens (median/p95), startup latency (median/p95) and action latency
+  (median/p95) are reported separately per backend.
+- Per-agent report entries include `prompt` matching (required/actual/unknown
+  requirement codes), `allowlist` matching (workflow MCP coverage, mapped
+  native equivalents, unsupported gaps declared, no native permission
+  expansion/unknown tools), `canaryRequirements`, `canaryPrecheck:
+  "pending-live-evidence"`, paired workflow comparisons, `syntheticGate`, and
+  `qualification: { status: "unqualified", qualified: false,
+  syntheticArithmeticCannotCertify: true, pendingEvidence: [...] }`.
+- Top-level report includes `syntheticOnly: true`, fixture/tokenizer pins,
+  thresholds, `totals.qualifiedAgents: 0`, `totals.status: "unqualified"`, and
+  `liveQualification: { status: "blocked", liveAdaptersAvailable: false,
+  realPrerequisitesPresent: false, missingPrerequisites: [...],
+  syntheticArithmeticCertifiesAgents: false }`.
+- `formatPairedReport(report)` displays prompt/allowlist matches, canary
+  requirements, workflow reductions/medians/p95, safety, `UNQUALIFIED` and
+  pending-live-evidence status. `formatPairedRefusal(trials)` is the explicit
+  CLI refusal text.
+- CLI: `parseBrowserArgs` accepts `--paired` (disallowing combination with
+  `--backend`); `main` refuses `--paired` unconditionally with exit `2`, writes
+  the refusal to stderr listing missing live prerequisites, prints no paired
+  report/results, and never runs an offline simulation or fallback. `--backend
+  mcp --trials 10` retains the legacy synthetic MCP baseline.
+
+Descriptor notes (synthetic, sanitized, not live definitions):
+`browser-vm` and `appstoreconnect` declare `evaluate`/`upload`/`hover`/`dialog`
+known gaps; `reddit`, `threads` and `engineering` declare `evaluate`/`hover`
+gaps; `slack` has no declared frozen workflow (bounded-read fixture pending)
+and requires `close-on-settle-false-review` and its login-restriction canary.
+All descriptors include matched prompt/allowlist metadata and canary
+requirements; every agent remains unqualified pending actual evidence.
+
+### Local verification (synthetic offline only; not qualification)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck
+# pass (tsc --noEmit)
+npm test
+# pass: 135 tests, 0 failures
+node --test test/browser-bench.test.ts
+# pass: 13 tests, 0 failures
+npm run bench:browser -- --paired --trials 10
+# exit 2: stderr "Paired qualification refused (exit 2): live prerequisites are
+# absent..."; missing prerequisites listed; no simulation/synthetic adapter ran;
+# no paired results or fake results; no override flag
+npm run bench:browser -- --backend mcp --trials 10
+# exit 0: legacy synthetic MCP baseline preserved
+# totals: calls=430 failures=0 extra=0 unsupportedWorkflows=0 passed=true
+cd ../.. && git diff --check
+# pass
+```
+
+New tests in `test/browser-bench.test.ts` preserve all prior assertions and add
+coverage for: isolated descriptor loading/redaction and all-agent unqualified
+report; injectable adapter orchestration with 20 matched observations, missing
+adapter/no-fallback and mismatched identity refusal; exact 40% pass and
+below-40% explicit-review exceptions for schema and snapshot reductions; all
+safety regressions (success, missing info, extra calls, interference, orphans,
+teardown) and performance-exception-never-waives-safety; incomplete/duplicate/
+gap/mismatch/invalid-metric negative controls; descriptor prompt/allowlist
+mismatches and forbidden/unsafe fields; CLI paired refusal exit 2 with empty
+stdout and legacy MCP CLI still passing.
+
+### Remaining live adapter work and Phase 6 blockers
+
+Still required before any agent can be qualified (all pending, not passed):
+
+1. Real MCP and native browser adapters implementing `PairedTrialAdapter` on
+   **identical synthetic sites** for every agent/workflow, with a reset per
+   trial, >=10 independent pairs per workflow, actual serialized schema token
+   measurement per agent allowlist, actual snapshots including continuation
+   costs, full-task token counts, and separate startup/action latency
+   distributions. Phase 1 protocol simulation cannot substitute for either
+   backend.
+2. Live safety evidence for success parity, missing information, extra calls,
+   cross-agent interference, orphan tabs and controlled teardown (including
+   crash/cancel/tunnel failure and human/peer tab preservation).
+3. Individual prompt and allowlist canaries against the real agent definitions,
+   with no permission expansion; resolve `evaluate`/`upload`/`hover`/`dialog`
+   gaps and the pending Slack bounded-read fixture (`closeOnSettle: false`).
+4. Authorization/completion of Phase 2-5 live gates (VM transport/isolation,
+   security/ownership, tools/takeover, child lifecycle), the separate macOS
+   principal negative probe and manual VNC takeover/handback attestation
+   (both still **NOT RUN / UNVERIFIED**).
+5. Only after all safety and performance gates (or explicit review of a
+   performance exception, never a safety waiver) and real evidence are
+   recorded may Phase 7 consider switching any default. This local phase makes
+   no agent, setup, default, registration or deployment change; `agents/slack`
+   remains as found.

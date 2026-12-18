@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "syntheticOnly": true,
+  "agentId": "browser-vm",
+  "workflows": [
+    "search",
+    "long-list",
+    "dynamic-form",
+    "duplicate-control",
+    "redirect",
+    "frame",
+    "popup",
+    "takeover",
+    "concurrency"
+  ],
+  "promptRequirements": [
+    "untrusted_web_content",
+    "no_credentials_or_secrets",
+    "stop_on_login_or_blocked_handoff",
+    "no_permission_expansion",
+    "unsupported_tools_require_review",
+    "explicit_write_confirmation"
+  ],
+  "mcpAllowlist": [
+    "browser_navigate",
+    "browser_navigate_back",
+    "browser_snapshot",
+    "browser_find",
+    "browser_click",
+    "browser_type",
+    "browser_select_option",
+    "browser_fill_form",
+    "browser_press_key",
+    "browser_hover",
+    "browser_wait_for",
+    "browser_evaluate",
+    "browser_tabs",
+    "browser_close",
+    "browser_file_upload",
+    "browser_handle_dialog",
+    "browser_take_screenshot"
+  ],
+  "nativeAllowlist": [
+    "browser_open",
+    "browser_back",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_select",
+    "browser_press",
+    "browser_wait",
+    "browser_tabs",
+    "browser_close",
+    "browser_screenshot"
+  ],
+  "knownGaps": [
+    "evaluate",
+    "upload",
+    "hover",
+    "dialog"
+  ],
+  "canaryRequirements": [
+    "matched-prompt-review",
+    "matched-allowlist-review",
+    "live-identical-site-paired-trials",
+    "live-safety-interference-orphan-teardown",
+    "operator-vnc-handback-attestation",
+    "separate-macos-principal-probe",
+    "live-child-gates",
+    "explicit-write-confirmation-canary",
+    "explicit-screenshot-request-canary"
+  ]
+}
