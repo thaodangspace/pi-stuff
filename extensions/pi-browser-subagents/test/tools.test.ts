@@ -294,6 +294,8 @@ class FakeToolPage implements NativePageHandle, SnapshotPage<FakeToolLocator> {
   pressThrows = false;
   waitTimeout = false;
   screenshotThrows = false;
+  urlThrows = false;
+  framesThrows = false;
   guard?: PreRequestGuard;
   popupListener?: PopupListener;
   readonly keyboard = {
@@ -329,6 +331,7 @@ class FakeToolPage implements NativePageHandle, SnapshotPage<FakeToolLocator> {
   }
 
   url(): string {
+    if (this.urlThrows) throw new Error("SECRET_URL_FAILURE");
     return this.#url;
   }
 
@@ -363,6 +366,7 @@ class FakeToolPage implements NativePageHandle, SnapshotPage<FakeToolLocator> {
   }
 
   frames(): unknown[] {
+    if (this.framesThrows) throw new Error("SECRET_FRAMES_FAILURE");
     return this.framesList;
   }
 }
@@ -382,6 +386,7 @@ class FakeToolDriver implements SessionDriver {
   readonly identities = new Map<NativePageHandle, string>();
   readonly serverCounts = new Map<string, number>();
   navigateCalls = 0;
+  snapshotSourceThrows = false;
   #idCounter = 0;
   readonly #faultListeners = new Set<(fault: DriverFaultKind) => void>();
 
@@ -472,6 +477,7 @@ class FakeToolDriver implements SessionDriver {
   }
 
   getSnapshotSource(page: NativePageHandle): SnapshotPage | null {
+    if (this.snapshotSourceThrows) throw new Error("SECRET_SOURCE_FAILURE");
     return page instanceof FakeToolPage ? page : null;
   }
 }
@@ -860,6 +866,15 @@ test("rejects invalid inputs, stale refs, policy denials and over-budget or fail
     assert.equal((shot.details as NativeToolDetails).bytes, 4);
     tiny.page.screenshotData = Buffer.from("x".repeat(129));
     await expectToolError(call(tools, "browser_screenshot", {}), "policy_denied");
+    tiny.page.screenshotData = Buffer.alloc(96, 1);
+    const atBudget = await call(tools, "browser_screenshot", {});
+    assert.equal(atBudget.isError, undefined);
+    assert.equal((atBudget.details as NativeToolDetails).bytes, 96);
+    tiny.page.screenshotData = Buffer.alloc(97, 1);
+    const encodedOver = call(tools, "browser_screenshot", {});
+    await expectToolError(encodedOver, "policy_denied");
+    const encodedResult = await encodedOver;
+    assert.equal(encodedResult.content.length, 1, "encoded-over-budget screenshot returns no image content");
   } finally {
     await tiny.session.close();
     tiny.engine.dispose();
@@ -1100,6 +1115,77 @@ test("pauses automation and cleanup during takeover, revalidates handback and re
     await expectRejectCode(session.resume(), "ownership_lost");
     assert.equal(session.state, "paused");
     assert.equal(page.closeCalls, 0);
+  } finally {
+    engine.dispose();
+  }
+});
+
+
+test("handback inspection failures stay paused without actions or cleanup", async () => {
+  const { engine, session, driver, page } = await toolSession();
+  try {
+    const tools = toolRegistry(session);
+    const opened = await call(tools, "browser_open", { url: "https://www.fixture.invalid/start" });
+    assert.equal(opened.isError, undefined);
+    const snapshot = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const oldRef = refOnLine(
+      (snapshot.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    const activeTabId = session.activeTabId;
+    assert.ok(activeTabId);
+    await session.pause();
+
+    page.urlThrows = true;
+    await expectRejectCode(session.resume(), "unexpected_error");
+    assert.equal(session.state, "paused");
+    page.urlThrows = false;
+
+    driver.snapshotSourceThrows = true;
+    await expectRejectCode(session.resume(), "unexpected_error");
+    assert.equal(session.state, "paused");
+    driver.snapshotSourceThrows = false;
+
+    page.framesThrows = true;
+    await expectRejectCode(session.resume(), "unexpected_error");
+    assert.equal(session.state, "paused");
+    page.framesThrows = false;
+
+    page.setFrames([
+      {
+        isDetached: () => {
+          throw new Error("SECRET_INSPECTION");
+        },
+        parentFrame: () => ({}),
+        url: () => "https://www.fixture.invalid/frame",
+      },
+    ]);
+    await expectRejectCode(session.resume(), "unexpected_error");
+    assert.equal(session.state, "paused");
+
+    page.setFrames([{ parentFrame: () => ({}), url: () => "https://www.fixture.invalid/frame" }]);
+    await expectRejectCode(session.resume(), "unexpected_error");
+    assert.equal(session.state, "paused");
+
+    page.setFrames([{ isDetached: () => false, url: () => "https://www.fixture.invalid/frame" }]);
+    await expectRejectCode(session.resume(), "unexpected_error");
+    assert.equal(session.state, "paused");
+
+    page.setFrames([]);
+    await expectToolError(call(tools, "browser_close", { tabId: activeTabId }), "policy_denied");
+    await expectToolError(call(tools, "browser_click", { ref: oldRef }), "policy_denied");
+    await expectRejectCode(session.close(), "policy_denied");
+    assert.equal(page.closeCalls, 0, "failed handback never runs cleanup");
+    assert.equal(page.clicks.length, 0, "failed handback never allows actions");
+    assert.equal(page.pageScreenshots.length, 0);
+
+    await session.resume();
+    assert.equal(session.state, "active");
+    await expectToolError(call(tools, "browser_click", { ref: oldRef }), "stale_ref");
+    assert.equal(page.clicks.length, 0);
+    const report = await session.close();
+    assert.equal(report.closed, 1);
   } finally {
     engine.dispose();
   }

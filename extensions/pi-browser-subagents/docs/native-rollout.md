@@ -635,12 +635,15 @@ not-run from Phase 2.
     unseen/verified only), `admitPopup` (owned open verified opener, popup
     capability, allowed URL, fresh identity), `listTabs`, `getTab`,
     `verifyForOperation`, `bumpGeneration`, `markUncertain`,
-    `markLostBySession`, `closeVerifiedTab`, `cleanupSession`.
+    `markLostBySession`, `closeVerifiedTab(tabId, sessionId, {signal?})`,
+    `cleanupSession(sessionId, {signal?})`.
   - `CleanupReport`: `sessionId`, `closed`, `alreadyClosed`, `failed`, `lost`,
     `unclosedTabIds`, `unconfirmed`, `cancelled`. `CloseTabOutcome`: `tab`,
     `status: "closed"|"already_closed"`. Lost/unverified/failed pages are left
     untouched and reported as unconfirmed; no browser/context-wide close API
-    exists in this module.
+    exists in this module. Close waits race the supplied abort signal so a
+    stalled or late close reports uncertain/unconfirmed and never confirms
+    success after the deadline.
 - `src/native/session.ts`
   - `NATIVE_SESSION_DEFAULTS`: `operationTimeoutMs = 15000`,
     `cleanupTimeoutMs = 5000`.
@@ -840,15 +843,20 @@ added. New exported defaults/fields:
 - Takeover pause/handback: while paused, automation (`navigate`, `back`,
   `forward`, ref actions, `wait`, `screenshot`, tab open/select, popup
   admission) and cleanup (`closeTab` and session `close`) fail closed with
-  `policy_denied`/admission denial and touch no page. `resume()` is the
-  explicit handback: it revalidates every open owned tab's identity/state via
-  ownership verification, top-level page URL against policy origins/schemes
-  (independent of the navigate capability), and public child-frame URLs (when
-  the source exposes `frames()`), failing without changing state on mismatch;
-  on success it invalidates handback snapshots and requires fresh snapshots
-  before actions. `navigate`/`back`/`forward` remain usable after handback so
-  navigate-only sessions keep working; ref/page actions return `stale_ref`
-  until a fresh `browser_snapshot`.
+  `policy_denied`/admission denial and touch no page. `closeTab` and session
+  `close` cleanup are bounded by `operationTimeoutMs`/`cleanupTimeoutMs`;
+  stalled closes report `outcome_unknown`/unconfirmed cleanup and late
+  completion cannot confirm success or replay. `resume()` is the explicit
+  handback: it revalidates every open owned tab's identity/state via ownership
+  verification, top-level page URL against policy origins/schemes (independent
+  of the navigate capability), and public child-frame URLs (when the source
+  exposes `frames()`), failing closed without changing state, page actions or
+  cleanup on mismatch or throwing/invalid inspection; throwing or invalid
+  snapshot sources, frame inspection errors and missing frame methods keep the
+  session paused. On success it invalidates handback snapshots and requires
+  fresh snapshots before actions. `navigate`/`back`/`forward` remain usable
+  after handback so navigate-only sessions keep working; ref/page actions
+  return `stale_ref` until a fresh `browser_snapshot`.
 - Public locator/action contract: `click` -> public `locator.click`, `type` ->
   public `locator.fill` (never presses Enter), `select` -> public
   `locator.selectOption` (values validated, never submits), `press` -> validated
@@ -856,11 +864,13 @@ added. New exported defaults/fields:
   arbitrary text/scripts), `scroll` -> bounded integer deltas on public page
   `mouse.wheel`, `wait` -> public `locator.waitFor` with declared state and
   bounded timeout, `screenshot` -> explicit public page/locator `screenshot({
-  type: "png", timeout, signal })` with no path, raw bytes bounded by
-  `policy.maxOutputBytes` (over-budget returns `policy_denied`, not an image).
-  No implicit submit, evaluation, upload/download/file transfer, dialog or
-  hover tools exist. Raw driver/page errors are mapped to generic typed codes
-  without secrets, URLs or page content.
+  type: "png", timeout, signal })` with no path, raw PNG bytes and encoded
+  base64 length bounded by `policy.maxOutputBytes` (over-budget either way
+  returns `policy_denied`, not an image; `bytes` stays the raw PNG length while
+  audit `outputBytes` records encoded base64 length). No implicit submit,
+  evaluation, upload/download/file transfer, dialog or hover tools exist. Raw
+  driver/page errors are mapped to generic typed codes without secrets, URLs or
+  page content.
 
 ### Phase 4b tools module (unregistered)
 
@@ -940,6 +950,76 @@ preserved) and `test/session.test.ts` (existing Phase 3 tests preserved):
   session cleanup with zero page closes; handback rejects disallowed top-level
   origin, disallowed child frame and lost identity while staying paused, then
   succeeds and requires a fresh snapshot before ref/page actions.
+
+### Phase 4 security review follow-up (local synthetic only; base b1c74d6)
+
+Status: local follow-up only. No activation, VM, registration, network, browser,
+profile, account, permission, deploy or push changes were made. Phase 4 live
+evidence remains **pending**; Phase 5+ and VM gates remain **blocked**;
+separate macOS principal and manual VNC takeover/handback remain **NOT RUN /
+UNVERIFIED**. Local synthetic tests are not browser-behavior evidence.
+
+Confirmed review issues and resolutions:
+
+1. **Handback inspection stayed fail-open** (`src/native/session.ts` handback
+   source/frame validation). Throwing or invalid snapshot source inspection and
+   throwing/missing frame inspection methods could be swallowed or treated as a
+   detached frame, allowing `resume()` to activate and later actions/cleanup.
+   Fixed: handback resolves the snapshot source fail-closed, treats throwing or
+   invalid source/frame calls and missing `isDetached`/`parentFrame`/`url`
+   methods as `unexpected_error`, and leaves the session paused with zero page
+   actions or closes. Existing allowed/denied origin and lost-identity behavior
+   is preserved.
+2. **Stalled cleanup ignored the bounded deadline**
+   (`src/native/ownership.ts` close/cleanup; `src/native/session.ts` session
+   cleanup and `closeTab`). Cleanup only checked abort between tabs and awaited
+   `page.close()` forever; `closeTab` had no deadline. Fixed: close awaits race
+   the abort/deadline signal, aborted or failed closes mark the tab `uncertain`
+   and report `failed`/unclosed/`unconfirmed` (with `cancelled` for abort),
+   stop remaining tabs, and never confirm success or replay after late
+   completion. `closeTab` now bounds close by `operationTimeoutMs` and maps a
+   stalled close to `outcome_unknown`.
+3. **Late completion could mutate snapshot state or confirm cleanup**
+   (`src/native/session.ts` stable snapshot source wrapper;
+   `src/native/ownership.ts` close wait). A timed-out/cancelled ARIA capture
+   that resolved later could allocate refs, install an active snapshot over a
+   newer snapshot and leave stale refs usable after mutation; a late close
+   could be counted successful after abort. Fixed without touching the
+   snapshot module: the session's stable source wrapper rejects a late ARIA
+   result after its signal aborts before the manager can mutate
+   snapshot/ref/cursor state; close races ignore late resolution/rejection
+   after abort. Regression test releases the stalled capture/close after
+   timeout/cancellation and verifies `stale_ref`, no replay, and uncertain
+   state.
+4. **Screenshot budget only counted raw PNG bytes** (`src/native/session.ts`
+   screenshot). Raw bytes at or under `policy.maxOutputBytes` could encode to
+   a larger base64 payload above budget. Fixed: budget check covers both raw
+   bytes and encoded base64 UTF-8 length; over-budget encoded output returns
+   `policy_denied` with no image content; `bytes` remains raw PNG length and
+   audit `outputBytes` records encoded length.
+
+API/semantics changes (backward compatible): optional
+`OwnershipRegistry.closeVerifiedTab(tabId, sessionId, {signal?})`; stalled or
+aborted close reports `outcome_unknown`/unconfirmed and marks the tab
+`uncertain`; aborted session cleanup reports `cancelled` and `unconfirmed`;
+screenshot budget applies to encoded base64 output as above. No new tool names
+or registration changes.
+
+Commands and results (from `extensions/pi-browser-subagents`, 2026-12-18; Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+node --test test/ownership.test.ts test/session.test.ts test/tools.test.ts
+# before fixes: 32 tests, 26 pass, 6 fail (stalled cleanup, stalled session
+# cleanup, stalled closeTab, late snapshot refs, encoded screenshot budget,
+# handback inspection)
+node --test test/ownership.test.ts test/session.test.ts test/tools.test.ts
+# after fixes: 32 tests, 32 pass, 0 fail
+npm run typecheck && npm test
+# pass (tsc --noEmit); 109 tests, 0 failures
+cd ../.. && git diff --check
+# pass
+```
 
 ### Explicitly pending live Phase 4 evidence (not passed)
 

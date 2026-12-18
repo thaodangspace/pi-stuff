@@ -44,7 +44,7 @@ interface RoutePlan {
   frames?: string[];
 }
 type NavigationHook = (url: string, signal: AbortSignal) => Promise<void>;
-type CloseMode = "ok" | "throw" | "ignore";
+type CloseMode = "ok" | "throw" | "ignore" | "stall";
 
 function normalizeUrl(url: string): string {
   try {
@@ -58,6 +58,7 @@ class FakePage implements NativePageHandle {
   closed = false;
   closeCalls = 0;
   closeMode: CloseMode = "ok";
+  finishStalledClose?: () => void;
   guard?: PreRequestGuard;
   popupListener?: PopupListener;
   #url: string;
@@ -84,6 +85,15 @@ class FakePage implements NativePageHandle {
     this.closeCalls += 1;
     if (this.closeMode === "throw") throw new Error("synthetic close failure with SECRET_DETAIL");
     if (this.closeMode === "ignore") return;
+    if (this.closeMode === "stall") {
+      await new Promise<void>((resolve) => {
+        this.finishStalledClose = () => {
+          this.closed = true;
+          resolve();
+        };
+      });
+      return;
+    }
     this.closed = true;
   }
 }
@@ -318,6 +328,20 @@ async function expectCode(promise: Promise<unknown>, code: NativeErrorCode): Pro
   assert.ok(caught instanceof NativeSessionError, `expected NativeSessionError(${code}), got ${String(caught)}`);
   assert.equal(caught.code, code);
   return caught;
+}
+
+async function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function readSession(driver: FakeDriver, policy: NormalizedNativePolicy): Promise<{ engine: NativeSessionEngine; session: NativeSession; page: FakePage }> {
@@ -1051,6 +1075,8 @@ class SessionSnapshotLocator implements SnapshotLocator {
 
 class SessionSnapshotPage extends FakePage implements SnapshotPage<SessionSnapshotLocator> {
   readonly rawRefs = new Set<string>(["e1", "e2"]);
+  readonly snapshotGates: Promise<void>[] = [];
+  onSnapshotStart?: () => void;
   clickCalls = 0;
   readonly clickedRefs: string[] = [];
   lastClickOptions: { timeout?: number; signal?: AbortSignal } | null = null;
@@ -1060,6 +1086,11 @@ class SessionSnapshotPage extends FakePage implements SnapshotPage<SessionSnapsh
   }
 
   async ariaSnapshotJSON(_options?: SnapshotAriaOptions): Promise<unknown> {
+    const gate = this.snapshotGates.shift();
+    if (gate) {
+      this.onSnapshotStart?.();
+      await gate;
+    }
     return [
       {
         role: "main",
@@ -1186,4 +1217,104 @@ test("session pause blocks automation/cleanup and handback revalidates origin be
   assert.equal(report.closed, 1);
   assert.equal(page.closeCalls, 1);
   engine.dispose();
+});
+
+
+test("stalled session cleanup respects cleanup deadline and late close never confirms", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver, { cleanupTimeoutMs: 40 });
+  const session = await engine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const tab = session.ownedTabs()[0];
+  const page = driver.pages[0];
+  assert.ok(tab);
+  assert.ok(page);
+  page.closeMode = "stall";
+  const report = await withDeadline(session.close(), 400, "session cleanup exceeded deadline");
+  assert.equal(report.cancelled, true);
+  assert.equal(report.closed, 0);
+  assert.equal(report.failed, 1);
+  assert.equal(report.unconfirmed, true);
+  assert.deepEqual(report.unclosedTabIds, [tab.id]);
+  assert.equal(session.state, "closed");
+  assert.equal(page.closeCalls, 1);
+
+  page.finishStalledClose?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+  const cached = await session.close();
+  assert.equal(cached.unconfirmed, true);
+  assert.equal(cached.closed, 0);
+  assert.equal(page.closeCalls, 1, "late close completion never permits cleanup replay");
+  engine.dispose();
+});
+
+test("stalled closeTab respects operation deadline and late close stays uncertain without replay", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver, { operationTimeoutMs: 40 });
+  const session = await engine.createSession({
+    policy: makePolicy({ capabilities: ["navigate", "close"] }),
+  });
+  const tab = session.ownedTabs()[0];
+  const page = driver.pages[0];
+  assert.ok(tab);
+  assert.ok(page);
+  page.closeMode = "stall";
+  await withDeadline(
+    expectCode(session.closeTab(tab.id), "outcome_unknown"),
+    400,
+    "closeTab exceeded operation deadline",
+  );
+  assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+  assert.equal(page.closeCalls, 1);
+
+  page.finishStalledClose?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+  await expectCode(session.closeTab(tab.id), "outcome_unknown");
+  assert.equal(page.closeCalls, 1, "late close completion never replays or confirms the close");
+  await session.close();
+  engine.dispose();
+});
+
+test("late snapshot capture after timeout or cancellation cannot mutate refs or allow unsafe followups", async () => {
+  for (const mode of ["timeout", "cancel"] as const) {
+    const driver = new SessionSnapshotDriver();
+    const engine = makeEngine(driver, { operationTimeoutMs: 40 });
+    const session = await engine.createSession({
+      policy: makePolicy({ capabilities: ["navigate", "snapshot", "click"] }),
+    });
+    const page = driver.snapshotPages[0];
+    const tab = session.ownedTabs()[0];
+    assert.ok(page);
+    assert.ok(tab);
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    page.snapshotGates.push(gate);
+    page.onSnapshotStart = signalStarted;
+    const controller = new AbortController();
+    const first = session.snapshot({
+      maxBytes: 16_384,
+      ...(mode === "cancel" ? { signal: controller.signal } : {}),
+    });
+    await started;
+    if (mode === "cancel") controller.abort();
+    await expectCode(first, mode === "cancel" ? "cancelled" : "timeout");
+    page.onSnapshotStart = undefined;
+    const fresh = await session.snapshot({ maxBytes: 16_384 });
+    const ref = snapshotRefFor(fresh.text, "One");
+    releaseGate();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await session.click({ ref });
+    assert.equal(page.clickCalls, 1);
+    await expectCode(session.click({ ref }), "stale_ref");
+    assert.equal(page.clickCalls, 1, `${mode}: late snapshot must not resurrect invalidated refs`);
+    await session.close();
+    engine.dispose();
+  }
 });

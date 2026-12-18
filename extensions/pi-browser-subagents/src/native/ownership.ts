@@ -118,6 +118,51 @@ function isSafeClosed(page: NativePageHandle): boolean | null {
   }
 }
 
+const CLOSE_ABORTED = Symbol("close_aborted");
+type CloseWaitResult = "closed" | "failed" | "aborted";
+
+/**
+ * Race one close call against the caller's abort signal. A close that resolves
+ * after the deadline is ignored so late completion cannot confirm success.
+ */
+async function closePageWithSignal(
+  page: NativePageHandle,
+  signal: AbortSignal | undefined,
+): Promise<CloseWaitResult> {
+  if (signal?.aborted) return "aborted";
+  let closePromise: Promise<void>;
+  try {
+    closePromise = Promise.resolve(page.close({ runBeforeUnload: false }));
+  } catch {
+    return "failed";
+  }
+  if (!signal) {
+    try {
+      await closePromise;
+      return "closed";
+    } catch {
+      return "failed";
+    }
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<typeof CLOSE_ABORTED>((resolve) => {
+    if (signal.aborted) {
+      resolve(CLOSE_ABORTED);
+      return;
+    }
+    onAbort = () => resolve(CLOSE_ABORTED);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([closePromise, abortPromise]);
+    return result === CLOSE_ABORTED ? "aborted" : "closed";
+  } catch {
+    return signal.aborted ? "aborted" : "failed";
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export class OwnershipRegistry {
   readonly #verifyPage: (page: NativePageHandle, identity: string) => boolean;
   readonly #idFactory: () => string;
@@ -352,7 +397,11 @@ export class OwnershipRegistry {
   }
 
   /** Close one verified owned page. Never touches unowned or unverified pages. */
-  async closeVerifiedTab(tabId: string, sessionId: string): Promise<OwnershipResult<CloseTabOutcome>> {
+  async closeVerifiedTab(
+    tabId: string,
+    sessionId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<OwnershipResult<CloseTabOutcome>> {
     const record = this.#ownRecord(tabId, sessionId);
     if (!record) return failure("ownership_lost", "Tab is not owned by this session");
     if (record.state === "closed") {
@@ -380,9 +429,11 @@ export class OwnershipRegistry {
       record.state = "closed";
       return { ok: true, tab: { tab: infoOf(record), status: "already_closed" } };
     }
-    try {
-      await record.page.close({ runBeforeUnload: false });
-    } catch {
+    if (options.signal?.aborted) {
+      return failure("cancelled", "Tab close was cancelled before dispatch");
+    }
+    const closeResult = await closePageWithSignal(record.page, options.signal);
+    if (closeResult !== "closed") {
       record.state = "uncertain";
       return failure("outcome_unknown", "Tab close outcome is uncertain");
     }
@@ -408,6 +459,12 @@ export class OwnershipRegistry {
     let lost = 0;
     const unclosedTabIds: string[] = [];
     let cancelled = false;
+    const addRemainingUnclosed = (startIndex: number): void => {
+      for (const restId of targets.slice(startIndex)) {
+        const rest = this.#tabs.get(restId);
+        if (rest && rest.state !== "closed") unclosedTabIds.push(rest.id);
+      }
+    };
 
     for (let index = 0; index < targets.length; index += 1) {
       const id = targets[index];
@@ -416,10 +473,7 @@ export class OwnershipRegistry {
       if (!record || record.state === "closed") continue;
       if (options.signal?.aborted) {
         cancelled = true;
-        for (const restId of targets.slice(index)) {
-          const rest = this.#tabs.get(restId);
-          if (rest && rest.state !== "closed") unclosedTabIds.push(rest.id);
-        }
+        addRemainingUnclosed(index);
         break;
       }
       if (record.state === "lost") {
@@ -451,13 +505,27 @@ export class OwnershipRegistry {
         alreadyClosed += 1;
         continue;
       }
-      let closeOk = false;
-      try {
-        await record.page.close({ runBeforeUnload: false });
-        closeOk = isSafeClosed(record.page) === true;
-      } catch {
-        closeOk = false;
+      if (options.signal?.aborted) {
+        cancelled = true;
+        addRemainingUnclosed(index);
+        break;
       }
+      const closeResult = await closePageWithSignal(record.page, options.signal);
+      if (closeResult === "aborted") {
+        record.state = "uncertain";
+        failed += 1;
+        unclosedTabIds.push(record.id);
+        cancelled = true;
+        addRemainingUnclosed(index + 1);
+        break;
+      }
+      if (closeResult !== "closed") {
+        record.state = "uncertain";
+        failed += 1;
+        unclosedTabIds.push(record.id);
+        continue;
+      }
+      const closeOk = isSafeClosed(record.page) === true;
       if (!closeOk) {
         record.state = "uncertain";
         failed += 1;

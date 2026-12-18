@@ -16,6 +16,7 @@ import {
   type CloseTabOutcome,
   type NativePageHandle,
   type OwnedTabInfo,
+  type OwnershipResult,
 } from "./ownership.ts";
 import {
   boundOutput,
@@ -36,6 +37,7 @@ import {
 } from "./policy.ts";
 import {
   SnapshotManager,
+  type SnapshotAriaOptions,
   type SnapshotLocator,
   type SnapshotPage,
   type SnapshotResult,
@@ -466,6 +468,7 @@ class NativeSessionImpl implements NativeSession {
   readonly #policy: NormalizedNativePolicy;
   readonly #snapshots: SnapshotManager;
   readonly #freshSnapshotTabs = new Set<string>();
+  readonly #snapshotSources = new WeakMap<object, SnapshotPage>();
   #tail = Promise.resolve();
   readonly #instruments = new Map<string, Array<() => void>>();
   #state: SessionState = "connecting";
@@ -651,12 +654,53 @@ class NativeSessionImpl implements NativeSession {
     }
   }
 
+  #snapshotSourceForHandback(page: NativePageHandle): SnapshotPage | null {
+    const driver = this.#context.driver;
+    if (typeof driver.getSnapshotSource === "function") {
+      let source: unknown;
+      try {
+        source = driver.getSnapshotSource(page);
+      } catch {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      if (source === null) return null;
+      if (!isSnapshotSource(source)) {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      return source;
+    }
+    return isSnapshotSource(page) ? page : null;
+  }
+
+  #wrapSnapshotSource(source: SnapshotPage): SnapshotPage {
+    const key = source as unknown as object;
+    const existing = this.#snapshotSources.get(key);
+    if (existing) return existing;
+    const wrapped = new Proxy(key, {
+      get(target, property) {
+        if (property === "ariaSnapshotJSON") {
+          return async (options?: SnapshotAriaOptions): Promise<unknown> => {
+            const raw = await (target as unknown as SnapshotPage).ariaSnapshotJSON(options);
+            if (options?.signal?.aborted) {
+              throw new NativeSessionError("cancelled", "Snapshot operation was cancelled");
+            }
+            return raw;
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as unknown as SnapshotPage;
+    this.#snapshotSources.set(key, wrapped);
+    return wrapped;
+  }
+
   #getSnapshotSource(page: NativePageHandle): SnapshotPage {
     const source = this.#optionalSnapshotSource(page);
     if (!source) {
       throw new NativeSessionError("unsupported_enforcement", "Snapshot page source is unavailable");
     }
-    return source;
+    return this.#wrapSnapshotSource(source);
   }
 
   #resolveTarget(tabId?: string): {
@@ -693,11 +737,14 @@ class NativeSessionImpl implements NativeSession {
   }
 
   #validateFramesAfterHandback(source: SnapshotPage): void {
-    const maybe = source as unknown as { frames?: () => unknown };
-    if (typeof maybe.frames !== "function") return;
+    const maybe = source as unknown as { frames?: unknown };
+    if (maybe.frames === undefined) return;
+    if (typeof maybe.frames !== "function") {
+      throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+    }
     let frames: unknown;
     try {
-      frames = maybe.frames();
+      frames = (maybe.frames as () => unknown).call(source);
     } catch {
       throw new NativeSessionError("unexpected_error", "Page state could not be verified");
     }
@@ -708,32 +755,35 @@ class NativeSessionImpl implements NativeSession {
       if (!isRecord(frame)) {
         throw new NativeSessionError("unexpected_error", "Page state could not be verified");
       }
-      const detached =
-        typeof frame.isDetached === "function"
-          ? (() => {
-              try {
-                return frame.isDetached() === true;
-              } catch {
-                return true;
-              }
-            })()
-          : false;
-      if (detached) continue;
-      if (typeof frame.parentFrame === "function") {
-        let parent: unknown;
-        try {
-          parent = frame.parentFrame();
-        } catch {
-          throw new NativeSessionError("unexpected_error", "Page state could not be verified");
-        }
-        if (parent === null) continue;
+      const isDetached = frame.isDetached;
+      if (typeof isDetached !== "function") {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
       }
-      if (typeof frame.url !== "function") {
+      let detached: boolean;
+      try {
+        detached = (isDetached as () => unknown).call(frame) === true;
+      } catch {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      if (detached) continue;
+      const parentFrame = frame.parentFrame;
+      if (typeof parentFrame !== "function") {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      let parent: unknown;
+      try {
+        parent = (parentFrame as () => unknown).call(frame);
+      } catch {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      if (parent === null) continue;
+      const url = frame.url;
+      if (typeof url !== "function") {
         throw new NativeSessionError("unexpected_error", "Page state could not be verified");
       }
       let frameUrl: unknown;
       try {
-        frameUrl = frame.url();
+        frameUrl = (url as () => unknown).call(frame);
       } catch {
         throw new NativeSessionError("unexpected_error", "Page state could not be verified");
       }
@@ -1067,11 +1117,34 @@ class NativeSessionImpl implements NativeSession {
     return this.#serialize("close_tab", tabId, signal, async () => {
       this.#assertActive();
       this.#requireCapability("close");
-      const closed = await this.#context.ownership.closeVerifiedTab(tabId, this.id);
+      if (signal?.aborted) {
+        throw new NativeSessionError("cancelled", "Operation cancelled before dispatch");
+      }
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, this.#context.operationTimeoutMs);
+      timer.unref?.();
+      const onAbort = (): void => controller.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      let closed: OwnershipResult<CloseTabOutcome>;
+      try {
+        closed = await this.#context.ownership.closeVerifiedTab(tabId, this.id, {
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      }
       if (!closed.ok) {
         if (closed.code === "outcome_unknown") {
           this.#snapshots.invalidate("closed", tabId);
           this.#freshSnapshotTabs.delete(tabId);
+        }
+        if (closed.code === "cancelled") {
+          throw new NativeSessionError(timedOut ? "timeout" : "cancelled", "Operation was cancelled");
         }
         throw new NativeSessionError(closed.code, closed.message);
       }
@@ -1513,6 +1586,10 @@ class NativeSessionImpl implements NativeSession {
           throw new NativeSessionError("policy_denied", "Image exceeds output budget");
         }
         const base64 = Buffer.from(buffer).toString("base64");
+        const encodedBytes = Buffer.byteLength(base64, "utf8");
+        if (encodedBytes > this.#policy.maxOutputBytes) {
+          throw new NativeSessionError("policy_denied", "Image exceeds output budget");
+        }
         return {
           tabId: target.tabId,
           generation: target.info.generation,
@@ -1522,7 +1599,11 @@ class NativeSessionImpl implements NativeSession {
           ...(resolvedRef === undefined ? {} : { ref: resolvedRef }),
         };
       });
-      return { value: outcome, outputBytes: outcome.bytes, truncated: false };
+      return {
+        value: outcome,
+        outputBytes: Buffer.byteLength(outcome.base64, "utf8"),
+        truncated: false,
+      };
     });
   }
 
@@ -1564,7 +1645,7 @@ class NativeSessionImpl implements NativeSession {
           if (!decision.allowed) {
             throw new NativeSessionError("policy_denied", "Page origin is not permitted by policy after handback");
           }
-          const source = this.#optionalSnapshotSource(verified.tab.page);
+          const source = this.#snapshotSourceForHandback(verified.tab.page);
           if (source) this.#validateFramesAfterHandback(source);
         }
         this.#snapshots.invalidate("handback");

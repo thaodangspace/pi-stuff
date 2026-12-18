@@ -10,13 +10,14 @@ import {
 } from "../src/native/ownership.ts";
 import { normalizeNativePolicy, type NormalizedNativePolicy } from "../src/native/policy.ts";
 
-type CloseMode = "ok" | "throw" | "ignore";
+type CloseMode = "ok" | "throw" | "ignore" | "stall";
 
 class FakePage implements NativePageHandle {
   closed = false;
   closeCalls = 0;
   closeMode: CloseMode = "ok";
   onClose?: () => void;
+  finishStalledClose?: () => void;
   readonly #url: string;
 
   constructor(url: string, closed = false) {
@@ -37,6 +38,15 @@ class FakePage implements NativePageHandle {
     this.onClose?.();
     if (this.closeMode === "throw") throw new Error("synthetic close failure with sensitive detail");
     if (this.closeMode === "ignore") return;
+    if (this.closeMode === "stall") {
+      await new Promise<void>((resolve) => {
+        this.finishStalledClose = () => {
+          this.closed = true;
+          resolve();
+        };
+      });
+      return;
+    }
     this.closed = true;
   }
 }
@@ -372,6 +382,46 @@ test("cancelled cleanup stops before remaining tabs and reports them unclosed", 
   assert.equal(first.page.closeCalls, 1);
   assert.equal(second.page.closeCalls, 0);
   assert.equal(second.page.closed, false);
+});
+
+test("stalled cleanup respects bounded abort deadline and late close completion never confirms success", async () => {
+  const fixture = new RegistryFixture();
+  const first = fixture.fresh("sess_a", "id_stall");
+  const second = fixture.fresh("sess_a", "id_after");
+  first.page.closeMode = "stall";
+  const controller = new AbortController();
+  const abortTimer = setTimeout(() => controller.abort(), 20);
+  let guardTimer: ReturnType<typeof setTimeout> | undefined;
+  let report: CleanupReport;
+  try {
+    report = await Promise.race([
+      fixture.registry.cleanupSession("sess_a", { signal: controller.signal }),
+      new Promise<never>((_resolve, reject) => {
+        guardTimer = setTimeout(() => reject(new Error("cleanup exceeded deadline")), 300);
+      }),
+    ]);
+  } finally {
+    clearTimeout(abortTimer);
+    if (guardTimer !== undefined) clearTimeout(guardTimer);
+  }
+  assert.equal(report.cancelled, true);
+  assert.equal(report.closed, 0);
+  assert.equal(report.failed, 1);
+  assert.equal(report.lost, 0);
+  assert.equal(report.unconfirmed, true);
+  assert.deepEqual(report.unclosedTabIds, [first.tab.id, second.tab.id]);
+  assert.equal(first.page.closeCalls, 1);
+  assert.equal(second.page.closeCalls, 0);
+  const mid = fixture.registry.getTab(first.tab.id, "sess_a");
+  assert.equal(mid.ok, true);
+  if (mid.ok) assert.equal(mid.tab.state, "uncertain");
+
+  first.page.finishStalledClose?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const after = fixture.registry.getTab(first.tab.id, "sess_a");
+  assert.equal(after.ok, true);
+  if (after.ok) assert.equal(after.tab.state, "uncertain");
+  assert.equal(first.page.closed, true);
 });
 
 test("generation bumps only on verified owned tabs and uncertain tabs cannot be used", async () => {
