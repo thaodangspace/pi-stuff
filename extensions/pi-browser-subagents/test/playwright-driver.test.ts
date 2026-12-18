@@ -35,6 +35,7 @@ import {
   NativeSessionError,
   type DriverFaultKind,
   type DriverOperationResult,
+  type NativeAuditRecord,
   type NativeSession,
   type SessionDriver,
 } from "../src/native/session.ts";
@@ -617,6 +618,63 @@ type ActionSnapshotNode = {
   children?: ActionSnapshotNode[];
 };
 
+type ActionLocatorOptions = {
+  type?: "png";
+  timeout?: number;
+  signal?: AbortSignal;
+  fullPage?: boolean;
+};
+
+class ActionLocator {
+  readonly page: ActionPage;
+  readonly rawRef: string;
+
+  constructor(page: ActionPage, rawRef: string) {
+    this.page = page;
+    this.rawRef = rawRef;
+  }
+
+  async ariaSnapshotJSON(_options?: unknown): Promise<unknown> {
+    return structuredClone(this.page.snapshotTree);
+  }
+
+  async count(): Promise<number> {
+    this.page.locatorCountCalls += 1;
+    this.page.locatorCountHook?.(this.page, this.rawRef);
+    return this.page.locatorCounts.get(this.rawRef) ?? 1;
+  }
+
+  async click(options: ActionLocatorOptions = {}): Promise<void> {
+    this.page.clickCalls += 1;
+    this.page.clicks.push({ rawRef: this.rawRef, options });
+    if (this.page.actionFailure) throw new Error(this.page.actionFailure);
+    this.page.actionHook?.(this.page, "click", this.rawRef);
+  }
+
+  async fill(value: string, options: ActionLocatorOptions = {}): Promise<void> {
+    this.page.fillCalls += 1;
+    this.page.fills.push({ rawRef: this.rawRef, value, options });
+    if (this.page.actionFailure) throw new Error(this.page.actionFailure);
+    this.page.actionHook?.(this.page, "fill", this.rawRef);
+  }
+
+  async selectOption(values: string[], options: ActionLocatorOptions = {}): Promise<unknown> {
+    this.page.selectCalls += 1;
+    this.page.selects.push({ rawRef: this.rawRef, values: [...values], options });
+    if (this.page.actionFailure) throw new Error(this.page.actionFailure);
+    this.page.actionHook?.(this.page, "select", this.rawRef);
+    return [...values];
+  }
+
+  async screenshot(options: ActionLocatorOptions = {}): Promise<unknown> {
+    this.page.locatorScreenshotCalls += 1;
+    this.page.locatorScreenshots.push({ rawRef: this.rawRef, options });
+    this.page.screenshotHook?.(this.page);
+    if (this.page.screenshotFailure) throw new Error(this.page.screenshotFailure);
+    return Buffer.from(this.page.screenshotData);
+  }
+}
+
 class ActionPage {
   urlValue: string;
   closed = false;
@@ -631,11 +689,33 @@ class ActionPage {
     options: { signal?: AbortSignal; timeout?: number },
     page: ActionPage,
   ) => Promise<void> | void;
+  locatorCountHook?: (page: ActionPage, rawRef: string) => void;
+  actionHook?: (
+    page: ActionPage,
+    action: "click" | "fill" | "select",
+    rawRef: string,
+  ) => void;
+  screenshotHook?: (page: ActionPage) => void;
+  actionFailure?: string;
+  screenshotFailure?: string;
+  screenshotData: Buffer = Buffer.from("PNGDATA");
+  locatorCounts = new Map<string, number>();
   readonly gotoOptions: Array<{ signal?: AbortSignal; timeout?: number }> = [];
   readonly listeners = new Map<string, Set<(payload: unknown) => void>>();
+  readonly clicks: Array<{ rawRef: string; options: ActionLocatorOptions }> = [];
+  readonly fills: Array<{ rawRef: string; value: string; options: ActionLocatorOptions }> = [];
+  readonly selects: Array<{ rawRef: string; values: string[]; options: ActionLocatorOptions }> = [];
+  readonly locatorScreenshots: Array<{ rawRef: string; options: ActionLocatorOptions }> = [];
+  readonly pageScreenshots: ActionLocatorOptions[] = [];
   gotoCalls = 0;
   ariaCalls = 0;
   getByRefCalls = 0;
+  locatorCountCalls = 0;
+  clickCalls = 0;
+  fillCalls = 0;
+  selectCalls = 0;
+  locatorScreenshotCalls = 0;
+  pageScreenshotCalls = 0;
   closeCalls = 0;
   onCalls = 0;
   offCalls = 0;
@@ -686,15 +766,17 @@ class ActionPage {
     return structuredClone(this.snapshotTree);
   }
 
-  getByRef(_ref: string): {
-    ariaSnapshotJSON(options?: unknown): Promise<unknown>;
-    count(): Promise<number>;
-  } {
+  getByRef(ref: string): ActionLocator {
     this.getByRefCalls += 1;
-    return {
-      ariaSnapshotJSON: async () => structuredClone(this.snapshotTree),
-      count: async () => 1,
-    };
+    return new ActionLocator(this, ref);
+  }
+
+  async screenshot(options: ActionLocatorOptions = {}): Promise<unknown> {
+    this.pageScreenshotCalls += 1;
+    this.pageScreenshots.push(options);
+    this.screenshotHook?.(this);
+    if (this.screenshotFailure) throw new Error(this.screenshotFailure);
+    return Buffer.from(this.screenshotData);
   }
 
   async close(_options?: { runBeforeUnload?: boolean }): Promise<void> {
@@ -885,7 +967,15 @@ function snapshotRef(text: string, name: string): string | null {
 
 test("strict policies stay refused and action/content preflight exposes honest defaults", async () => {
   assert.equal(PLAYWRIGHT_DRIVER_API_PIN, "1.66.0-alpha-2026-11-18");
-  assert.deepEqual([...PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES], ["navigate", "frames", "snapshot"]);
+  assert.deepEqual([...PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES], [
+    "navigate",
+    "frames",
+    "snapshot",
+    "click",
+    "type",
+    "select",
+    "screenshot",
+  ]);
   assert.equal(Object.isFrozen(PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES), true);
   assert.equal(PLAYWRIGHT_ACTION_CONTENT_DEFAULTS.navigationTimeoutMs, 15_000);
   assert.equal(Object.isFrozen(PLAYWRIGHT_ACTION_CONTENT_DEFAULTS), true);
@@ -978,17 +1068,28 @@ test("strict policies stay refused and action/content preflight exposes honest d
   assert.equal(ready.message.includes("fixture.invalid"), false);
 
   for (const capability of [
-    "history",
-    "popups",
+    "navigate",
+    "frames",
+    "snapshot",
     "click",
     "type",
     "select",
+    "screenshot",
+  ]) {
+    const positivePolicy = actionPolicyInput({ capabilities: [capability] });
+    const positive = preflightPlaywrightDriver(positivePolicy);
+    assert.equal(positive.ok, true, `${capability} must preflight in action/content mode`);
+    if (positive.ok) assert.equal(positive.policy.enforcementMode, "action-content");
+  }
+
+  for (const capability of [
+    "history",
+    "popups",
     "press",
     "scroll",
     "wait",
     "tabs",
     "close",
-    "screenshot",
   ]) {
     const rawPolicy = actionPolicyInput({ capabilities: ["navigate", "snapshot", capability] });
     const refused = preflightPlaywrightDriver(rawPolicy);
@@ -1031,7 +1132,15 @@ test("action/content Playwright driver works end-to-end through the engine on a 
   });
   assert.ok(driver instanceof PlaywrightSessionDriver);
   assert.equal(driver.enforcementMode, "action-content");
-  assert.deepEqual([...driver.actionContentCapabilities], ["navigate", "frames", "snapshot"]);
+  assert.deepEqual([...driver.actionContentCapabilities], [
+    "navigate",
+    "frames",
+    "snapshot",
+    "click",
+    "type",
+    "select",
+    "screenshot",
+  ]);
   for (const key of ALL_ENFORCEMENT_KEYS) {
     assert.equal(driver.enforcement[key], false, `pre-request ${key} must stay false`);
   }
@@ -1555,4 +1664,640 @@ test("action/content navigation failures are uncertain and never replayed", asyn
   driver.dispose();
   assert.equal(browser.closeCalls, 0);
   assert.equal(context.closeCalls, 0);
+});
+
+const ALL_ACTION_CONTENT_CAPABILITIES = [
+  "navigate",
+  "frames",
+  "snapshot",
+  "click",
+  "type",
+  "select",
+  "screenshot",
+] as const;
+
+function actionRefFor(
+  text: string,
+  role: string,
+  name: string,
+  occurrence = 0,
+): string {
+  const lines = text.split("\n").filter((line) => line.includes(`${role} "${name}"`));
+  const line = lines[occurrence];
+  assert.ok(line, `expected ${role} "${name}" at ${occurrence}`);
+  const ref = /\[ref=(r[0-9]+)\]/.exec(line)?.[1];
+  assert.ok(ref, `expected ref on line: ${line}`);
+  return ref;
+}
+
+async function openActionHarness(
+  policyInput: unknown = actionPolicyInput({ capabilities: [...ALL_ACTION_CONTENT_CAPABILITIES] }),
+  onAudit?: (record: NativeAuditRecord) => void,
+): Promise<{
+  browser: ActionBrowser;
+  context: ActionContext;
+  driver: PlaywrightSessionDriver;
+  engine: NativeSessionEngine;
+  session: NativeSession;
+  page: ActionPage;
+}> {
+  const browser = new ActionBrowser();
+  const context = new ActionContext();
+  const driver = await openPlaywrightDriverSession({
+    policy: policyInput,
+    connection: makeActionHost(browser, async () => undefined),
+    context: context as unknown as BrowserContext,
+  });
+  const engine = new NativeSessionEngine({
+    driver,
+    ...(onAudit ? { onAudit } : {}),
+  });
+  const session = await engine.createSession({ policy: policyInput });
+  const page = context.created[0];
+  assert.ok(page);
+  return { browser, context, driver, engine, session, page };
+}
+
+test("action/content driver supports individually granted ref actions and explicit bounded screenshots through the engine", async () => {
+  const { browser, context, driver, engine, session, page } = await openActionHarness();
+  try {
+    const tab = session.ownedTabs()[0];
+    assert.ok(tab);
+    const nav = await session.navigate(tab.id, "https://www.fixture.invalid/form");
+    page.snapshotTree = [
+      {
+        role: "main",
+        children: [
+          { role: "button", name: "Duplicate", ref: "e1" },
+          { role: "button", name: "Duplicate", ref: "e2" },
+          { role: "textbox", name: "Email", ref: "e3" },
+          { role: "combobox", name: "Country", ref: "e4" },
+        ],
+      },
+    ];
+    const first = await session.snapshot({ maxBytes: 16_384 });
+    const duplicate1 = actionRefFor(first.text, "button", "Duplicate", 0);
+    const duplicate2 = actionRefFor(first.text, "button", "Duplicate", 1);
+    const emailRef = actionRefFor(first.text, "textbox", "Email");
+    const countryRef = actionRefFor(first.text, "combobox", "Country");
+    assert.notEqual(duplicate1, duplicate2);
+
+    const clicked = await session.click({ tabId: tab.id, ref: duplicate1, timeoutMs: 1234 });
+    assert.equal(clicked.generation, nav.generation);
+    assert.equal(page.clickCalls, 1);
+    assert.equal(page.clicks[0]?.rawRef, "e1");
+    assert.equal(page.clicks[0]?.options.timeout, 1234);
+    assert.ok(page.clicks[0]?.options.signal instanceof AbortSignal);
+    assert.equal(page.fillCalls, 0);
+    assert.equal(page.selectCalls, 0);
+    await expectSessionCode(
+      session.click({ tabId: tab.id, ref: duplicate2 }),
+      "stale_ref",
+    );
+    assert.equal(page.clickCalls, 1, "mutation invalidated sibling refs");
+
+    const second = await session.snapshot({ maxBytes: 16_384 });
+    const emailRef2 = actionRefFor(second.text, "textbox", "Email");
+    assert.notEqual(emailRef, emailRef2);
+    const typed = await session.type({
+      tabId: tab.id,
+      ref: emailRef2,
+      text: "SECRET_TYPED_VALUE",
+      timeoutMs: 250,
+    });
+    assert.equal(page.fillCalls, 1);
+    assert.equal(page.fills[0]?.rawRef, "e3");
+    assert.equal(page.fills[0]?.value, "SECRET_TYPED_VALUE");
+    assert.equal(page.fills[0]?.options.timeout, 250);
+    assert.equal(page.fills[0]?.options.type, undefined, "fill never submits or presses keys");
+    assert.equal(JSON.stringify(typed).includes("SECRET"), false, "typed value is never echoed");
+
+    const third = await session.snapshot({ maxBytes: 16_384 });
+    const countryRef3 = actionRefFor(third.text, "combobox", "Country");
+    assert.notEqual(countryRef, countryRef3);
+    const selected = await session.select({
+      tabId: tab.id,
+      ref: countryRef3,
+      values: ["ca", "SECRET_OPTION"],
+    });
+    assert.equal(page.selectCalls, 1);
+    assert.equal(page.selects[0]?.rawRef, "e4");
+    assert.deepEqual(page.selects[0]?.values, ["ca", "SECRET_OPTION"]);
+    assert.equal(page.selects[0]?.options.timeout, 5_000);
+    assert.equal(JSON.stringify(selected).includes("SECRET"), false, "selected values are never echoed");
+
+    const fourth = await session.snapshot({ maxBytes: 16_384 });
+    const duplicate4 = actionRefFor(fourth.text, "button", "Duplicate", 0);
+    const pageShot = await session.screenshot({
+      tabId: tab.id,
+      timeoutMs: 300,
+      fullPage: true,
+    });
+    assert.equal(page.pageScreenshotCalls, 1);
+    assert.equal(page.pageScreenshots[0]?.type, "png");
+    assert.equal(page.pageScreenshots[0]?.timeout, 300);
+    assert.equal(page.pageScreenshots[0]?.fullPage, true);
+    assert.equal(
+      (page.pageScreenshots[0] as Record<string, unknown> | undefined)?.path,
+      undefined,
+      "screenshots never save files",
+    );
+    assert.equal(pageShot.bytes, Buffer.byteLength("PNGDATA"));
+    assert.equal(pageShot.base64, Buffer.from("PNGDATA").toString("base64"));
+
+    const refShot = await session.screenshot({ tabId: tab.id, ref: duplicate4, timeoutMs: 200 });
+    assert.equal(page.locatorScreenshotCalls, 1);
+    assert.equal(page.locatorScreenshots[0]?.rawRef, "e1");
+    assert.equal(page.locatorScreenshots[0]?.options.type, "png");
+    assert.equal(page.locatorScreenshots[0]?.options.timeout, 200);
+    assert.equal(refShot.ref, duplicate4);
+
+    const report = await session.close();
+    assert.equal(report.closed, 1);
+    assert.equal(page.closeCalls, 1);
+    assert.equal(page.routeCalls, 0);
+    assert.equal(context.routeCalls, 0);
+    assert.equal(context.onCalls, 0);
+    assert.equal(context.offCalls, 0);
+    assert.equal(context.pagesCalls, 0);
+    assert.equal(context.closeCalls, 0);
+    assert.equal(context.newContextCalls, 0);
+    assert.equal(context.peerPage.closeCalls, 0);
+    assert.equal(context.peerPage.onCalls, 0);
+    assert.equal(browser.closeCalls, 0);
+    assert.equal(browser.newContextCalls, 0);
+    assert.equal(browser.newPageCalls, 0);
+    assert.equal(browser.contextsCalls, 0);
+    assert.equal(page.onCalls, 1, "only the per-page popup refusal listener is installed");
+  } finally {
+    engine.dispose();
+    driver.dispose();
+  }
+});
+
+test("action/content denies ungranted ref actions and screenshots without page access or implicit grants", async () => {
+  const policyInput = actionPolicyInput({
+    capabilities: ["navigate", "frames", "snapshot"],
+  });
+  const { driver, engine, session, page } = await openActionHarness(policyInput);
+  try {
+    const tab = session.ownedTabs()[0];
+    assert.ok(tab);
+    await session.navigate(tab.id, "https://www.fixture.invalid/form");
+    const snapshot = await session.snapshot({ maxBytes: 16_384 });
+    const ref = actionRefFor(snapshot.text, "button", "Allowed Action");
+    const beforeAria = page.ariaCalls;
+    const beforeGetByRef = page.getByRefCalls;
+    for (const operation of [
+      () => session.click({ tabId: tab.id, ref }),
+      () => session.type({ tabId: tab.id, ref, text: "SECRET_UNGANTED" }),
+      () => session.select({ tabId: tab.id, ref, values: ["SECRET_UNGANTED"] }),
+      () => session.screenshot({ tabId: tab.id }),
+      () => session.screenshot({ tabId: tab.id, ref }),
+    ]) {
+      const error = await expectSessionCode(operation(), "policy_denied");
+      assert.equal(error.message.includes("SECRET"), false);
+      assert.equal(error.message.includes("fixture.invalid"), false);
+    }
+    assert.equal(page.clickCalls, 0);
+    assert.equal(page.fillCalls, 0);
+    assert.equal(page.selectCalls, 0);
+    assert.equal(page.pageScreenshotCalls, 0);
+    assert.equal(page.locatorScreenshotCalls, 0);
+    assert.equal(page.ariaCalls, beforeAria);
+    assert.equal(page.getByRefCalls, beforeGetByRef);
+    assert.equal(page.routeCalls, 0);
+    assert.equal(page.onCalls, 1);
+    await session.close();
+  } finally {
+    engine.dispose();
+    driver.dispose();
+  }
+});
+
+test("action/content ref actions reject denied or racing page/frame changes and stale/duplicate refs", async () => {
+  const { driver, engine, session, page } = await openActionHarness();
+  try {
+    const tab = session.ownedTabs()[0];
+    assert.ok(tab);
+    const url = "https://www.fixture.invalid/form";
+    await session.navigate(tab.id, url);
+    page.snapshotTree = [
+      {
+        role: "main",
+        children: [
+          { role: "button", name: "Go", ref: "e1" },
+          { role: "textbox", name: "Note", ref: "e2" },
+          { role: "combobox", name: "Choice", ref: "e3" },
+        ],
+      },
+    ];
+
+    // Denied actual page origin after snapshot is rejected before dispatch.
+    const snap1 = await session.snapshot({ maxBytes: 16_384 });
+    const ref1 = actionRefFor(snap1.text, "button", "Go");
+    page.setUrl("https://denied.invalid/race?secret=SECRET_PAGE");
+    const pageDenied = await expectSessionCode(
+      session.click({ tabId: tab.id, ref: ref1 }),
+      "policy_denied",
+    );
+    assert.equal(pageDenied.message.includes("SECRET"), false);
+    assert.equal(pageDenied.message.includes("denied.invalid"), false);
+    assert.equal(page.clickCalls, 0, "denied page never dispatches an action");
+
+    // Changed allowed page origin since snapshot is a stale ref/race.
+    page.setUrl(url);
+    const snap2 = await session.snapshot({ maxBytes: 16_384 });
+    const ref2 = actionRefFor(snap2.text, "textbox", "Note");
+    page.setUrl("https://other.fixture.invalid/moved");
+    const pageMoved = await expectSessionCode(
+      session.type({ tabId: tab.id, ref: ref2, text: "SECRET_TEXT" }),
+      "stale_ref",
+    );
+    assert.equal(pageMoved.message.includes("SECRET"), false);
+    assert.equal(pageMoved.message.includes("fixture.invalid"), false);
+    assert.equal(page.fillCalls, 0, "changed page never dispatches fill");
+    page.setUrl(url);
+
+    // Denied frame before dispatch is rejected before select.
+    const snap3 = await session.snapshot({ maxBytes: 16_384 });
+    const ref3 = actionRefFor(snap3.text, "combobox", "Choice");
+    page.setChildFrameUrls(["https://denied.invalid/frame?secret=SECRET_FRAME"]);
+    const frameDenied = await expectSessionCode(
+      session.select({ tabId: tab.id, ref: ref3, values: ["SECRET_OPTION"] }),
+      "policy_denied",
+    );
+    assert.equal(frameDenied.message.includes("SECRET"), false);
+    assert.equal(frameDenied.message.includes("denied.invalid"), false);
+    assert.equal(page.selectCalls, 0, "denied frame never dispatches select");
+    page.setChildFrameUrls([]);
+
+    // Race during ref resolution: frame changes to denied before dispatch.
+    const snap4 = await session.snapshot({ maxBytes: 16_384 });
+    const ref4 = actionRefFor(snap4.text, "button", "Go");
+    page.locatorCountHook = (target) => {
+      target.setChildFrameUrls(["https://denied.invalid/frame?secret=SECRET_RACE_FRAME"]);
+    };
+    const resolveRace = await expectSessionCode(
+      session.click({ tabId: tab.id, ref: ref4 }),
+      "policy_denied",
+    );
+    assert.equal(resolveRace.message.includes("SECRET"), false);
+    assert.equal(page.clickCalls, 0, "pre-dispatch race is rejected before click");
+    page.locatorCountHook = undefined;
+    page.setChildFrameUrls([]);
+
+    // Allowed frame change since snapshot is stale; no dispatch.
+    page.setChildFrameUrls(["https://sub.fixture.invalid/frame-a"]);
+    const snap5 = await session.snapshot({ maxBytes: 16_384 });
+    const ref5 = actionRefFor(snap5.text, "button", "Go");
+    page.setChildFrameUrls(["https://sub.fixture.invalid/frame-b"]);
+    const frameMoved = await expectSessionCode(
+      session.click({ tabId: tab.id, ref: ref5 }),
+      "stale_ref",
+    );
+    assert.equal(frameMoved.message.includes("fixture.invalid"), false);
+    assert.equal(page.clickCalls, 0, "changed frame since snapshot never dispatches");
+    page.setChildFrameUrls([]);
+
+    // Duplicate ref target (count !== 1) is stale, never guessed.
+    const snap6 = await session.snapshot({ maxBytes: 16_384 });
+    const ref6 = actionRefFor(snap6.text, "button", "Go");
+    page.locatorCounts.set("e1", 2);
+    const duplicate = await expectSessionCode(
+      session.click({ tabId: tab.id, ref: ref6 }),
+      "stale_ref",
+    );
+    assert.equal(duplicate.message.includes("e1"), false);
+    assert.equal(page.clickCalls, 0, "duplicate target never dispatches a click");
+    page.locatorCounts.delete("e1");
+
+    // Race during click: page navigates to a denied origin before output.
+    const snap7 = await session.snapshot({ maxBytes: 16_384 });
+    const ref7 = actionRefFor(snap7.text, "button", "Go");
+    page.actionHook = (target, action) => {
+      if (action === "click") {
+        target.setUrl("https://denied.invalid/landed?secret=SECRET_LANDED");
+      }
+    };
+    const actionRace = await expectSessionCode(
+      session.click({ tabId: tab.id, ref: ref7 }),
+      "policy_denied",
+    );
+    assert.equal(actionRace.message.includes("SECRET"), false);
+    assert.equal(actionRace.message.includes("denied.invalid"), false);
+    assert.equal(page.clickCalls, 1);
+    assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+    await expectSessionCode(
+      session.click({ tabId: tab.id, ref: ref7 }),
+      "outcome_unknown",
+    );
+    assert.equal(page.clickCalls, 1, "uncertain action is never replayed");
+    const report = await session.close();
+    assert.equal(report.closed, 1);
+    assert.equal(page.closeCalls, 1);
+    assert.equal(page.routeCalls, 0);
+    assert.equal(page.onCalls, 1);
+  } finally {
+    engine.dispose();
+    driver.dispose();
+  }
+});
+
+test("action/content frame race during type and allowed navigation during click fail closed or invalidate", async () => {
+  const policyInput = actionPolicyInput({ capabilities: [...ALL_ACTION_CONTENT_CAPABILITIES] });
+  {
+    const { driver, engine, session, page } = await openActionHarness(policyInput);
+    try {
+      const tab = session.ownedTabs()[0];
+      assert.ok(tab);
+      await session.navigate(tab.id, "https://www.fixture.invalid/type");
+      page.snapshotTree = [
+        { role: "main", children: [{ role: "textbox", name: "Note", ref: "e2" }] },
+      ];
+      await session.snapshot({ maxBytes: 16_384 });
+      page.actionHook = (target, action) => {
+        if (action === "fill") {
+          target.setChildFrameUrls(["https://denied.invalid/frame?secret=SECRET_FRAME_RACE"]);
+        }
+      };
+      const error = await expectSessionCode(
+        session.type({ tabId: tab.id, ref: "r1", text: "SECRET_TYPED" }),
+        "policy_denied",
+      );
+      assert.equal(error.message.includes("SECRET"), false);
+      assert.equal(page.fillCalls, 1);
+      assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+      await expectSessionCode(
+        session.type({ tabId: tab.id, ref: "r1", text: "SECRET_TYPED" }),
+        "outcome_unknown",
+      );
+      assert.equal(page.fillCalls, 1, "uncertain type is never replayed");
+      await session.close();
+    } finally {
+      engine.dispose();
+      driver.dispose();
+    }
+  }
+  {
+    const { driver, engine, session, page } = await openActionHarness(policyInput);
+    try {
+      const tab = session.ownedTabs()[0];
+      assert.ok(tab);
+      await session.navigate(tab.id, "https://www.fixture.invalid/link");
+      page.snapshotTree = [
+        { role: "main", children: [{ role: "button", name: "Go", ref: "e1" }] },
+      ];
+      const first = await session.snapshot({ maxBytes: 16_384 });
+      const ref = actionRefFor(first.text, "button", "Go");
+      page.actionHook = (target, action) => {
+        if (action === "click") target.setUrl("https://www.fixture.invalid/next");
+      };
+      const outcome = await session.click({ tabId: tab.id, ref });
+      assert.equal(page.clickCalls, 1);
+      assert.equal(outcome.generation, 2, "allowed navigation invalidates and bumps generation");
+      assert.equal(session.ownedTabs()[0]?.generation, 2);
+      await expectSessionCode(session.click({ tabId: tab.id, ref }), "stale_ref");
+      assert.equal(page.clickCalls, 1, "post-navigation refs are stale without replay");
+      page.snapshotTree = [
+        { role: "main", children: [{ role: "button", name: "Next", ref: "e9" }] },
+      ];
+      const next = await session.snapshot({ maxBytes: 16_384 });
+      const nextRef = actionRefFor(next.text, "button", "Next");
+      assert.notEqual(nextRef, ref);
+      await session.close();
+    } finally {
+      engine.dispose();
+      driver.dispose();
+    }
+  }
+});
+
+test("action/content screenshots are explicit, bounded by encoded bytes and reject races without image output", async () => {
+  const smallPolicy = normalizeNativePolicy({
+    capabilities: [...ALL_ACTION_CONTENT_CAPABILITIES],
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+    maxOutputBytes: 128,
+  });
+  assert.equal(smallPolicy.ok, true);
+  if (!smallPolicy.ok) return;
+  {
+    const { driver, engine, session, page } = await openActionHarness(smallPolicy.policy);
+    try {
+      const tab = session.ownedTabs()[0];
+      assert.ok(tab);
+      await session.navigate(tab.id, "https://www.fixture.invalid/shot");
+      page.screenshotData = Buffer.alloc(96, 1);
+      const atBudget = await session.screenshot({ tabId: tab.id, timeoutMs: 150 });
+      assert.equal(atBudget.bytes, 96);
+      assert.equal(Buffer.byteLength(atBudget.base64, "utf8"), 128);
+      page.screenshotData = Buffer.alloc(97, 1);
+      const overBudget = await expectSessionCode(
+        session.screenshot({ tabId: tab.id }),
+        "policy_denied",
+      );
+      assert.equal(overBudget.message.includes("Image"), true);
+      assert.equal(JSON.stringify(overBudget).includes(Buffer.alloc(97, 1).toString("base64")), false);
+      assert.equal(page.pageScreenshotCalls, 2);
+      page.screenshotData = Buffer.from("PNGDATA");
+      page.screenshotFailure = "SECRET_RAW_SHOT";
+      const rawFailure = await expectSessionCode(
+        session.screenshot({ tabId: tab.id }),
+        "unexpected_error",
+      );
+      assert.equal(rawFailure.message.includes("SECRET"), false);
+      assert.equal(page.pageScreenshotCalls, 3);
+      await session.close();
+    } finally {
+      engine.dispose();
+      driver.dispose();
+    }
+  }
+  {
+    const { driver, engine, session, page } = await openActionHarness();
+    try {
+      const tab = session.ownedTabs()[0];
+      assert.ok(tab);
+      await session.navigate(tab.id, "https://www.fixture.invalid/shot");
+      page.snapshotTree = [
+        { role: "main", children: [{ role: "button", name: "Go", ref: "e1" }] },
+      ];
+      await session.snapshot({ maxBytes: 16_384 });
+      page.setChildFrameUrls(["https://sub.fixture.invalid/frame"]);
+      await session.snapshot({ maxBytes: 16_384 });
+      page.setChildFrameUrls(["https://denied.invalid/frame?secret=SECRET_FRAME"]);
+      const frameStale = await expectSessionCode(
+        session.screenshot({ tabId: tab.id }),
+        "policy_denied",
+      );
+      assert.equal(frameStale.message.includes("SECRET"), false);
+      assert.equal(page.pageScreenshotCalls, 0, "denied frame never captures an image");
+      page.setChildFrameUrls([]);
+      const fresh = await session.snapshot({ maxBytes: 16_384 });
+      const ref = actionRefFor(fresh.text, "button", "Go");
+      page.screenshotHook = (target) => {
+        target.setUrl("https://denied.invalid/race?secret=SECRET_RACE");
+      };
+      const pageRace = await expectSessionCode(
+        session.screenshot({ tabId: tab.id, ref }),
+        "policy_denied",
+      );
+      assert.equal(pageRace.message.includes("SECRET"), false);
+      assert.equal(page.locatorScreenshotCalls, 1);
+      await expectSessionCode(
+        session.screenshot({ tabId: tab.id, ref }),
+        "policy_denied",
+      );
+      assert.equal(page.locatorScreenshotCalls, 1, "raced screenshot is never replayed");
+      await session.close();
+    } finally {
+      engine.dispose();
+      driver.dispose();
+    }
+  }
+});
+
+test("action/content pause and peer isolation protect ref actions, screenshots and other sessions", async () => {
+  const policyInput = actionPolicyInput({ capabilities: [...ALL_ACTION_CONTENT_CAPABILITIES] });
+  const { context, driver, engine, session: sessionA, page: pageA } = await openActionHarness(policyInput);
+  try {
+    const sessionB = await engine.createSession({ policy: policyInput });
+    const pageB = context.created[1];
+    assert.ok(pageB);
+    const tabA = sessionA.ownedTabs()[0];
+    const tabB = sessionB.ownedTabs()[0];
+    assert.ok(tabA);
+    assert.ok(tabB);
+    assert.notEqual(tabA.id, tabB.id);
+    await sessionA.navigate(tabA.id, "https://www.fixture.invalid/a");
+    await sessionB.navigate(tabB.id, "https://www.fixture.invalid/b");
+    pageA.snapshotTree = [{ role: "main", children: [{ role: "button", name: "A", ref: "e1" }] }];
+    pageB.snapshotTree = [{ role: "main", children: [{ role: "button", name: "B", ref: "e1" }] }];
+    const snapA = await sessionA.snapshot({ maxBytes: 16_384 });
+    const snapB = await sessionB.snapshot({ maxBytes: 16_384 });
+    const refA = actionRefFor(snapA.text, "button", "A");
+    const refB = actionRefFor(snapB.text, "button", "B");
+
+    await expectSessionCode(
+      sessionA.click({ tabId: tabB.id, ref: refB }),
+      "ownership_lost",
+    );
+    await expectSessionCode(
+      sessionA.screenshot({ tabId: tabB.id, ref: refB }),
+      "ownership_lost",
+    );
+    assert.equal(pageB.clickCalls, 0);
+    assert.equal(pageB.locatorScreenshotCalls, 0);
+    assert.equal(pageB.pageScreenshotCalls, 0);
+
+    await sessionA.pause();
+    assert.equal(sessionA.state, "paused");
+    for (const operation of [
+      () => sessionA.click({ tabId: tabA.id, ref: refA }),
+      () => sessionA.type({ tabId: tabA.id, ref: refA, text: "SECRET_PAUSED" }),
+      () => sessionA.select({ tabId: tabA.id, ref: refA, values: ["SECRET_PAUSED"] }),
+      () => sessionA.screenshot({ tabId: tabA.id, ref: refA }),
+      () => sessionA.screenshot({ tabId: tabA.id }),
+    ]) {
+      await expectSessionCode(operation(), "policy_denied");
+    }
+    assert.equal(pageA.clickCalls, 0);
+    assert.equal(pageA.fillCalls, 0);
+    assert.equal(pageA.selectCalls, 0);
+    assert.equal(pageA.locatorScreenshotCalls, 0);
+    assert.equal(pageA.pageScreenshotCalls, 0);
+
+    const clickedB = await sessionB.click({ tabId: tabB.id, ref: refB });
+    assert.equal(clickedB.tabId, tabB.id);
+    assert.equal(pageB.clickCalls, 1);
+    assert.equal(pageA.clickCalls, 0, "peer action never touches the paused session page");
+
+    await sessionA.resume();
+    assert.equal(sessionA.state, "active");
+    await expectSessionCode(sessionA.click({ tabId: tabA.id, ref: refA }), "stale_ref");
+    assert.equal(pageA.clickCalls, 0);
+    const freshA = await sessionA.snapshot({ maxBytes: 16_384 });
+    const freshRefA = actionRefFor(freshA.text, "button", "A");
+    await sessionA.click({ tabId: tabA.id, ref: freshRefA });
+    assert.equal(pageA.clickCalls, 1);
+
+    const reportA = await sessionA.close();
+    assert.equal(reportA.closed, 1);
+    assert.equal(pageA.closeCalls, 1);
+    assert.equal(pageB.closeCalls, 0, "closing session A leaves peer session B untouched");
+    assert.equal(sessionB.state, "active");
+    await sessionB.navigate(tabB.id, "https://www.fixture.invalid/b2");
+    assert.equal(pageB.gotoCalls, 2);
+    await sessionB.close();
+    assert.equal(pageB.closeCalls, 1);
+    assert.equal(context.peerPage.closeCalls, 0);
+    assert.equal(pageA.routeCalls, 0);
+    assert.equal(pageB.routeCalls, 0);
+    assert.equal(context.routeCalls, 0);
+    assert.equal(context.onCalls, 0);
+    assert.equal(context.closeCalls, 0);
+  } finally {
+    engine.dispose();
+    driver.dispose();
+  }
+});
+
+test("action/content action failures redact raw errors and audit records never carry URLs or values", async () => {
+  const audits: NativeAuditRecord[] = [];
+  const { driver, engine, session, page } = await openActionHarness(
+    actionPolicyInput({ capabilities: [...ALL_ACTION_CONTENT_CAPABILITIES] }),
+    (record) => audits.push(record),
+  );
+  try {
+    const tab = session.ownedTabs()[0];
+    assert.ok(tab);
+    await session.navigate(tab.id, "https://www.fixture.invalid/form?token=SECRET_QUERY");
+    page.snapshotTree = [
+      {
+        role: "main",
+        children: [
+          { role: "button", name: "Go", ref: "e1" },
+          { role: "textbox", name: "Note", ref: "e2" },
+          { role: "combobox", name: "Choice", ref: "e3" },
+        ],
+      },
+    ];
+    const snap1 = await session.snapshot({ maxBytes: 16_384 });
+    const clickRef = actionRefFor(snap1.text, "button", "Go");
+    page.actionFailure = "SECRET_RAW_CLICK";
+    const clickFailure = await expectSessionCode(
+      session.click({ tabId: tab.id, ref: clickRef }),
+      "unexpected_error",
+    );
+    assert.equal(clickFailure.message.includes("SECRET"), false);
+    assert.equal(page.clickCalls, 1);
+    page.actionFailure = undefined;
+
+    const snap2 = await session.snapshot({ maxBytes: 16_384 });
+    const noteRef = actionRefFor(snap2.text, "textbox", "Note");
+    await session.type({ tabId: tab.id, ref: noteRef, text: "SECRET_TYPED_TEXT" });
+    assert.equal(page.fillCalls, 1);
+    const snap3 = await session.snapshot({ maxBytes: 16_384 });
+    const choiceRef = actionRefFor(snap3.text, "combobox", "Choice");
+    await session.select({ tabId: tab.id, ref: choiceRef, values: ["SECRET_OPTION"] });
+    assert.equal(page.selectCalls, 1);
+
+    const serializedAudits = JSON.stringify(audits);
+    for (const forbidden of [
+      "SECRET",
+      "fixture.invalid",
+      "Allowed Action",
+      "Go",
+      "token=",
+    ]) {
+      assert.equal(serializedAudits.includes(forbidden), false, `audit leaked ${forbidden}`);
+    }
+    assert.ok(audits.length >= 5);
+    assert.ok(audits.every((record) => record.backend === "native"));
+    await session.close();
+  } finally {
+    engine.dispose();
+    driver.dispose();
+  }
 });

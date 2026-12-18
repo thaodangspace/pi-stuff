@@ -222,33 +222,64 @@ mode distinct from the strict default. Strict `pre-request` policies are
 unchanged and still refused by the per-page Playwright driver before any
 browser/context/page/detach access; `action-content` must be opted into
 explicitly in the trusted policy and never silently downgrades a strict policy.
-`src/native/playwright-driver.ts` now provides a concrete
-`PlaywrightSessionDriver` (behind `openPlaywrightDriverSession`) for verified
-owned pages with bounded direct navigation (`page.goto`, 15 s timeout/abort)
-and read-only snapshots, using the existing fresh-page identity registry and
-detach lifecycle. It keeps every pre-request flag `false`, excludes history,
-popups, interactive actions, tabs/close, screenshots, evaluation, transfers,
-raw CDP and shared-context hooks, and fails closed on unsupported capabilities,
-schemes, frames, unknown identity and navigation/frame races.
+`src/native/playwright-driver.ts` provides a concrete `PlaywrightSessionDriver`
+(behind `openPlaywrightDriverSession`) for verified owned pages and bounded
+public Playwright operations: direct navigation (`page.goto`, 15 s
+timeout/abort), read-only snapshots, individually granted current-ref
+`browser_click` (`locator.click`), `browser_type` (`locator.fill`, never presses
+Enter or submits), `browser_select` (`locator.selectOption`, never submits) and
+explicit bounded `browser_screenshot` (public page/locator PNG screenshot, no
+path). The action/content capability allowlist is exactly `navigate`, `frames`,
+`snapshot`, `click`, `type`, `select`, `screenshot`; history, popups,
+press/scroll/wait, tabs, close, evaluation, upload/download/file transfer,
+dialog/hover and unknown capabilities remain excluded and fail closed. No
+capability is granted by default: the policy must list each capability
+individually, and actions require a current snapshot ref from a session that
+also granted `snapshot`.
 
-**This is action/content enforcement, not network isolation.** Direct
+Action/content requires the trusted driver guarantees
+`directNavigationPreDispatch`, `postNavigationOriginRevalidation`,
+`frameOriginRevalidation`, `contentReadOriginRevalidation`,
+`outputOriginRevalidation`, `refActionPreDispatch`, `refActionPostDispatch`,
+`rejectsHistoryDestinations`, `rejectsPopupAdoption` and
+`rejectsUnsupportedActions`; every pre-request flag remains honestly `false`.
+Before a ref action or screenshot dispatches, the engine re-verifies the current
+owned tab/page identity, the public `getByRef` target resolves uniquely
+(`count() === 1`, else `stale_ref`), the snapshot-bound page/frame URL
+fingerprint still matches, and actual page plus relevant child-frame origins
+are allowed. The checks repeat immediately before dispatch and before output.
+A denied origin/frame/page race returns a generic error with no content/secret
+leakage; post-action navigation to an allowed origin invalidates snapshots and
+bumps generation, while post-action denied/unverifiable changes invalidate and
+mark the tab `uncertain` without replay. Mutations invalidate snapshots before
+dispatch; screenshots revalidate before capture and before returning an image,
+and both raw PNG bytes and encoded base64 UTF-8 length must fit
+`policy.maxOutputBytes` (over-budget returns `policy_denied`, no image).
+Paused, disconnected, lost-identity and uncertain states fail closed; ownership,
+disconnect/detach lifecycle and peer isolation stay unchanged. The driver keeps
+no shared-context hooks, raw CDP, evaluation, guessed locators, popup adoption,
+transfers, `browser.close()` or `context.close()`.
+
+**This is action/content enforcement, not network isolation.** Explicit
 navigation URLs are validated before dispatch, and actual page plus relevant
-child-frame origins are rechecked after navigation/redirect, before content
-reads/output, and on handback; however browser-generated requests (redirects,
-service workers, subframes and popup initial requests) can reach other origins
-before checks run. Popup initial requests are handled as potentially already
-sent and are never adopted or closed. DOM mutations that do not change the page/
-frame URL are not observable without excluded hooks/evaluation.
+child-frame origins are rechecked after navigation/redirect, before action/
+content reads, before screenshot/action output, and on handback; however
+browser-generated requests (redirects, service workers, subframes and popup
+initial requests) can reach other origins before checks run. Popup initial
+requests are handled as potentially already sent and are never adopted or
+closed. DOM mutations and history entries that keep the same page/frame URL are
+not observable without excluded hooks/evaluation; ref resolution still requires
+a unique `getByRef` match and never guesses a replacement.
 
-Local synthetic tests live in `test/{playwright-driver,policy,session,snapshot}.test.ts`
-(fake browser/context/page objects only; no real browser, VM, network, profile or
-token). **Live status is unverified**: all Phase 2-7 live gates remain blocked,
-separate macOS principal and VNC takeover/handback remain NOT RUN / UNVERIFIED,
-all agents remain unqualified (0/6), and no activation, registration, config/
-agent edit, deployment or push was made. `npm run test:vm -- --child` still
-refuses with exit `2` when prerequisites are absent. See
-[`docs/native-rollout.md`](docs/native-rollout.md) for exact API fields, limits,
-test commands and results.
+Local synthetic tests live in `test/{playwright-driver,policy,session,snapshot,tools}.test.ts`
+(fake browser/context/page/locator objects only; no real browser, VM, network,
+profile or token). **Live status is unverified**: all Phase 2-7 live gates
+remain blocked, separate macOS principal and VNC takeover/handback remain NOT
+RUN / UNVERIFIED, all agents remain unqualified (0/6), and no activation,
+registration, config/agent edit, deployment or push was made.
+`npm run test:vm -- --child` still refuses with exit `2` when prerequisites are
+absent. See [`docs/native-rollout.md`](docs/native-rollout.md) for exact API
+fields, limits, test commands and results.
 
 ## Native backend selection and rollback (Phases 5 and 7 local only)
 

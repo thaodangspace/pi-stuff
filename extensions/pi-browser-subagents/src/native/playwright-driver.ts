@@ -10,14 +10,17 @@
  *   browser, context, page or detach resource, and never claims pre-request
  *   flags;
  * - implements an explicit trusted `action-content` mode for verified owned
- *   pages: bounded direct navigation and read-only snapshots, with pre-dispatch
- *   target validation and post-navigation / pre-read / pre-output page and frame
- *   origin checks. It is action/content enforcement, not network isolation:
- *   browser-generated network traffic (redirects, subframes, service workers,
- *   popup initial requests) can reach other origins before checks run;
- * - fails closed on history, popups, interactive actions, unknown frames and
- *   unsupported schemes; never uses shared-context hooks, raw CDP, JavaScript
- *   evaluation, arbitrary transfers, page adoption or browser close.
+ *   pages: bounded direct navigation, read-only snapshots, individually granted
+ *   current-ref actions (`click`, `type`, `select`) and explicit bounded
+ *   screenshots, with pre-dispatch target validation and post-navigation /
+ *   pre-dispatch / pre-read / pre-output page and frame origin checks. It is
+ *   action/content enforcement, not network isolation: browser-generated
+ *   network traffic (redirects, subframes, service workers, popup initial
+ *   requests) can reach other origins before checks run;
+ * - fails closed on history, popups, press/scroll/wait, tab management, close,
+ *   unknown frames and unsupported schemes; never uses shared-context hooks,
+ *   raw CDP, JavaScript evaluation, arbitrary transfers, page adoption or
+ *   browser close.
  *
  * No production code registers or activates this module.
  */
@@ -75,13 +78,15 @@ export const PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT: Readonly<ActionContentEnforc
     frameOriginRevalidation: true,
     contentReadOriginRevalidation: true,
     outputOriginRevalidation: true,
+    refActionPreDispatch: true,
+    refActionPostDispatch: true,
     rejectsHistoryDestinations: true,
     rejectsPopupAdoption: true,
     rejectsUnsupportedActions: true,
   });
 
 export const PLAYWRIGHT_ACTION_CONTENT_LIMITATION =
-  "Action/content enforcement validates explicit navigation URLs before dispatch and rechecks actual page and relevant frame origins after navigation/redirect and before content reads and output. It is not pre-request or network isolation: browser-generated requests (including redirects, service workers, subframes and popup initial requests) can reach other origins before detection. History destinations, popups and interactive actions are excluded and fail closed.";
+  "Action/content enforcement validates explicit navigation URLs before dispatch, rechecks actual page and relevant frame origins after navigation/redirect, immediately before individually granted ref click/type/select dispatch and before content reads, screenshot and action output, and invalidates on mutation/navigation. It is not pre-request or network isolation: browser-generated requests (including redirects, service workers, subframes and popup initial requests) can reach other origins before detection. History destinations, popups, press/scroll/wait, tab management, close, evaluation, transfers and arbitrary actions are excluded and fail closed.";
 
 export interface PlaywrightEnforcementLimitation {
   readonly supported: false;

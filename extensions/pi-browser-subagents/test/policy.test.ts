@@ -295,7 +295,15 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
   assert.deepEqual([...NATIVE_ENFORCEMENT_MODES], ["pre-request", "action-content"]);
   assert.equal(Object.isFrozen(NATIVE_ENFORCEMENT_MODES), true);
   assert.equal(NATIVE_POLICY_DEFAULTS.enforcementMode, "pre-request");
-  assert.deepEqual([...NATIVE_ACTION_CONTENT_CAPABILITIES], ["navigate", "frames", "snapshot"]);
+  assert.deepEqual([...NATIVE_ACTION_CONTENT_CAPABILITIES], [
+    "navigate",
+    "frames",
+    "snapshot",
+    "click",
+    "type",
+    "select",
+    "screenshot",
+  ]);
   assert.equal(Object.isFrozen(NATIVE_ACTION_CONTENT_CAPABILITIES), true);
 
   const strictDefault = normalizeNativePolicy({
@@ -358,6 +366,10 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     assert.equal(actionRequired[key], true);
     assert.equal(NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS[key], false);
   }
+  assert.equal(actionRequired.refActionPreDispatch, true);
+  assert.equal(actionRequired.refActionPostDispatch, true);
+  assert.equal(NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS.refActionPreDispatch, false);
+  assert.equal(NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS.refActionPostDispatch, false);
   assert.deepEqual(
     missingActionContentEnforcement(actionRequired, NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS),
     [...NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS],
@@ -368,19 +380,30 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     "rejectsPopupAdoption",
   ]);
 
+  for (const capability of ["navigate", "frames", "snapshot", "click", "type", "select", "screenshot"]) {
+    const individuallyGranted = normalizeNativePolicy({
+      capabilities: [capability],
+      allowedOrigins: ["https://*.fixture.invalid"],
+      enforcementMode: "action-content",
+    });
+    assert.equal(individuallyGranted.ok, true, `${capability} must be individually grantable in action/content mode`);
+    if (individuallyGranted.ok) {
+      assert.deepEqual(individuallyGranted.policy.capabilities, [capability]);
+      assert.equal(individuallyGranted.policy.enforcementMode, "action-content");
+    }
+  }
+
   for (const capability of [
     "history",
     "popups",
-    "click",
-    "type",
-    "select",
     "press",
     "scroll",
     "wait",
     "tabs",
     "close",
-    "screenshot",
     "evaluate",
+    "upload",
+    "run_code",
     "unknown-capability",
   ]) {
     const rejected = normalizeNativePolicy({

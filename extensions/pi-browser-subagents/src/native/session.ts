@@ -859,6 +859,95 @@ class NativeSessionImpl implements NativeSession {
     }
   }
 
+  #actionContentBefore(
+    tabId: string,
+    page: NativePageHandle,
+    source: SnapshotPage,
+    requireSnapshotFingerprint: boolean,
+  ): string | null {
+    if (this.#policy.enforcementMode !== "action-content") return null;
+    let fingerprint: string;
+    try {
+      fingerprint = this.#assertActionContentState(tabId, page, source).fingerprint;
+    } catch (error) {
+      this.#invalidateSnapshots("navigation", tabId);
+      throw error;
+    }
+    const stored = this.#contentFingerprints.get(tabId);
+    if (
+      (requireSnapshotFingerprint && stored === undefined) ||
+      (stored !== undefined && stored !== fingerprint)
+    ) {
+      this.#invalidateSnapshots("navigation", tabId);
+      throw new NativeSessionError("stale_ref", "Reference or cursor is stale; request a new snapshot");
+    }
+    return fingerprint;
+  }
+
+  #revalidateActionContentBeforeDispatch(
+    tabId: string,
+    page: NativePageHandle,
+    source: SnapshotPage,
+    expectedFingerprint: string,
+  ): void {
+    let fingerprint: string;
+    try {
+      fingerprint = this.#assertActionContentState(tabId, page, source).fingerprint;
+    } catch (error) {
+      this.#invalidateSnapshots("navigation", tabId);
+      throw error;
+    }
+    if (fingerprint !== expectedFingerprint) {
+      this.#invalidateSnapshots("navigation", tabId);
+      throw new NativeSessionError("stale_ref", "Reference or cursor is stale; request a new snapshot");
+    }
+  }
+
+  #revalidateActionContentAfterDispatch(
+    tabId: string,
+    page: NativePageHandle,
+    source: SnapshotPage,
+    beforeFingerprint: string,
+  ): number | null {
+    let afterFingerprint: string;
+    try {
+      afterFingerprint = this.#assertActionContentState(tabId, page, source).fingerprint;
+    } catch (error) {
+      this.#invalidateSnapshots("navigation", tabId);
+      this.#context.ownership.markUncertain(tabId, this.id);
+      throw error;
+    }
+    if (afterFingerprint !== beforeFingerprint) {
+      this.#invalidateSnapshots("navigation", tabId);
+      const bumped = this.#context.ownership.bumpGeneration(tabId, this.id);
+      if (!bumped.ok) {
+        this.#context.ownership.markUncertain(tabId, this.id);
+        throw new NativeSessionError(bumped.code, bumped.message);
+      }
+      return bumped.tab.generation;
+    }
+    return null;
+  }
+
+  #revalidateActionContentAfterRead(
+    tabId: string,
+    page: NativePageHandle,
+    source: SnapshotPage,
+    beforeFingerprint: string,
+  ): void {
+    let afterFingerprint: string;
+    try {
+      afterFingerprint = this.#assertActionContentState(tabId, page, source).fingerprint;
+    } catch (error) {
+      this.#invalidateSnapshots("navigation", tabId);
+      throw error;
+    }
+    if (afterFingerprint !== beforeFingerprint) {
+      this.#invalidateSnapshots("navigation", tabId);
+      throw new NativeSessionError("stale_ref", "Reference or cursor is stale; request a new snapshot");
+    }
+  }
+
   #validateFramesAfterHandback(source: SnapshotPage): void {
     const maybe = source as unknown as { frames?: unknown };
     if (maybe.frames === undefined) return;
@@ -1457,6 +1546,13 @@ class NativeSessionImpl implements NativeSession {
       );
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
+      const expectedFingerprint = this.#actionContentBefore(
+        target.tabId,
+        target.page,
+        target.source,
+        true,
+      );
+      let generation = target.info.generation;
       await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
         const resolved = await this.#snapshots.resolveRef({
           tabId: target.tabId,
@@ -1471,10 +1567,27 @@ class NativeSessionImpl implements NativeSession {
         if (typeof locator.click !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
+        if (expectedFingerprint !== null) {
+          this.#revalidateActionContentBeforeDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+        }
         this.#invalidateSnapshots("mutation", target.tabId);
         await locator.click({ timeout: timeoutMs, signal: opSignal });
+        if (expectedFingerprint !== null) {
+          const nextGeneration = this.#revalidateActionContentAfterDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+          if (nextGeneration !== null) generation = nextGeneration;
+        }
       });
-      return { value: { tabId: target.tabId, generation: target.info.generation } };
+      return { value: { tabId: target.tabId, generation } };
     });
   }
 
@@ -1499,6 +1612,13 @@ class NativeSessionImpl implements NativeSession {
       );
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
+      const expectedFingerprint = this.#actionContentBefore(
+        target.tabId,
+        target.page,
+        target.source,
+        true,
+      );
+      let generation = target.info.generation;
       await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
         const resolved = await this.#snapshots.resolveRef({
           tabId: target.tabId,
@@ -1516,10 +1636,27 @@ class NativeSessionImpl implements NativeSession {
         if (typeof locator.fill !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
+        if (expectedFingerprint !== null) {
+          this.#revalidateActionContentBeforeDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+        }
         this.#invalidateSnapshots("mutation", target.tabId);
         await locator.fill(text, { timeout: timeoutMs, signal: opSignal });
+        if (expectedFingerprint !== null) {
+          const nextGeneration = this.#revalidateActionContentAfterDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+          if (nextGeneration !== null) generation = nextGeneration;
+        }
       });
-      return { value: { tabId: target.tabId, generation: target.info.generation } };
+      return { value: { tabId: target.tabId, generation } };
     });
   }
 
@@ -1544,6 +1681,13 @@ class NativeSessionImpl implements NativeSession {
       );
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
+      const expectedFingerprint = this.#actionContentBefore(
+        target.tabId,
+        target.page,
+        target.source,
+        true,
+      );
+      let generation = target.info.generation;
       await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
         const resolved = await this.#snapshots.resolveRef({
           tabId: target.tabId,
@@ -1561,10 +1705,27 @@ class NativeSessionImpl implements NativeSession {
         if (typeof locator.selectOption !== "function") {
           throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
         }
+        if (expectedFingerprint !== null) {
+          this.#revalidateActionContentBeforeDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+        }
         this.#invalidateSnapshots("mutation", target.tabId);
         await locator.selectOption(values, { timeout: timeoutMs, signal: opSignal });
+        if (expectedFingerprint !== null) {
+          const nextGeneration = this.#revalidateActionContentAfterDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+          if (nextGeneration !== null) generation = nextGeneration;
+        }
       });
-      return { value: { tabId: target.tabId, generation: target.info.generation } };
+      return { value: { tabId: target.tabId, generation } };
     });
   }
 
@@ -1726,6 +1887,12 @@ class NativeSessionImpl implements NativeSession {
       const fullPage = input.fullPage as boolean | undefined;
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
+      const beforeFingerprint = this.#actionContentBefore(
+        target.tabId,
+        target.page,
+        target.source,
+        ref !== undefined,
+      );
       const outcome = await this.#dispatchCall(false, target.tabId, signal, async (opSignal) => {
         let buffer: unknown;
         let resolvedRef: string | undefined;
@@ -1747,6 +1914,14 @@ class NativeSessionImpl implements NativeSession {
           if (typeof locator.screenshot !== "function") {
             throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
           }
+          if (beforeFingerprint !== null) {
+            this.#revalidateActionContentBeforeDispatch(
+              target.tabId,
+              target.page,
+              target.source,
+              beforeFingerprint,
+            );
+          }
           buffer = await locator.screenshot({ type: "png", timeout: timeoutMs, signal: opSignal });
           resolvedRef = ref;
         } else {
@@ -1761,12 +1936,28 @@ class NativeSessionImpl implements NativeSession {
           if (typeof page.screenshot !== "function") {
             throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
           }
+          if (beforeFingerprint !== null) {
+            this.#revalidateActionContentBeforeDispatch(
+              target.tabId,
+              target.page,
+              target.source,
+              beforeFingerprint,
+            );
+          }
           buffer = await page.screenshot({
             type: "png",
             timeout: timeoutMs,
             signal: opSignal,
             ...(fullPage === undefined ? {} : { fullPage }),
           });
+        }
+        if (beforeFingerprint !== null) {
+          this.#revalidateActionContentAfterRead(
+            target.tabId,
+            target.page,
+            target.source,
+            beforeFingerprint,
+          );
         }
         if (!(buffer instanceof Uint8Array) || buffer.byteLength === 0) {
           throw new NativeSessionError("unexpected_error", "Screenshot could not be captured");

@@ -1956,3 +1956,214 @@ and reports unconfirmed cleanup; detach uses only injected host detach; uncertai
 navigation failure is never replayed; takeover pause/handback origin/frame
 revalidation and fresh snapshot; action/content policy composition with bounded
 frozen snapshots.
+
+
+## Phase 3 remediation 3: action/content ref actions and explicit screenshots (local only; base `ca2c994`)
+
+Status: local-only continuation of the approved FR5 action/content integration.
+Changed files: `src/native/{policy,playwright-driver,session}.ts`,
+`test/{policy,playwright-driver,session,tools}.test.ts`, `README.md`, this
+doc. `src/native/{snapshot,tools}.ts` were inspected and intentionally left
+unchanged: the existing bounded snapshot/tool contract already exposed the
+public locator actions and explicit PNG screenshot path, and the policy/session/
+driver changes below enable them only under an explicit action/content grant.
+No agent definition, config, `index.ts`, setup, skill, connection, ownership,
+registration, activation, deployment or push was changed;
+`agents/slack/index.md` remains untouched as found. No real VM, Chrome/browser,
+network, SSH tunnel, profile, token, account, permission or installed resource
+was accessed. **All local results are synthetic tests and are not browser
+behavior or live security evidence.** Phase 2-7 live gates remain **blocked /
+pending (never passed)**; the separate macOS-local-principal negative probe and
+manual VNC takeover/handback remain **NOT RUN / UNVERIFIED**; all six browser
+agents remain **unqualified (0/6)** with no default switch authorized.
+
+### Exact API, defaults and semantics
+
+`src/native/policy.ts`:
+
+- `NATIVE_ACTION_CONTENT_CAPABILITIES` is frozen and now exactly
+  `["navigate", "frames", "snapshot", "click", "type", "select", "screenshot"]`.
+  Each capability must still be listed individually by the trusted policy; no
+  capability is granted implicitly. `action-content` policies requesting any
+  other capability remain refused as `unsupported_capability`. Strict
+  `pre-request` policies and `NATIVE_POLICY_DEFAULTS.enforcementMode =
+  "pre-request"` are unchanged; `allowedSchemes = ["https"]` and
+  `maxOutputBytes = 16384` defaults are unchanged.
+- `ActionContentEnforcementSupport` adds two explicit guarantees:
+  `refActionPreDispatch` and `refActionPostDispatch`. Both are required `true`
+  for action/content (`requiredActionContentEnforcement`), default `false` in
+  `NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS`, and listed in
+  `NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS`. The previous action/content keys
+  (`directNavigationPreDispatch`, `postNavigationOriginRevalidation`,
+  `frameOriginRevalidation`, `contentReadOriginRevalidation`,
+  `outputOriginRevalidation`, `rejectsHistoryDestinations`,
+  `rejectsPopupAdoption`, `rejectsUnsupportedActions`) remain required `true`.
+  Pre-request flags remain all `false` in action/content mode and strict
+  policies remain ineligible for the per-page Playwright driver.
+
+`src/native/playwright-driver.ts`:
+
+- `PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES` mirrors the exact seven-capability
+  list above; `PLAYWRIGHT_ACTION_CONTENT_DEFAULTS.navigationTimeoutMs` remains
+  `15000`; `PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT` includes both new ref-action
+  guarantees `true`; `PLAYWRIGHT_PER_PAGE_ENFORCEMENT` remains all six
+  pre-request flags `false`. `PLAYWRIGHT_ACTION_CONTENT_LIMITATION` now states
+  that ref click/type/select and explicit screenshots are action/content-gated
+  and still not pre-request/network isolation, with history, popups,
+  press/scroll/wait, tab management, close, evaluation, transfers and arbitrary
+  actions excluded.
+- `preflightPlaywrightDriver` accepts individually granted subsets of the seven
+  capabilities in explicit action/content mode and still refuses strict,
+  invalid, unknown/excluded capabilities before touching browser/context/page/
+  detach resources. No override flag exists.
+- `PlaywrightSessionDriver` remains the concrete `SessionDriver` around the
+  existing fresh-page identity registry and transport-only disconnect/detach
+  lifecycle. It keeps all pre-request flags false, installs no pre-request page
+  guard or shared-context hooks, never calls `context.route/on/off/pages/close/
+  newContext`, `browser.close()`, raw CDP, evaluation, page adoption or popup
+  adoption, and delegates ref actions/screenshots only through the verified
+  public snapshot source/locators.
+
+`src/native/session.ts`:
+
+- Action/content ref actions use existing engine semantics and public
+  Playwright locator methods only: `browser_click` ->
+  `locator.click({ timeout, signal })`, `browser_type` -> `locator.fill(text,
+  { timeout, signal })` (never presses Enter or submits), `browser_select` ->
+  `locator.selectOption(values, { timeout, signal })` (never submits). Existing
+  input bounds/defaults remain `NATIVE_ACTION_DEFAULTS.actionTimeoutMs = 5000`,
+  `maxTimeoutMs = 60000`, `maxTextChars = 8192`, `maxSelectOptions = 50`,
+  `maxSelectOptionLength = 256`; no typed text or selected option values are
+  echoed in results/errors/audit.
+- `browser_screenshot` remains explicit-only through public page/locator
+  `screenshot({ type: "png", timeout, signal[, fullPage] })` with no path and
+  bounded encoded output: raw PNG bytes and base64 UTF-8 length must both be
+  `<= policy.maxOutputBytes` (default `16384`; over-budget returns
+  `policy_denied` with no image content). `bytes` remains raw PNG length and
+  audit `outputBytes` records encoded base64 UTF-8 length.
+- Before any action/content ref action or screenshot is dispatched, the engine
+  re-verifies ownership/page identity via `verifyForOperation`, resolves only
+  the current snapshot raw ref through public `getByRef` with `count() === 1`
+  (ambiguous/duplicate/missing refs return `stale_ref` without guessing), checks
+  the stored snapshot page/frame URL fingerprint matches the actual page
+  (`stale_ref` / `policy_denied` on change), and rechecks actual top-level plus
+  relevant non-detached child-frame origins through `page.url()`, `page.frames()`
+  and public frame accessors. The ownership/identity/origin/fingerprint checks
+  are repeated immediately before locator dispatch and again before returning
+  action results or screenshot images.
+- Mutation invalidates snapshots before dispatch. Post-action navigation to an
+  allowed page/frame URL invalidates snapshots and bumps generation; post-action
+  denied origins, lost/unverifiable state or invalid inspection invalidate
+  snapshots, mark the tab `uncertain` and fail closed with generic errors
+  (never replay). Screenshot captures revalidate before capture and after
+  capture; any page/frame change during capture invalidates and rejects without
+  image output. Paused, disconnected, lost-identity and `uncertain` operational
+  states fail closed as before; pause/handback revalidation and fresh-snapshot
+  requirements remain intact. Peer sessions and human/peer tabs remain
+  untouched; cleanup closes only verified owned pages.
+
+### Remaining limitations and excluded capabilities
+
+- **Not network isolation:** browser-generated requests (redirects, service
+  workers, subframes, popup initial requests) can reach other origins before
+  action/content checks detect them. Policies requiring pre-request protection
+  remain strict and refused by this driver.
+- **Not observable without excluded hooks/evaluation:** DOM mutations that keep
+  the same page/frame URL, same-URL navigation round-trips during one action,
+  and history entries cannot be observed by per-page public APIs. Ref actions
+  still require a unique current `getByRef` match bound to an active snapshot
+  and reject changed page/frame URLs; a fresh snapshot is required after
+  invalidation.
+- Excluded from action/content mode and fail closed: `history` (no public
+  pre-destination API), `popups` (initial requests may already be sent; never
+  adopted), `press`, `scroll`, `wait`, `tabs`, `close` (not part of this local
+  action-content slice), plus `evaluate`, `upload`, `download`,
+  `file_transfer`, `dialog`, `hover`, `network`, `console`, `run_code` and
+  unknown capabilities. Screenshots are explicit only (never automatic) and
+  only when `screenshot` is granted; ref actions require `snapshot` to mint refs
+  even if `click`/`type`/`select` are individually granted. No implicit submit,
+  Enter key, guessed locator, popup adoption, shared-context hook, raw CDP,
+  JavaScript evaluation or arbitrary file transfer exists.
+
+### Local synthetic verification (passed; not live evidence)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck
+# pass (tsc --noEmit)
+npm test
+# pass: 164 tests, 0 failures
+node --test test/playwright-driver.test.ts test/policy.test.ts test/session.test.ts test/snapshot.test.ts test/tools.test.ts
+# pass: 67 tests, 0 failures (17 playwright-driver + 9 policy + 21 session + 11 snapshot + 9 tools)
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --child
+# exit 2: status=blocked; native runtime blocked with no registration/connection/override;
+# missing operator prerequisites listed; live child evidence pending; no external access attempted
+cd ../.. && git diff --check
+# pass
+```
+
+New synthetic coverage (prior assertions preserved; now-supported capability
+lists updated and excluded-capability negative controls retained):
+
+- `test/policy.test.ts`: exact seven-capability action/content list; each
+  capability individually grantable; history/popups/press/scroll/wait/tabs/
+  close/evaluate/upload/run_code/unknown still rejected; new
+  `refActionPreDispatch`/`refActionPostDispatch` required `true` and default
+  `false`; strict defaults/helpers unchanged.
+- `test/playwright-driver.test.ts`: driver-through-engine positive end-to-end
+  owned-page flow for duplicate-label refs, `click`/`fill`/`selectOption`,
+  page/ref explicit bounded PNG screenshots, no implicit submit/keys, mutation
+  invalidation and non-reused refs; ungranted actions/screenshots denied before
+  page access; denied page and child-frame origins, page/frame changes since
+  snapshot, pre-dispatch resolve race, duplicate `getByRef` count (`stale_ref`),
+  post-action denied page/frame race (uncertain, no replay), allowed
+  post-action navigation (invalidates + bumps generation, stale old ref),
+  screenshot encoded budget (raw/base64), screenshot page/frame race without
+  image output, pause/handback fresh-snapshot requirement, peer-session
+  isolation/cleanup, raw error redaction and audit-redaction checks (no URLs,
+  query, page content, typed text or options in audit/errors). No shared-context
+  hooks, popup adoption, peer-page touches or browser/context closes occurred.
+- `test/session.test.ts`: action/content driver capability subset refusal before
+  page creation; synthetic engine positive/negative flow for granted ref
+  actions/screenshots, pause/handback stale ref, duplicate ref, peer isolation
+  and post-action denied race (`policy_denied`, uncertain, no replay).
+- `test/tools.test.ts`: action/content tool contract for granted
+  `browser_open`/`browser_snapshot`/`browser_click`/`browser_type`/
+  `browser_select`/`browser_screenshot`, stale/duplicate refs, redacted raw
+  failures/no image content, excluded `browser_press`/`browser_scroll`/
+  `browser_wait`/`browser_tabs`/`browser_close`/`browser_back` denials, individual
+  capability grants (no implicit defaults), encoded screenshot limits, and
+  screenshot race without image output/no replay.
+- `test/snapshot.test.ts`: retained existing action/content bounded frozen
+  snapshot/stale-ref regression coverage (no snapshot module behavior change).
+
+### Live gates and manual checks NOT RUN
+
+- No live Phase 2 VM attachment/transport, Phase 3 security ownership/pre-request,
+  Phase 4 tools/takeover, Phase 5 child lifecycle, Phase 6 paired qualification
+  or Phase 7 rollback evidence was collected or passed; all remain **blocked/
+  pending**.
+- Separate macOS-local-principal negative probe: **NOT RUN / UNVERIFIED**.
+- Manual VNC takeover/pause/handback and operator attestation: **NOT RUN /
+  UNVERIFIED**.
+- Live browser verification of ref actions, screenshots, races, redaction,
+  cleanup and peer/human isolation on the approved VM: **NOT RUN**.
+- No real VM, Chrome/browser launch, network, real account/profile, token,
+  permission, runtime registration, activation, deployment, push, commit,
+  stage, stash, amend or branch operation was performed; no agent/config/default
+  was changed.
+
+### Remaining blockers
+
+1. Live authorized driver/browser evidence for action/content click/type/select/
+   screenshot, denied/racing page/frame behavior, stale/duplicate refs, pause/
+   handback, disconnect/cleanup and peer/human isolation on the approved VM.
+2. Completion/authorization of the Phase 2-5 live gates, the separate macOS
+   principal negative probe and manual VNC takeover/handback (still NOT RUN /
+   UNVERIFIED).
+3. Phase 6 real paired MCP/native adapters, per-agent prompt/allowlist canaries,
+   remaining `evaluate`/`upload`/`hover`/`dialog` workflow gaps and qualification
+   evidence; every agent remains unqualified (0/6) and no default switch or
+   activation is authorized.

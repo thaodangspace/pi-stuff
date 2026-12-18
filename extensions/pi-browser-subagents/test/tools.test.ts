@@ -10,6 +10,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { LoadedAgent } from "../src/config.ts";
 import {
   normalizeNativePolicy,
+  type ActionContentEnforcementSupport,
   type EnforcementSupport,
   type NativeErrorCode,
   type NativePolicyInput,
@@ -253,6 +254,7 @@ class FakeToolLocator implements SnapshotLocator {
     signal: AbortSignal;
   }): Promise<Buffer> {
     this.page.locatorScreenshots.push({ rawRef: this.rawRef, options });
+    this.page.screenshotHook?.(this.page);
     if (this.page.screenshotThrows) throw new Error("SECRET_SCREENSHOT_FAILURE");
     return Buffer.from(this.page.screenshotData);
   }
@@ -294,6 +296,7 @@ class FakeToolPage implements NativePageHandle, SnapshotPage<FakeToolLocator> {
   pressThrows = false;
   waitTimeout = false;
   screenshotThrows = false;
+  screenshotHook?: (page: FakeToolPage) => void;
   urlThrows = false;
   framesThrows = false;
   guard?: PreRequestGuard;
@@ -361,6 +364,7 @@ class FakeToolPage implements NativePageHandle, SnapshotPage<FakeToolLocator> {
 
   async screenshot(options: Record<string, unknown>): Promise<Buffer> {
     this.pageScreenshots.push(options);
+    this.screenshotHook?.(this);
     if (this.screenshotThrows) throw new Error("SECRET_SCREENSHOT_FAILURE");
     return Buffer.from(this.screenshotData);
   }
@@ -480,6 +484,102 @@ class FakeToolDriver implements SessionDriver {
     if (this.snapshotSourceThrows) throw new Error("SECRET_SOURCE_FAILURE");
     return page instanceof FakeToolPage ? page : null;
   }
+}
+
+const ACTION_CONTENT_TOOL_ENFORCEMENT: ActionContentEnforcementSupport = Object.freeze({
+  directNavigationPreDispatch: true,
+  postNavigationOriginRevalidation: true,
+  frameOriginRevalidation: true,
+  contentReadOriginRevalidation: true,
+  outputOriginRevalidation: true,
+  refActionPreDispatch: true,
+  refActionPostDispatch: true,
+  rejectsHistoryDestinations: true,
+  rejectsPopupAdoption: true,
+  rejectsUnsupportedActions: true,
+});
+
+const NO_TOOL_PRE_REQUEST: EnforcementSupport = Object.freeze({
+  preRequestNavigation: false,
+  preRequestRedirects: false,
+  preRequestFrames: false,
+  preRequestPopupInitial: false,
+  historyDestinationCheck: false,
+  popupOpenerVerification: false,
+});
+
+class ActionContentToolDriver extends FakeToolDriver {
+  override enforcement: Partial<EnforcementSupport> = NO_TOOL_PRE_REQUEST;
+  readonly enforcementMode = "action-content" as const;
+  readonly actionContentEnforcement: ActionContentEnforcementSupport = ACTION_CONTENT_TOOL_ENFORCEMENT;
+  readonly actionContentCapabilities = [
+    "navigate",
+    "frames",
+    "snapshot",
+    "click",
+    "type",
+    "select",
+    "screenshot",
+  ];
+
+  override async navigate(
+    page: NativePageHandle,
+    url: string,
+    options: { signal: AbortSignal },
+  ): Promise<DriverOperationResult> {
+    this.navigateCalls += 1;
+    if (options.signal.aborted) return { status: "cancelled" };
+    const fake = page as FakeToolPage;
+    fake.setUrl(url);
+    return { status: "ok" };
+  }
+}
+
+function mainToolFrame(page: FakeToolPage): {
+  isDetached(): boolean;
+  parentFrame(): unknown;
+  url(): string;
+} {
+  return {
+    isDetached: () => false,
+    parentFrame: () => null,
+    url: () => page.url(),
+  };
+}
+
+async function actionToolSession(
+  overrides: Partial<NativePolicyInput> & { capabilities?: readonly string[] } = {},
+): Promise<{
+  engine: NativeSessionEngine;
+  session: NativeSession;
+  driver: ActionContentToolDriver;
+  page: FakeToolPage;
+}> {
+  const capabilities =
+    overrides.capabilities ?? [
+      "navigate",
+      "frames",
+      "snapshot",
+      "click",
+      "type",
+      "select",
+      "screenshot",
+    ];
+  const parsed = normalizeNativePolicy({
+    allowedOrigins: ["https://*.fixture.invalid"],
+    enforcementMode: "action-content",
+    ...overrides,
+    capabilities,
+  });
+  assert.equal(parsed.ok, true, parsed.ok ? "" : parsed.issues.join(","));
+  if (!parsed.ok) throw new Error("invalid action/content tool test policy");
+  const driver = new ActionContentToolDriver();
+  const engine = new NativeSessionEngine({ driver });
+  const session = await engine.createSession({ policy: parsed.policy });
+  const page = driver.pages[0];
+  assert.ok(page);
+  page.setFrames([mainToolFrame(page)]);
+  return { engine, session, driver, page };
 }
 
 function makeToolPolicy(
@@ -1188,5 +1288,262 @@ test("handback inspection failures stay paused without actions or cleanup", asyn
     assert.equal(report.closed, 1);
   } finally {
     engine.dispose();
+  }
+});
+
+test("action/content tools execute only granted ref actions and explicit bounded screenshots", async () => {
+  const { engine, session, driver, page } = await actionToolSession();
+  try {
+    const tools = toolRegistry(session);
+    const opened = await call(tools, "browser_open", {
+      url: "https://www.fixture.invalid/form?token=SECRET_QUERY",
+    });
+    assert.equal(opened.isError, undefined);
+    assert.equal(driver.navigateCalls, 1);
+    assert.equal(page.url(), "https://www.fixture.invalid/form?token=SECRET_QUERY");
+
+    const snapshot = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    assert.equal(snapshot.isError, undefined);
+    const snapDetails = snapshot.details as NativeToolDetails;
+    const text = snapDetails.text ?? "";
+    const duplicate1 = refOnLine(text, 'button "Duplicate"', 0);
+    const duplicate2 = refOnLine(text, 'button "Duplicate"', 1);
+    const emailRef = refOnLine(text, 'textbox "Email"');
+    const comboRef = refOnLine(text, 'combobox "Country"');
+    assert.notEqual(duplicate1, duplicate2);
+
+    const clicked = await call(tools, "browser_click", {
+      ref: duplicate1,
+      timeoutMs: 900,
+    });
+    assert.equal(clicked.isError, undefined);
+    assert.equal(page.clicks.length, 1);
+    assert.equal(page.clicks[0]?.rawRef, "e1");
+    assert.equal(page.clicks[0]?.options.timeout, 900);
+    assert.ok(page.clicks[0]?.options.signal instanceof AbortSignal);
+    await expectToolError(call(tools, "browser_click", { ref: duplicate2 }), "stale_ref");
+    assert.equal(page.clicks.length, 1, "mutation invalidated sibling refs");
+
+    const snapshot2 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const text2 = (snapshot2.details as NativeToolDetails).text ?? "";
+    const emailRef2 = refOnLine(text2, 'textbox "Email"');
+    assert.notEqual(emailRef2, emailRef);
+    const typed = await call(tools, "browser_type", {
+      ref: emailRef2,
+      text: "SECRET_TYPED_VALUE",
+      timeoutMs: 250,
+    });
+    assert.equal(typed.isError, undefined);
+    assert.equal(page.fills.length, 1);
+    assert.equal(page.fills[0]?.rawRef, "e3");
+    assert.equal(page.fills[0]?.value, "SECRET_TYPED_VALUE");
+    assert.equal(page.fills[0]?.options.timeout, 250);
+    assert.equal(JSON.stringify(typed.details).includes("SECRET"), false);
+    assert.equal(page.pageKeys.length, 0, "typing never presses Enter or submits");
+
+    const snapshot3 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const text3 = (snapshot3.details as NativeToolDetails).text ?? "";
+    const comboRef2 = refOnLine(text3, 'combobox "Country"');
+    assert.notEqual(comboRef2, comboRef);
+    const selected = await call(tools, "browser_select", {
+      ref: comboRef2,
+      values: ["ca", "SECRET_OPTION"],
+    });
+    assert.equal(selected.isError, undefined);
+    assert.equal(page.selects.length, 1);
+    assert.deepEqual(page.selects[0]?.values, ["ca", "SECRET_OPTION"]);
+    assert.equal((selected.details as NativeToolDetails).selected, 2);
+    assert.equal(JSON.stringify(selected.details).includes("SECRET"), false);
+    assert.equal(page.pageKeys.length, 0, "selecting never submits");
+
+    const snapshot4 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const text4 = (snapshot4.details as NativeToolDetails).text ?? "";
+    const buttonRef4 = refOnLine(text4, 'button "Duplicate"', 0);
+    page.screenshotData = Buffer.from("PNGDATA");
+    const pageShot = await call(tools, "browser_screenshot", { timeoutMs: 300 });
+    assert.equal(pageShot.isError, undefined);
+    assert.equal(page.pageScreenshots.length, 1);
+    assert.equal(page.pageScreenshots[0]?.type, "png");
+    assert.equal(page.pageScreenshots[0]?.timeout, 300);
+    assert.equal(page.pageScreenshots[0]?.path, undefined, "screenshots never save files");
+    const imageContent = pageShot.content.find(
+      (entry: { type?: string }) => entry.type === "image",
+    ) as { type: string; data: string; mimeType: string } | undefined;
+    assert.ok(imageContent);
+    assert.equal(imageContent.data, Buffer.from("PNGDATA").toString("base64"));
+
+    const refShot = await call(tools, "browser_screenshot", { ref: buttonRef4 });
+    assert.equal(refShot.isError, undefined);
+    assert.equal(page.locatorScreenshots.length, 1);
+    assert.equal(page.locatorScreenshots[0]?.rawRef, "e1");
+    assert.equal(page.locatorScreenshots[0]?.options.type, "png");
+
+    // Duplicate target count is rejected as stale without dispatch.
+    const snapshot5 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const buttonRef5 = refOnLine(
+      (snapshot5.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    page.locatorCounts.set("e1", 2);
+    await expectToolError(call(tools, "browser_click", { ref: buttonRef5 }), "stale_ref");
+    assert.equal(page.clicks.length, 1, "duplicate ref never dispatches");
+    page.locatorCounts.delete("e1");
+
+    // Raw action/screenshot failures stay redacted and return no image data.
+    const snapshot6 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const buttonRef6 = refOnLine(
+      (snapshot6.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    page.clickThrows = true;
+    const rawClick = await call(tools, "browser_click", { ref: buttonRef6 });
+    await expectToolError(rawClick, "unexpected_error");
+    assert.equal(JSON.stringify(rawClick.details).includes("SECRET"), false);
+    page.clickThrows = false;
+    page.screenshotThrows = true;
+    const rawShot = await call(tools, "browser_screenshot", {});
+    await expectToolError(rawShot, "unexpected_error");
+    assert.equal(rawShot.content.length, 1, "failed screenshot returns no image content");
+    assert.equal(JSON.stringify(rawShot.details).includes("SECRET"), false);
+    page.screenshotThrows = false;
+
+    // Unsupported action-content tools stay denied without touching the page.
+    const beforeKeys = page.pageKeys.length;
+    await expectToolError(call(tools, "browser_press", { key: "PageDown" }), "policy_denied");
+    await expectToolError(call(tools, "browser_scroll", { deltaY: 100 }), "policy_denied");
+    await expectToolError(call(tools, "browser_wait", { ref: buttonRef6 }), "policy_denied");
+    await expectToolError(call(tools, "browser_tabs", { action: "list" }), "policy_denied");
+    await expectToolError(
+      call(tools, "browser_close", { tabId: driver.pages[0]?.identity ?? "tab_missing" }),
+      "policy_denied",
+    );
+    await expectToolError(call(tools, "browser_back", {}), "policy_denied");
+    assert.equal(page.pageKeys.length, beforeKeys);
+    assert.equal(page.wheels.length, 0);
+    assert.equal(page.waits.length, 0);
+    assert.equal(page.closeCalls, 0);
+    assert.equal(page.guard, undefined, "action/content installs no pre-request guard");
+    const report = await session.close();
+    assert.equal(report.closed, 1);
+    assert.equal(page.closeCalls, 1);
+    assert.equal(page.popupListener, undefined);
+  } finally {
+    engine.dispose();
+  }
+});
+
+test("action/content tool capability grants are individual and screenshots preserve encoded limits and races", async () => {
+  {
+    const { engine, session, page } = await actionToolSession({
+      capabilities: ["navigate", "frames", "snapshot"],
+    });
+    try {
+      const tools = toolRegistry(session);
+      const opened = await call(tools, "browser_open", { url: "https://www.fixture.invalid/form" });
+      assert.equal(opened.isError, undefined);
+      const snapshot = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+      const ref = refOnLine(
+        (snapshot.details as NativeToolDetails).text ?? "",
+        'button "Duplicate"',
+        0,
+      );
+      await expectToolError(call(tools, "browser_click", { ref }), "policy_denied");
+      await expectToolError(call(tools, "browser_type", { ref, text: "x" }), "policy_denied");
+      await expectToolError(call(tools, "browser_select", { ref, values: ["x"] }), "policy_denied");
+      await expectToolError(call(tools, "browser_screenshot", {}), "policy_denied");
+      await expectToolError(call(tools, "browser_screenshot", { ref }), "policy_denied");
+      assert.equal(page.clicks.length, 0);
+      assert.equal(page.fills.length, 0);
+      assert.equal(page.selects.length, 0);
+      assert.equal(page.pageScreenshots.length, 0);
+      assert.equal(page.locatorScreenshots.length, 0);
+    } finally {
+      await session.close();
+      engine.dispose();
+    }
+  }
+  {
+    const { engine, session, page } = await actionToolSession({
+      capabilities: ["navigate", "frames", "snapshot", "click"],
+    });
+    try {
+      const tools = toolRegistry(session);
+      await call(tools, "browser_open", { url: "https://www.fixture.invalid/form" });
+      const snapshot = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+      const ref = refOnLine(
+        (snapshot.details as NativeToolDetails).text ?? "",
+        'button "Duplicate"',
+        0,
+      );
+      const clicked = await call(tools, "browser_click", { ref });
+      assert.equal(clicked.isError, undefined);
+      await expectToolError(
+        call(tools, "browser_type", { ref, text: "x" }),
+        "policy_denied",
+      );
+      await expectToolError(
+        call(tools, "browser_select", { ref, values: ["x"] }),
+        "policy_denied",
+      );
+      await expectToolError(call(tools, "browser_screenshot", {}), "policy_denied");
+      assert.equal(page.clicks.length, 1);
+      assert.equal(page.fills.length, 0);
+      assert.equal(page.selects.length, 0);
+      assert.equal(page.pageScreenshots.length, 0);
+    } finally {
+      await session.close();
+      engine.dispose();
+    }
+  }
+  {
+    const { engine, session, page } = await actionToolSession({
+      capabilities: ["navigate", "frames", "snapshot", "screenshot"],
+      maxOutputBytes: 128,
+    });
+    try {
+      const tools = toolRegistry(session);
+      await call(tools, "browser_open", { url: "https://www.fixture.invalid/form" });
+      const snapshot = await call(tools, "browser_snapshot", { maxBytes: 128 });
+      assert.equal(snapshot.isError, undefined);
+      const ref = refOnLine(
+        (snapshot.details as NativeToolDetails).text ?? "",
+        'button "Duplicate"',
+        0,
+      );
+      page.screenshotData = Buffer.alloc(96, 1);
+      const atBudget = await call(tools, "browser_screenshot", {});
+      assert.equal(atBudget.isError, undefined);
+      assert.equal((atBudget.details as NativeToolDetails).bytes, 96);
+      page.screenshotData = Buffer.alloc(97, 1);
+      const encodedOver = await call(tools, "browser_screenshot", {});
+      await expectToolError(encodedOver, "policy_denied");
+      assert.equal(encodedOver.content.length, 1, "encoded-over-budget screenshot returns no image content");
+
+      page.screenshotData = Buffer.from("PNGDATA");
+      const fresh = await call(tools, "browser_snapshot", { maxBytes: 128 });
+      const freshRef = refOnLine(
+        (fresh.details as NativeToolDetails).text ?? "",
+        'button "Duplicate"',
+        0,
+      );
+      page.screenshotHook = (target) => {
+        target.setUrl("https://denied.invalid/race?secret=SECRET_RACE");
+      };
+      const raced = await call(tools, "browser_screenshot", { ref: freshRef });
+      await expectToolError(raced, "policy_denied");
+      assert.equal(raced.content.length, 1, "raced screenshot returns no image content");
+      assert.equal(JSON.stringify(raced.details).includes("SECRET"), false);
+      const shotsBefore = page.locatorScreenshots.length;
+      await expectToolError(
+        call(tools, "browser_screenshot", { ref: freshRef }),
+        "policy_denied",
+      );
+      assert.equal(page.locatorScreenshots.length, shotsBefore, "raced screenshot is never replayed");
+    } finally {
+      await session.close();
+      engine.dispose();
+    }
   }
 });

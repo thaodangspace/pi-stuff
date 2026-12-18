@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import test from "node:test";
 
 import {
@@ -1327,6 +1328,8 @@ const ACTION_CONTENT_ENFORCEMENT: ActionContentEnforcementSupport = Object.freez
   frameOriginRevalidation: true,
   contentReadOriginRevalidation: true,
   outputOriginRevalidation: true,
+  refActionPreDispatch: true,
+  refActionPostDispatch: true,
   rejectsHistoryDestinations: true,
   rejectsPopupAdoption: true,
   rejectsUnsupportedActions: true,
@@ -1346,9 +1349,21 @@ class SessionActionPage extends FakePage implements SnapshotPage<SnapshotLocator
     { role: "main", children: [{ role: "button", name: "One", ref: "e1" }] },
   ];
   readonly childFrameUrls: string[] = [];
+  readonly locatorCounts = new Map<string, number>();
   snapshotHook?: (page: SessionActionPage) => void;
+  actionHook?: (page: SessionActionPage, action: "click" | "fill" | "select") => void;
+  screenshotHook?: (page: SessionActionPage) => void;
+  screenshotData: Uint8Array = Buffer.from("PNGDATA");
   actionAriaCalls = 0;
   actionGetByRefCalls = 0;
+  clickCalls = 0;
+  fillCalls = 0;
+  selectCalls = 0;
+  locatorScreenshotCalls = 0;
+  pageScreenshotCalls = 0;
+  readonly clickedRawRefs: string[] = [];
+  readonly filledValues: string[] = [];
+  readonly selectedValues: string[][] = [];
 
   constructor(identity: string) {
     super(identity, "about:blank");
@@ -1360,12 +1375,47 @@ class SessionActionPage extends FakePage implements SnapshotPage<SnapshotLocator
     return structuredClone(this.snapshotTree);
   }
 
-  getByRef(_ref: string): SnapshotLocator {
+  getByRef(ref: string): SnapshotLocator {
     this.actionGetByRefCalls += 1;
     return {
       ariaSnapshotJSON: async () => structuredClone(this.snapshotTree),
-      count: async () => 1,
-    };
+      count: async () => this.locatorCounts.get(ref) ?? 1,
+      click: async (_options: { timeout: number; signal: AbortSignal }) => {
+        this.clickCalls += 1;
+        this.clickedRawRefs.push(ref);
+        this.actionHook?.(this, "click");
+      },
+      fill: async (value: string, _options: { timeout: number; signal: AbortSignal }) => {
+        this.fillCalls += 1;
+        this.filledValues.push(value);
+        this.actionHook?.(this, "fill");
+      },
+      selectOption: async (
+        values: string[],
+        _options: { timeout: number; signal: AbortSignal },
+      ) => {
+        this.selectCalls += 1;
+        this.selectedValues.push([...values]);
+        this.actionHook?.(this, "select");
+        return [...values];
+      },
+      screenshot: async (_options: { type: "png"; timeout: number; signal: AbortSignal }) => {
+        this.locatorScreenshotCalls += 1;
+        this.screenshotHook?.(this);
+        return Buffer.from(this.screenshotData);
+      },
+    } as SnapshotLocator;
+  }
+
+  async screenshot(_options: {
+    type: "png";
+    timeout: number;
+    signal: AbortSignal;
+    fullPage?: boolean;
+  }): Promise<Uint8Array> {
+    this.pageScreenshotCalls += 1;
+    this.screenshotHook?.(this);
+    return Buffer.from(this.screenshotData);
   }
 
   frames(): Array<{
@@ -1393,7 +1443,15 @@ class SessionActionDriver extends FakeDriver {
   override enforcement: Partial<EnforcementSupport> = NO_PRE_REQUEST_ENFORCEMENT;
   readonly enforcementMode = "action-content" as const;
   actionContentEnforcement: Partial<ActionContentEnforcementSupport> = ACTION_CONTENT_ENFORCEMENT;
-  actionContentCapabilities: readonly string[] = ["navigate", "frames", "snapshot"];
+  actionContentCapabilities: readonly string[] = [
+    "navigate",
+    "frames",
+    "snapshot",
+    "click",
+    "type",
+    "select",
+    "screenshot",
+  ];
   readonly actionPages: SessionActionPage[] = [];
   actionGuardCalls = 0;
   navigateDestination?: (page: SessionActionPage) => void;
@@ -1479,7 +1537,23 @@ test("action/content mode requires explicit matching driver mode and guarantees 
   );
   assert.equal(missingCapability.createFreshCalls, 0);
 
-  for (const capability of ["history", "popups", "click", "type", "tabs", "close"]) {
+  const missingActionCapability = new SessionActionDriver();
+  missingActionCapability.actionContentCapabilities = ["navigate", "frames", "snapshot"];
+  const missingActionEngine = makeEngine(missingActionCapability);
+  await expectCode(
+    missingActionEngine.createSession({
+      policy: {
+        capabilities: ["navigate", "frames", "snapshot", "click"],
+        allowedOrigins: ["https://*.fixture.invalid"],
+        enforcementMode: "action-content",
+      },
+    }),
+    "unsupported_capability",
+  );
+  assert.equal(missingActionCapability.createFreshCalls, 0);
+  missingActionEngine.dispose();
+
+  for (const capability of ["history", "popups", "press", "scroll", "wait", "tabs", "close"]) {
     const driver = new SessionActionDriver();
     const engine = makeEngine(driver);
     await expectCode(
@@ -1667,5 +1741,136 @@ test("action/content takeover blocks automation and revalidates page/frame origi
   assert.notEqual(freshRef, oldRef);
   await session.close();
   assert.equal(page.closeCalls, 1);
+  engine.dispose();
+});
+
+test("action/content sessions enforce granted ref actions, screenshots, pause and peer isolation", async () => {
+  const driver = new SessionActionDriver();
+  const engine = makeEngine(driver);
+  const policy = makePolicy({
+    capabilities: ["navigate", "frames", "snapshot", "click", "type", "select", "screenshot"],
+    enforcementMode: "action-content",
+  });
+  const peerPolicy = makePolicy({
+    capabilities: ["navigate", "frames", "snapshot", "click", "type", "select", "screenshot"],
+    enforcementMode: "action-content",
+  });
+  const session = await engine.createSession({ policy });
+  const peer = await engine.createSession({ policy: peerPolicy });
+  const page = driver.actionPages[0];
+  const peerPage = driver.actionPages[1];
+  assert.ok(page);
+  assert.ok(peerPage);
+  const tab = session.ownedTabs()[0];
+  const peerTab = peer.ownedTabs()[0];
+  assert.ok(tab);
+  assert.ok(peerTab);
+
+  const nav = await session.navigate(tab.id, "https://www.fixture.invalid/form");
+  await peer.navigate(peerTab.id, "https://www.fixture.invalid/peer");
+  page.snapshotTree = [
+    {
+      role: "main",
+      children: [
+        { role: "button", name: "One", ref: "e1" },
+        { role: "textbox", name: "Note", ref: "e2" },
+        { role: "combobox", name: "Choice", ref: "e3" },
+      ],
+    },
+  ];
+  peerPage.snapshotTree = [
+    { role: "main", children: [{ role: "button", name: "Peer", ref: "e1" }] },
+  ];
+
+  const snap = await session.snapshot({ maxBytes: 16_384 });
+  const buttonRef = snapshotRefFor(snap.text, "One");
+  const clicked = await session.click({ tabId: tab.id, ref: buttonRef, timeoutMs: 800 });
+  assert.equal(clicked.generation, nav.generation);
+  assert.equal(page.clickCalls, 1);
+  assert.deepEqual(page.clickedRawRefs, ["e1"]);
+  await expectCode(session.click({ tabId: tab.id, ref: buttonRef }), "stale_ref");
+  assert.equal(page.clickCalls, 1);
+
+  const snap2 = await session.snapshot({ maxBytes: 16_384 });
+  const noteRef = snapshotRefFor(snap2.text, "One");
+  assert.notEqual(noteRef, buttonRef);
+  // Use the note control line explicitly.
+  const noteLine = snap2.text.split("\n").find((line) => line.includes('textbox "Note"'));
+  assert.ok(noteLine);
+  const noteRef2 = /\[ref=(r[0-9]+)\]/.exec(noteLine)?.[1];
+  assert.ok(noteRef2);
+  await session.type({ tabId: tab.id, ref: noteRef2, text: "SECRET_TYPED" });
+  assert.equal(page.fillCalls, 1);
+  assert.deepEqual(page.filledValues, ["SECRET_TYPED"]);
+
+  const snap3 = await session.snapshot({ maxBytes: 16_384 });
+  const choiceLine = snap3.text.split("\n").find((line) => line.includes('combobox "Choice"'));
+  assert.ok(choiceLine);
+  const choiceRef = /\[ref=(r[0-9]+)\]/.exec(choiceLine)?.[1];
+  assert.ok(choiceRef);
+  await session.select({ tabId: tab.id, ref: choiceRef, values: ["a", "SECRET_OPTION"] });
+  assert.equal(page.selectCalls, 1);
+  assert.deepEqual(page.selectedValues, [["a", "SECRET_OPTION"]]);
+
+  const pageShot = await session.screenshot({ tabId: tab.id });
+  assert.equal(page.pageScreenshotCalls, 1);
+  assert.equal(pageShot.bytes, Buffer.byteLength("PNGDATA"));
+  const snap4 = await session.snapshot({ maxBytes: 16_384 });
+  const shotRefLine = snap4.text.split("\n").find((line) => line.includes('button "One"'));
+  assert.ok(shotRefLine);
+  const shotRef = /\[ref=(r[0-9]+)\]/.exec(shotRefLine)?.[1];
+  assert.ok(shotRef);
+  const refShot = await session.screenshot({ tabId: tab.id, ref: shotRef, timeoutMs: 200 });
+  assert.equal(page.locatorScreenshotCalls, 1);
+  assert.equal(refShot.ref, shotRef);
+
+  const peerSnap = await peer.snapshot({ tabId: peerTab.id, maxBytes: 16_384 });
+  const peerRef = snapshotRefFor(peerSnap.text, "Peer");
+  await session.pause();
+  for (const operation of [
+    () => session.click({ tabId: tab.id, ref: shotRef }),
+    () => session.type({ tabId: tab.id, ref: shotRef, text: "SECRET_PAUSED" }),
+    () => session.select({ tabId: tab.id, ref: shotRef, values: ["SECRET_PAUSED"] }),
+    () => session.screenshot({ tabId: tab.id }),
+    () => session.screenshot({ tabId: tab.id, ref: shotRef }),
+  ]) {
+    await expectCode(operation(), "policy_denied");
+  }
+  assert.equal(page.clickCalls, 1);
+  assert.equal(page.fillCalls, 1);
+  assert.equal(page.selectCalls, 1);
+  assert.equal(page.pageScreenshotCalls, 1);
+  assert.equal(page.locatorScreenshotCalls, 1);
+  await peer.click({ tabId: peerTab.id, ref: peerRef });
+  assert.equal(peerPage.clickCalls, 1);
+  assert.equal(page.clickCalls, 1, "peer action never touches the paused session page");
+
+  await session.resume();
+  await expectCode(session.click({ tabId: tab.id, ref: shotRef }), "stale_ref");
+  const fresh = await session.snapshot({ maxBytes: 16_384 });
+  const freshRef = snapshotRefFor(fresh.text, "One");
+  page.locatorCounts.set("e1", 2);
+  await expectCode(session.click({ tabId: tab.id, ref: freshRef }), "stale_ref");
+  assert.equal(page.clickCalls, 1, "duplicate ref never dispatches");
+  page.locatorCounts.delete("e1");
+  page.actionHook = (target, action) => {
+    if (action === "click") target.setUrl("https://denied.invalid/race?secret=SECRET_RACE");
+  };
+  const raceError = await expectCode(
+    session.click({ tabId: tab.id, ref: freshRef }),
+    "policy_denied",
+  );
+  assert.equal(raceError.message.includes("SECRET"), false);
+  assert.equal(page.clickCalls, 2);
+  assert.equal(session.ownedTabs()[0]?.state, "uncertain");
+  await expectCode(session.click({ tabId: tab.id, ref: freshRef }), "outcome_unknown");
+  assert.equal(page.clickCalls, 2, "uncertain action is never replayed");
+
+  const report = await session.close();
+  assert.equal(report.closed, 1);
+  assert.equal(page.closeCalls, 1);
+  assert.equal(peerPage.closeCalls, 0);
+  await peer.close();
+  assert.equal(peerPage.closeCalls, 1);
   engine.dispose();
 });

@@ -66,13 +66,19 @@ export const NATIVE_ENFORCEMENT_MODES: readonly EnforcementMode[] = Object.freez
 
 /**
  * Capabilities the local Playwright action/content driver can enforce on a
- * verified owned page. History, popups and interactive actions stay excluded
- * and fail closed in this mode.
+ * verified owned page. Individually granted ref actions (`click`, `type`,
+ * `select`) and explicit bounded `screenshot` are supported on verified
+ * current refs/pages. History, popups, press/scroll/wait, tab management and
+ * close stay excluded and fail closed in this mode.
  */
 export const NATIVE_ACTION_CONTENT_CAPABILITIES = Object.freeze([
   "navigate",
   "frames",
   "snapshot",
+  "click",
+  "type",
+  "select",
+  "screenshot",
 ] as const);
 
 export type NativeActionContentCapability = (typeof NATIVE_ACTION_CONTENT_CAPABILITIES)[number];
@@ -175,6 +181,8 @@ export interface ActionContentEnforcementSupport {
   frameOriginRevalidation: boolean;
   contentReadOriginRevalidation: boolean;
   outputOriginRevalidation: boolean;
+  refActionPreDispatch: boolean;
+  refActionPostDispatch: boolean;
   rejectsHistoryDestinations: boolean;
   rejectsPopupAdoption: boolean;
   rejectsUnsupportedActions: boolean;
@@ -188,6 +196,8 @@ export const NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS: readonly ActionContentEnfor
   "frameOriginRevalidation",
   "contentReadOriginRevalidation",
   "outputOriginRevalidation",
+  "refActionPreDispatch",
+  "refActionPostDispatch",
   "rejectsHistoryDestinations",
   "rejectsPopupAdoption",
   "rejectsUnsupportedActions",
@@ -199,6 +209,8 @@ export const NATIVE_ACTION_CONTENT_ENFORCEMENT_DEFAULTS: ActionContentEnforcemen
   frameOriginRevalidation: false,
   contentReadOriginRevalidation: false,
   outputOriginRevalidation: false,
+  refActionPreDispatch: false,
+  refActionPostDispatch: false,
   rejectsHistoryDestinations: false,
   rejectsPopupAdoption: false,
   rejectsUnsupportedActions: false,
@@ -586,6 +598,8 @@ export function requiredActionContentEnforcement(
     frameOriginRevalidation: true,
     contentReadOriginRevalidation: true,
     outputOriginRevalidation: true,
+    refActionPreDispatch: true,
+    refActionPostDispatch: true,
     rejectsHistoryDestinations: true,
     rejectsPopupAdoption: true,
     rejectsUnsupportedActions: true,
