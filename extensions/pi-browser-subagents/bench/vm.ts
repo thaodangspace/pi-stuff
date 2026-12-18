@@ -1,8 +1,12 @@
 /**
- * Phase 2 VM feasibility probe (live, operator-approved only).
+ * Phase 2 VM feasibility probe and Phase 3 security gate (live,
+ * operator-approved only).
  *
- * `npm run test:vm -- --probe` fails closed before touching the VM, SSH, or a
- * browser unless every operator prerequisite below is explicitly supplied.
+ * `npm run test:vm -- --probe` and `npm run test:vm -- --security` fail closed
+ * before touching the VM, SSH, or a browser unless every operator prerequisite
+ * below is explicitly supplied. `--security` additionally keeps all live
+ * security evidence pending in this local-only phase: local synthetic fixtures
+ * are not browser evidence and never turn the live gate into a pass.
  * The report is redacted: it never contains endpoints, target names, profile
  * paths, page URLs/content, command output, secrets, or raw protocol data.
  */
@@ -55,6 +59,7 @@ export type ProbeCheckStatus = "passed" | "failed" | "blocked" | "not-run" | "op
 
 export interface VmProbeArgs {
   probe: boolean;
+  security: boolean;
   json: boolean;
   help: boolean;
 }
@@ -790,20 +795,149 @@ export async function runVmProbe(env: NodeJS.ProcessEnv = process.env): Promise<
   return report;
 }
 
+export interface VmSecurityChecks {
+  approval: ProbeCheckStatus;
+  livePrerequisites: ProbeCheckStatus;
+  localSyntheticFixtures: "not-run";
+  livePreRequestBlocking: "pending";
+  livePopupInitialBlocking: "pending";
+  livePeerHumanIsolation: "pending";
+  liveCancellationFaultHandling: "pending";
+  liveUnconfirmedCleanup: "pending";
+}
+
+export interface VmSecurityReport {
+  phase: 3;
+  mode: "security";
+  generatedAt: string;
+  status: "passed" | "failed" | "blocked";
+  redacted: true;
+  missing: string[];
+  pending: string[];
+  checks: VmSecurityChecks;
+  evidence: {
+    pins: {
+      playwrightCore: string;
+    };
+    local: {
+      runner: string;
+      kind: "synthetic-fixtures-only";
+      provesBrowserBehavior: false;
+    };
+    live: {
+      status: "pending";
+      externalAccessAttempted: false;
+    };
+  };
+  limitations: string[];
+}
+
+export const VM_SECURITY_PENDING = Object.freeze([
+  "live pre-request blocking proof (documents, redirects, frames and initial popup requests) with fixture-server counters",
+  "live owned-opener popup admission and peer/human tab isolation proof",
+  "live cancellation, crash, tunnel-loss, uncertain-outcome and unconfirmed-cleanup proof",
+]);
+
+/** Fail-closed Phase 3 live security gate; keeps all live evidence pending. */
+export async function runVmSecurity(env: NodeJS.ProcessEnv = process.env): Promise<VmSecurityReport> {
+  const report: VmSecurityReport = {
+    phase: 3,
+    mode: "security",
+    generatedAt: new Date().toISOString(),
+    status: "blocked",
+    redacted: true,
+    missing: [],
+    pending: [...VM_SECURITY_PENDING],
+    checks: {
+      approval: "not-run",
+      livePrerequisites: "not-run",
+      localSyntheticFixtures: "not-run",
+      livePreRequestBlocking: "pending",
+      livePopupInitialBlocking: "pending",
+      livePeerHumanIsolation: "pending",
+      liveCancellationFaultHandling: "pending",
+      liveUnconfirmedCleanup: "pending",
+    },
+    evidence: {
+      pins: {
+        playwrightCore: PLAYWRIGHT_CORE_PIN,
+      },
+      local: {
+        runner: "node --test test/session.test.ts test/policy.test.ts test/ownership.test.ts",
+        kind: "synthetic-fixtures-only",
+        provesBrowserBehavior: false,
+      },
+      live: {
+        status: "pending",
+        externalAccessAttempted: false,
+      },
+    },
+    limitations: [
+      "Local security tests use an in-memory synthetic driver and fixture counters; passing them does not prove real browser behavior.",
+      "Live Phase 3 security evidence is pending: this local-only phase refuses external access even when prerequisites are present and never reports a live pass.",
+      "Separate macOS principal negative probe and manual VNC takeover/handback remain unverified from earlier phases.",
+    ],
+  };
+  const parsed = parseProbeConfig(env);
+  if (!parsed.config) {
+    report.missing = parsed.missing;
+    report.checks.approval = "blocked";
+    report.checks.livePrerequisites = "blocked";
+    return report;
+  }
+  report.checks.approval = "passed";
+  report.checks.livePrerequisites = "passed";
+  // Live security enforcement proof is not implemented/authorized in this
+  // local-only phase; status stays blocked and no external command is attempted.
+  return report;
+}
+
+export function formatVmSecurityReport(report: VmSecurityReport): string {
+  const lines = [
+    `Phase 3 native VM security gate: status=${report.status} (redacted evidence)`,
+    `pins: playwright-core=${report.evidence.pins.playwrightCore}`,
+  ];
+  if (report.missing.length > 0) {
+    lines.push("missing operator prerequisites:");
+    for (const item of report.missing) lines.push(`- ${item}`);
+  }
+  lines.push("check status:");
+  for (const [name, status] of Object.entries(report.checks)) lines.push(`- ${name}: ${status}`);
+  lines.push("live security evidence pending (not passed):");
+  for (const item of report.pending) lines.push(`- ${item}`);
+  lines.push(
+    "local synthetic fixtures are verified separately with:",
+    `- ${report.evidence.local.runner} (synthetic only; does not prove browser behavior)`,
+  );
+  if (report.missing.length > 0) {
+    lines.push("No external command, SSH tunnel, browser connection, or live security check was attempted.");
+  } else {
+    lines.push("No external command, SSH tunnel, browser connection, or live security check was attempted; live evidence remains pending.");
+  }
+  if (report.limitations.length > 0) {
+    lines.push("limitations:");
+    for (const limitation of report.limitations) lines.push(`- ${limitation}`);
+  }
+  return lines.join("\n");
+}
+
 export function parseVmProbeArgs(argv: string[]): VmProbeArgs {
-  const options: VmProbeArgs = { probe: false, json: false, help: false };
+  const options: VmProbeArgs = { probe: false, security: false, json: false, help: false };
   for (const arg of argv) {
     if (arg === "--probe") options.probe = true;
+    else if (arg === "--security") options.security = true;
     else if (arg === "--json") options.json = true;
     else if (arg === "--help" || arg === "-h") options.help = true;
     else throw new Error(`unknown option: ${arg}`);
   }
+  if (options.probe && options.security) throw new Error("--probe and --security are mutually exclusive");
   return options;
 }
 
-const HELP = `Phase 2 native VM feasibility probe (live, operator-approved only).
+const HELP = `Phase 2 native VM feasibility probe and Phase 3 security gate (live, operator-approved only).
 
   npm run test:vm -- --probe
+  npm run test:vm -- --security
 
 Required environment (all fail-closed; see docs/native-rollout.md):
   ${VM_PROBE_ENV.approved}=1
@@ -815,9 +949,10 @@ Required environment (all fail-closed; see docs/native-rollout.md):
   ${VM_PROBE_ENV.operatorConfirm}=restart-login-retention,vnc
 
 Options
-  --probe    run the live probe only when every prerequisite is supplied
-  --json     print the redacted report as JSON
-  --help     show this help
+  --probe     run the live probe only when every prerequisite is supplied
+  --security  fail-closed Phase 3 live security gate (local-only phase keeps live evidence pending)
+  --json      print the redacted report as JSON
+  --help      show this help
 
 The report never includes endpoints, targets, profile paths, page content or command output.
 Pinned runtime: playwright-core ${PLAYWRIGHT_CORE_PIN}`;
@@ -875,9 +1010,14 @@ async function main(argv: string[]): Promise<number> {
     process.stdout.write(`${HELP}\n`);
     return 0;
   }
-  if (!options.probe) {
+  if (!options.probe && !options.security) {
     process.stderr.write(`${HELP}\n`);
     return 2;
+  }
+  if (options.security) {
+    const report = await runVmSecurity(process.env);
+    process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatVmSecurityReport(report)}\n`);
+    return report.status === "passed" ? 0 : report.status === "blocked" ? 2 : 1;
   }
   const report = await runVmProbe(process.env);
   process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatVmProbeReport(report)}\n`);

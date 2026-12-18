@@ -9,7 +9,11 @@ persistent-cookie login retention across restart passed on the dedicated test
 instance after correcting the test design (first-party HTTP response from an
 isolated loopback server). The separate-local-principal negative probe is not
 authorized and VNC takeover is not manually attested; the Phase 2 gate is
-**not passed** (see the Phase 2 section at the end). No external
+**not passed** (see the Phase 2 section at the end). Phase 3 adds an
+unregistered local fail-closed session/policy/ownership engine and the
+`test:vm -- --security` gate; local synthetic security fixtures pass, while all
+live security evidence remains **pending/not passed** and the live gate stays
+blocked (see the Phase 3 section at the end). No external
 launcher/security setting, shared default-profile Chrome, agent, setup or
 later-phase change was made. No tokens, credentials, page bodies, endpoints or
 profile file contents are recorded here.
@@ -572,3 +576,178 @@ first-party HTTP test design; separate-local-principal probe and VNC gates
 remain unproven; shared-profile login retention is not claimed by this narrow
 remediation. Do not expand permissions or switch any agent default before
 Phase 6.
+
+## Phase 3: Security and ownership (local synthetic evidence only; live evidence pending)
+
+Status: unregistered, fail-closed native session engine implemented locally
+with new `src/native/{policy,ownership,session}.ts` and
+`test/{policy,ownership,session}.test.ts`; `bench/vm.ts` adds the planned
+`test:vm -- --security` gate. No agent definition, registration, setup, index,
+connection code or other tests/tools were changed. No VM, SSH tunnel, Chrome,
+profile, token, account, permission or network access was attempted in this
+phase. **Local tests use an in-memory synthetic driver and fixture counters;
+they are not browser-behavior evidence.** Live Phase 3 security evidence is
+**pending** (never passed), the live VM gate remains blocked, and the separate
+macOS principal probe and manual VNC takeover/handback remain unverified/
+not-run from Phase 2.
+
+### Phase 3 public modules, types, fields and defaults (unregistered)
+
+- `src/native/policy.ts`
+  - Supported capabilities: `navigate`, `history`, `frames`, `popups`,
+    `snapshot`, `click`, `type`, `select`, `press`, `scroll`, `wait`, `tabs`,
+    `close`, `screenshot`. Known but native-unsupported (rejected/excluded):
+    `evaluate`, `upload`, `download`, `dialog`, `hover`, `network`, `console`,
+    `file_transfer`, `run_code`; unknown capabilities are denied fail-closed.
+  - Defaults: `NATIVE_POLICY_DEFAULTS.allowedSchemes = ["https"]` (only `http`
+    and `https` may be configured), `maxOutputBytes = 16384`;
+    `NATIVE_OUTPUT_LIMITS` 128..1048576 bytes. `NATIVE_ENFORCEMENT_DEFAULTS`
+    leaves every enforcement flag false so an undeclared guarantee fails closed.
+  - `normalizeNativePolicy(input)` returns `{ok:true, policy}` or
+    `{ok:false, code:"invalid_configuration"|"unsupported_capability", issues}`
+    and validates capabilities, origin patterns (`https://*.domain` matches
+    subdomains only; exact origins/ports allowed; apex needs an exact entry; no
+    credentials/paths/query), schemes and output bounds. `blockedOrigins` is
+    evaluated before `allowedOrigins`; empty allowlist denies all.
+  - Evaluation exports: `checkCapability`, `evaluateRequest`,
+    `evaluateNavigation`, `evaluateRedirect`, `evaluateFrame`, `evaluatePopup`
+    (requires `openerOwned === true` and popup capability),
+    `requiredEnforcement` (always pre-request navigation/redirects/frames/popup
+    initial + popup opener verification; history destination check when
+    `history` is present), `missingEnforcement`, `boundOutput` (UTF-8 byte
+    bound without splitting code points; non-string throws), and
+    `assessNativeAgent` / `partitionNativeAgents` to exclude unsupported or
+    under-enforced agents. Denied decisions use generic messages and never
+    echo URLs, origins or query secrets.
+- `src/native/ownership.ts`
+  - `OwnedTabInfo`: opaque `id`, `sessionId`, `state`
+    (`open`|`closed`|`lost`|`uncertain`), `generation` (default `0`),
+    `openerTabId`. `NativePageHandle`: `isClosed()`, `url()`, `close({runBeforeUnload?})`.
+  - `OwnershipRegistry({verifyPage, idFactory?})`: `verifyPage` is required
+    (driver-issued identity token, never URL/title/index); default IDs are
+    `tab_<uuid>` (opaque and log-safe). Methods: `registerFreshTab` (fresh/
+    unseen/verified only), `admitPopup` (owned open verified opener, popup
+    capability, allowed URL, fresh identity), `listTabs`, `getTab`,
+    `verifyForOperation`, `bumpGeneration`, `markUncertain`,
+    `markLostBySession`, `closeVerifiedTab`, `cleanupSession`.
+  - `CleanupReport`: `sessionId`, `closed`, `alreadyClosed`, `failed`, `lost`,
+    `unclosedTabIds`, `unconfirmed`, `cancelled`. `CloseTabOutcome`: `tab`,
+    `status: "closed"|"already_closed"`. Lost/unverified/failed pages are left
+    untouched and reported as unconfirmed; no browser/context-wide close API
+    exists in this module.
+- `src/native/session.ts`
+  - `NATIVE_SESSION_DEFAULTS`: `operationTimeoutMs = 15000`,
+    `cleanupTimeoutMs = 5000`.
+  - `SessionDriver` contract (public APIs only; no shared-context hooks):
+    `enforcement: Partial<EnforcementSupport>`; `createFreshPage`,
+    `verifyPage`, `installPageGuard(page, guard)`,
+    `installPopupListener(page, listener)`, `navigate(page, url, {signal})`,
+    `goBack`, `goForward`, `peekHistory(page, direction)` and
+    `onFault(listener)` (faults: `tunnel_lost`, `browser_crashed`,
+    `connection_closed`). Drivers must abort/deny before network access on any
+    guard denial, including redirects, frames and **initial popup requests**;
+    unsupported guarantees must be declared false.
+  - `NativeSessionEngine({driver, operationTimeoutMs?, cleanupTimeoutMs?,
+    onAudit?})`; `createSession({policy, signal?})` validates policy and all
+    required enforcement flags (`unsupported_enforcement`, no fresh page
+    created) before creating one fresh owned tab; `dispose()` unsubscribes
+    faults. `NativeSession`: `id` (`sess_<uuid>`), `backend: "native"`,
+    `state` (`active`|`paused`|`disconnected`|`closed`; connecting is internal),
+    `activeTabId`, `policy`, `ownedTabs()`, `navigate`, `back`, `forward`,
+    `openTab`, `closeTab`, `pause`, `resume`, `close`, `boundOutput`.
+  - `NativeSessionError` (`code`, `sessionErrorCode()`); error codes include
+    `invalid_configuration`, `policy_denied`, `unsupported_capability`,
+    `unsupported_enforcement`, `ownership_lost`, `connection_unavailable`,
+    `outcome_unknown`, `timeout`, `cancelled`, `stale_ref`,
+    `unconfirmed_cleanup`, `unexpected_error`. Messages are generic and do not
+    include endpoints, URLs, page content or raw driver errors.
+  - Operations/transitions serialize through a per-session queue. Fresh pages
+    are verified/owned; popups are admitted only for owned openers and allowed
+    policy; capability/origin/scheme/redirect/frame/history checks happen
+    before driver dispatch; history destinations are peeked and validated
+    before back/forward. Cancellation before dispatch returns `cancelled`
+    without driver access; cancellation/timeout/tunnel loss/crash after
+    dispatch returns `outcome_unknown` (or `connection_unavailable` when no
+    side effect) and never replays. Faults mark owned tabs `lost` untouched;
+    close/cleanup reports unconfirmed leftovers without closing lost or
+    unverified pages.
+  - `NativeAuditRecord`: `backend: "native"`, opaque `sessionId`, fixed
+    `operation` name, opaque `tabId` or null, `durationMs`, `outputBytes`,
+    `truncated`, `errorCode`, optional cleanup counts
+    (`closed/alreadyClosed/failed/lost/unclosed/unconfirmed/cancelled`). No
+    URLs, query strings, page bodies, credentials, raw protocol data or raw
+    driver messages are recorded.
+- `bench/vm.ts` (`--security`)
+  - `parseVmProbeArgs` adds `security` (mutually exclusive with `--probe`);
+    new `VmSecurityReport`/`runVmSecurity`/`formatVmSecurityReport` and
+    `VM_SECURITY_PENDING`. `--security` reuses the existing fail-closed
+    `parseProbeConfig` live prerequisites and performs no external command.
+    Missing prerequisites return `status=blocked` (exit `2`) listing the
+    missing `PI_VM_PROBE_*` inputs; even with prerequisites present this
+    local-only phase keeps all live security checks `pending` (not passed) and
+    still attempts no external access. Local synthetic fixtures are named but
+    not claimed as browser evidence.
+
+### Local synthetic verification (passed; not live evidence)
+
+Local tests use an in-memory driver with fixture-server counters (no sockets,
+network, Chrome, VM, profile or token) and positive/negative controls:
+
+- `test/policy.test.ts` (7 tests): default normalization; rejection of
+  evaluate/upload/hover/dialog/unknown capabilities and bad schemes/origins;
+  wildcard/exact/blocked origin/port/credential/scheme checks; no URL/secret in
+  denials; capability/redirect/frame/popup evaluation; enforcement flags
+  (including `preRequestPopupInitial` and `historyDestinationCheck`); agent
+  exclusion; UTF-8 output bound.
+- `test/ownership.test.ts` (7 tests): opaque IDs/verified fresh tabs; no
+  adoption of existing/rejected pages; owned-opener/policy popup admission;
+  cross-session close isolation; peer/human pages untouched; lost identity,
+  failed/ignored close as `outcome_unknown`; cleanup counts/unconfirmed;
+  mid-cleanup cancellation; generation/uncertainty behavior.
+- `test/session.test.ts` (12 tests): policy/enforcement fail-closed before page
+  creation; instrumentation failure cleanup; capability/URL denials before
+  driver access with positive counters; redirect and frame pre-request
+  blocking counters; history destination validation; popup initial request
+  blocking, owned-opener admission and unowned human popup non-adoption;
+  two-session and human isolation; serialized operations/transitions and
+  queued/pre-aborted cancellation; cancellation/timeout/tunnel-loss/crash
+  `outcome_unknown` with no replay and lost pages untouched; unconfirmed
+  cleanup for lost identity/failed close; tab/close capabilities and output
+  bound; audit records opaque/redacted (no URL/query/secret) and generic
+  driver-error redaction.
+
+Commands and results (from `extensions/pi-browser-subagents`, 2026-12-18;
+Node `v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck
+# pass (tsc --noEmit)
+npm test
+# pass: 88 tests, 0 failures
+node --test test/session.test.ts test/policy.test.ts test/ownership.test.ts
+# pass: 26 tests, 0 failures (12 + 7 + 7)
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --security
+# exit 2: status=blocked; lists missing PI_VM_PROBE_* prerequisites; live
+# security checks pending/not-run variants are pending; local fixtures
+# synthetic-only; "No external command, SSH tunnel, browser connection, or
+# live security check was attempted."
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --probe
+# exit 2: status=blocked; same fail-closed missing prerequisites and no external
+# command, SSH tunnel, or browser connection attempted
+cd ../.. && git diff --check
+# pass
+```
+
+### Explicitly pending live Phase 3 evidence (not passed)
+
+1. Live pre-request blocking proof for documents, redirects, frames and
+   **initial popup requests** with real fixture-server counters and no
+   shared-context hooks, using an approved live driver.
+2. Live owned-opener popup admission and peer/human tab isolation proof.
+3. Live cancellation, crash, tunnel-loss, uncertain-outcome and
+   unconfirmed-cleanup behavior, including retained peer/human tabs.
+4. Separate-local-principal negative access proof and manual VNC
+   takeover/handback attestation (carried from Phase 2; still not run).
+5. `npm run test:vm -- --security` cannot pass live until those checks exist
+   and are authorized; the Phase 3 live gate remains **blocked**. Do not use
+   the local in-memory fixture results as browser-behavior or rollout evidence.

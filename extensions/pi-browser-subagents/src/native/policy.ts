@@ -1,0 +1,556 @@
+/**
+ * Native browser policy (Phase 3, unregistered and fail-closed).
+ *
+ * Pure capability, scheme, origin, frame, redirect, popup, output and agent
+ * eligibility checks. Nothing here talks to a browser or network; callers must
+ * still prove that the enforcement layer blocks requests before access.
+ */
+import { Buffer } from "node:buffer";
+
+export type NativeErrorCode =
+  | "invalid_configuration"
+  | "policy_denied"
+  | "unsupported_capability"
+  | "unsupported_enforcement"
+  | "ownership_lost"
+  | "connection_unavailable"
+  | "outcome_unknown"
+  | "timeout"
+  | "cancelled"
+  | "stale_ref"
+  | "unconfirmed_cleanup"
+  | "unexpected_error";
+
+export const NATIVE_CAPABILITIES = [
+  "navigate",
+  "history",
+  "frames",
+  "popups",
+  "snapshot",
+  "click",
+  "type",
+  "select",
+  "press",
+  "scroll",
+  "wait",
+  "tabs",
+  "close",
+  "screenshot",
+] as const;
+
+export type NativeCapability = (typeof NATIVE_CAPABILITIES)[number];
+
+/** Known but not approved for the native engine in this phase. */
+export const NATIVE_UNSUPPORTED_CAPABILITIES = [
+  "evaluate",
+  "upload",
+  "download",
+  "dialog",
+  "hover",
+  "network",
+  "console",
+  "file_transfer",
+  "run_code",
+] as const;
+
+const SUPPORTED_CAPABILITY_SET = new Set<string>(NATIVE_CAPABILITIES);
+const UNSUPPORTED_CAPABILITY_SET = new Set<string>(NATIVE_UNSUPPORTED_CAPABILITIES);
+const MAX_URL_LENGTH = 8_192;
+
+export const NATIVE_POLICY_DEFAULTS: Readonly<{
+  allowedSchemes: readonly ("http" | "https")[];
+  maxOutputBytes: number;
+}> = Object.freeze({
+  allowedSchemes: Object.freeze(["https"] as ("http" | "https")[]),
+  maxOutputBytes: 16_384,
+});
+
+export const NATIVE_OUTPUT_LIMITS = Object.freeze({
+  minBytes: 128,
+  maxBytes: 1_048_576,
+});
+
+export interface NativePolicyInput {
+  capabilities: readonly string[];
+  allowedOrigins: readonly string[];
+  blockedOrigins?: readonly string[];
+  allowedSchemes?: readonly string[];
+  maxOutputBytes?: number;
+}
+
+export interface NormalizedNativePolicy {
+  readonly capabilities: readonly NativeCapability[];
+  readonly allowedOrigins: readonly string[];
+  readonly blockedOrigins: readonly string[];
+  readonly allowedSchemes: readonly ("http" | "https")[];
+  readonly maxOutputBytes: number;
+}
+
+export type PolicyParseResult =
+  | { ok: true; policy: NormalizedNativePolicy }
+  | { ok: false; code: "invalid_configuration" | "unsupported_capability"; issues: string[] };
+
+export interface PolicyAllowed {
+  allowed: true;
+  normalizedUrl: string;
+  origin: string;
+}
+
+export interface PolicyDenied {
+  allowed: false;
+  code: NativeErrorCode;
+  message: string;
+}
+
+export type PolicyDecision = PolicyAllowed | PolicyDenied;
+
+export type CapabilityDecision =
+  | { allowed: true }
+  | { allowed: false; code: "policy_denied" | "unsupported_capability"; message: string };
+
+export interface EnforcementSupport {
+  preRequestNavigation: boolean;
+  preRequestRedirects: boolean;
+  preRequestFrames: boolean;
+  preRequestPopupInitial: boolean;
+  historyDestinationCheck: boolean;
+  popupOpenerVerification: boolean;
+}
+
+export type EnforcementKey = keyof EnforcementSupport;
+
+export const NATIVE_ENFORCEMENT_DEFAULTS: EnforcementSupport = Object.freeze({
+  preRequestNavigation: false,
+  preRequestRedirects: false,
+  preRequestFrames: false,
+  preRequestPopupInitial: false,
+  historyDestinationCheck: false,
+  popupOpenerVerification: false,
+});
+
+const ENFORCEMENT_KEYS: readonly EnforcementKey[] = [
+  "preRequestNavigation",
+  "preRequestRedirects",
+  "preRequestFrames",
+  "preRequestPopupInitial",
+  "historyDestinationCheck",
+  "popupOpenerVerification",
+];
+
+export type RequestKind = "document" | "redirect" | "subframe" | "popup-initial";
+
+export interface RequestPolicyInput {
+  kind: RequestKind;
+  url: string;
+  openerOwned?: boolean;
+}
+
+interface ParsedOriginPattern {
+  scheme: "http" | "https";
+  wildcard: boolean;
+  host: string;
+  port: number;
+}
+
+const HOST_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const ORIGIN_PATTERN = /^(https?):\/\/(\*\.)?([^/?#@:\s]+)(?::([0-9]{1,5}))?\/?$/i;
+const IPV4_PATTERN = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function defaultPort(scheme: "http" | "https"): number {
+  return scheme === "https" ? 443 : 80;
+}
+
+function parseOriginPattern(raw: unknown): { normalized: string; parsed: ParsedOriginPattern } | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 255 || raw !== raw.trim()) return null;
+  const match = ORIGIN_PATTERN.exec(raw);
+  if (!match?.[1] || !match[3]) return null;
+  const scheme = match[1].toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return null;
+  const wildcard = match[2] === "*.";
+  const host = match[3].toLowerCase();
+  if (!HOST_PATTERN.test(host)) return null;
+  if (wildcard && (!host.includes(".") || IPV4_PATTERN.test(host))) return null;
+  const portText = match[4];
+  const explicitPort = portText === undefined ? null : Number(portText);
+  if (explicitPort !== null && (!Number.isInteger(explicitPort) || explicitPort < 1 || explicitPort > 65_535)) {
+    return null;
+  }
+  const port = explicitPort ?? defaultPort(scheme);
+  const normalized = `${scheme}://${wildcard ? "*." : ""}${host}${port === defaultPort(scheme) ? "" : `:${port}`}`;
+  return { normalized, parsed: { scheme, wildcard, host, port } };
+}
+
+function normalizeOriginList(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    const pattern = parseOriginPattern(item);
+    if (!pattern) return null;
+    if (seen.has(pattern.normalized)) continue;
+    seen.add(pattern.normalized);
+    patterns.push(pattern.normalized);
+  }
+  return patterns;
+}
+
+function parseSchemeList(value: unknown): { schemes: ("http" | "https")[] } | null {
+  if (!Array.isArray(value)) return null;
+  const schemes: ("http" | "https")[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (item !== "http" && item !== "https") return null;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    schemes.push(item);
+  }
+  return { schemes };
+}
+
+/** Validate and normalize agent policy input fail-closed. */
+export function normalizeNativePolicy(input: unknown): PolicyParseResult {
+  if (!isRecord(input)) {
+    return { ok: false, code: "invalid_configuration", issues: ["policy must be an object"] };
+  }
+  const issues: string[] = [];
+  let unsupportedCapability = false;
+
+  const rawCapabilities = input.capabilities;
+  const capabilities: NativeCapability[] = [];
+  if (!Array.isArray(rawCapabilities)) {
+    issues.push("capabilities must be an array");
+  } else {
+    const seen = new Set<string>();
+    for (const item of rawCapabilities) {
+      if (typeof item !== "string" || item.length === 0 || item.length > 64) {
+        issues.push("capability must be a non-empty string");
+        unsupportedCapability = true;
+        continue;
+      }
+      if (!SUPPORTED_CAPABILITY_SET.has(item)) {
+        unsupportedCapability = true;
+        issues.push(
+          UNSUPPORTED_CAPABILITY_SET.has(item)
+            ? "capability is not supported by the native backend"
+            : "capability is unknown and denied",
+        );
+        continue;
+      }
+      if (seen.has(item)) continue;
+      seen.add(item);
+      capabilities.push(item as NativeCapability);
+    }
+  }
+
+  const rawAllowedOrigins = input.allowedOrigins;
+  let allowedOrigins: string[] = [];
+  if (rawAllowedOrigins === undefined) {
+    issues.push("allowedOrigins is required");
+  } else {
+    const patterns = normalizeOriginList(rawAllowedOrigins);
+    if (!patterns) {
+      issues.push("invalid allowedOrigins pattern");
+    } else {
+      allowedOrigins = patterns;
+    }
+  }
+
+  let blockedOrigins: string[] = [];
+  if (input.blockedOrigins !== undefined) {
+    const normalized = normalizeOriginList(input.blockedOrigins);
+    if (!normalized) {
+      issues.push("invalid blockedOrigins pattern");
+    } else {
+      blockedOrigins = normalized;
+    }
+  }
+
+  let allowedSchemes: ("http" | "https")[] = [...NATIVE_POLICY_DEFAULTS.allowedSchemes];
+  if (input.allowedSchemes !== undefined) {
+    const normalized = parseSchemeList(input.allowedSchemes);
+    if (!normalized) {
+      issues.push("allowedSchemes may contain only http and https");
+    } else {
+      allowedSchemes = normalized.schemes;
+    }
+  }
+
+  let maxOutputBytes = NATIVE_POLICY_DEFAULTS.maxOutputBytes;
+  if (input.maxOutputBytes !== undefined) {
+    if (
+      typeof input.maxOutputBytes !== "number" ||
+      !Number.isInteger(input.maxOutputBytes) ||
+      input.maxOutputBytes < NATIVE_OUTPUT_LIMITS.minBytes ||
+      input.maxOutputBytes > NATIVE_OUTPUT_LIMITS.maxBytes
+    ) {
+      issues.push("maxOutputBytes is outside the supported range");
+    } else {
+      maxOutputBytes = input.maxOutputBytes;
+    }
+  }
+
+  if (issues.length > 0) {
+    return {
+      ok: false,
+      code: unsupportedCapability ? "unsupported_capability" : "invalid_configuration",
+      issues,
+    };
+  }
+
+  const policy: NormalizedNativePolicy = {
+    capabilities: Object.freeze([...capabilities]),
+    allowedOrigins: Object.freeze([...allowedOrigins]),
+    blockedOrigins: Object.freeze([...blockedOrigins]),
+    allowedSchemes: Object.freeze([...allowedSchemes]),
+    maxOutputBytes,
+  };
+  return { ok: true, policy: Object.freeze(policy) };
+}
+
+function matchesOrigin(pattern: ParsedOriginPattern, url: URL, scheme: "http" | "https"): boolean {
+  if (pattern.scheme !== scheme) return false;
+  const urlPort = url.port === "" ? defaultPort(scheme) : Number(url.port);
+  if (pattern.port !== urlPort) return false;
+  const host = url.hostname.toLowerCase();
+  if (!pattern.wildcard) return host === pattern.host;
+  return host.length > pattern.host.length + 1 && host.endsWith(`.${pattern.host}`);
+}
+
+function compiledMatches(patterns: readonly string[], url: URL, scheme: "http" | "https"): boolean {
+  for (const pattern of patterns) {
+    const parsed = parseOriginPattern(pattern);
+    if (parsed && matchesOrigin(parsed.parsed, url, scheme)) return true;
+  }
+  return false;
+}
+
+function denied(message = "Operation denied by policy"): PolicyDenied {
+  return { allowed: false, code: "policy_denied", message };
+}
+
+function allowUrl(policy: NormalizedNativePolicy, rawUrl: unknown): PolicyDecision {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > MAX_URL_LENGTH) {
+    return denied("URL is not permitted by policy");
+  }
+  if (/[\u0000-\u0020\u007f]/.test(rawUrl)) {
+    return denied("URL is not permitted by policy");
+  }
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return denied("URL is not permitted by policy");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return denied("URL scheme is not permitted by policy");
+  }
+  const scheme = url.protocol === "https:" ? "https" : "http";
+  if (!policy.allowedSchemes.includes(scheme)) {
+    return denied("URL scheme is not permitted by policy");
+  }
+  if (url.username !== "" || url.password !== "") {
+    return denied("URL credentials are not permitted by policy");
+  }
+  if (compiledMatches(policy.blockedOrigins, url, scheme)) {
+    return denied("URL origin is blocked by policy");
+  }
+  if (!compiledMatches(policy.allowedOrigins, url, scheme)) {
+    return denied("URL origin is not permitted by policy");
+  }
+  return { allowed: true, normalizedUrl: url.toString(), origin: url.origin };
+}
+
+export function checkCapability(policy: NormalizedNativePolicy, capability: string): CapabilityDecision {
+  if (!SUPPORTED_CAPABILITY_SET.has(capability)) {
+    return {
+      allowed: false,
+      code: "policy_denied",
+      message: "Capability is not supported by the native backend",
+    };
+  }
+  if (!policy.capabilities.includes(capability as NativeCapability)) {
+    return { allowed: false, code: "policy_denied", message: "Capability is not permitted by policy" };
+  }
+  return { allowed: true };
+}
+
+export function evaluateRequest(policy: NormalizedNativePolicy, input: unknown): PolicyDecision {
+  if (!isRecord(input)) return denied("Request is not permitted by policy");
+  const kind = input.kind;
+  const url = input.url;
+  if (kind === "document" || kind === "redirect") {
+    const capability = checkCapability(policy, "navigate");
+    if (!capability.allowed) return denied(capability.message);
+    return allowUrl(policy, url);
+  }
+  if (kind === "subframe") {
+    const capability = checkCapability(policy, "frames");
+    if (!capability.allowed) return denied(capability.message);
+    return allowUrl(policy, url);
+  }
+  if (kind === "popup-initial") {
+    if (input.openerOwned !== true) return denied("Popup opener is not an owned tab");
+    const capability = checkCapability(policy, "popups");
+    if (!capability.allowed) return denied(capability.message);
+    return allowUrl(policy, url);
+  }
+  return denied("Request kind is not supported by policy");
+}
+
+export function evaluateNavigation(policy: NormalizedNativePolicy, url: unknown): PolicyDecision {
+  return evaluateRequest(policy, { kind: "document", url });
+}
+
+export function evaluateRedirect(policy: NormalizedNativePolicy, url: unknown): PolicyDecision {
+  return evaluateRequest(policy, { kind: "redirect", url });
+}
+
+export function evaluateFrame(policy: NormalizedNativePolicy, url: unknown): PolicyDecision {
+  return evaluateRequest(policy, { kind: "subframe", url });
+}
+
+export function evaluatePopup(
+  policy: NormalizedNativePolicy,
+  url: unknown,
+  openerOwned: boolean,
+): PolicyDecision {
+  return evaluateRequest(policy, { kind: "popup-initial", url, openerOwned });
+}
+
+/** Enforcement the driver must declare before a policy may create a page. */
+export function requiredEnforcement(policy: Pick<NormalizedNativePolicy, "capabilities">): EnforcementSupport {
+  return {
+    preRequestNavigation: true,
+    preRequestRedirects: true,
+    preRequestFrames: true,
+    preRequestPopupInitial: true,
+    historyDestinationCheck: policy.capabilities.includes("history"),
+    popupOpenerVerification: true,
+  };
+}
+
+export function missingEnforcement(
+  required: EnforcementSupport,
+  support: Partial<EnforcementSupport> | undefined,
+): EnforcementKey[] {
+  const missing: EnforcementKey[] = [];
+  for (const key of ENFORCEMENT_KEYS) {
+    if (required[key] && support?.[key] !== true) missing.push(key);
+  }
+  return missing;
+}
+
+export interface BoundedOutput {
+  text: string;
+  bytes: number;
+  originalBytes: number;
+  truncated: boolean;
+  limitBytes: number;
+}
+
+/** Bound untrusted output by UTF-8 bytes without splitting a code point. */
+export function boundOutput(policy: Pick<NormalizedNativePolicy, "maxOutputBytes">, content: unknown): BoundedOutput {
+  if (typeof content !== "string") {
+    throw new TypeError("output must be a string");
+  }
+  const limitBytes = policy.maxOutputBytes;
+  const originalBytes = Buffer.byteLength(content, "utf8");
+  if (originalBytes <= limitBytes) {
+    return { text: content, bytes: originalBytes, originalBytes, truncated: false, limitBytes };
+  }
+  let text = "";
+  let bytes = 0;
+  for (const char of content) {
+    const charBytes = Buffer.byteLength(char, "utf8");
+    if (bytes + charBytes > limitBytes) break;
+    text += char;
+    bytes += charBytes;
+  }
+  return { text, bytes, originalBytes, truncated: true, limitBytes };
+}
+
+export interface AgentNativeRequirements {
+  agentId?: string;
+  capabilities: readonly string[];
+}
+
+export interface AgentNativeAssessment {
+  agentId: string;
+  eligible: boolean;
+  excluded: boolean;
+  reasons: string[];
+  unsupportedCapabilities: string[];
+}
+
+function safeLabel(value: unknown, fallback: string): string {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : fallback;
+}
+
+/** Exclude agents whose capabilities or enforcement support cannot be satisfied. */
+export function assessNativeAgent(
+  requirements: AgentNativeRequirements,
+  support: Partial<EnforcementSupport> | undefined,
+): AgentNativeAssessment {
+  const raw: Record<string, unknown> = isRecord(requirements) ? requirements : {};
+  const agentId = safeLabel(raw.agentId, "unknown");
+  const reasons: string[] = [];
+  const unsupportedCapabilities: string[] = [];
+  const supportedCapabilities: NativeCapability[] = [];
+  const seen = new Set<string>();
+  const rawCapabilities = raw.capabilities;
+
+  if (!Array.isArray(rawCapabilities)) {
+    reasons.push("invalid_capabilities");
+  } else {
+    for (const item of rawCapabilities) {
+      if (typeof item !== "string" || item.length === 0 || item.length > 64) {
+        reasons.push("invalid_capabilities");
+        continue;
+      }
+      if (seen.has(item)) continue;
+      seen.add(item);
+      if (!SUPPORTED_CAPABILITY_SET.has(item)) {
+        unsupportedCapabilities.push(safeLabel(item, "invalid"));
+        reasons.push("unsupported_capability");
+        continue;
+      }
+      supportedCapabilities.push(item as NativeCapability);
+    }
+  }
+  if (supportedCapabilities.length === 0 && !reasons.includes("invalid_capabilities")) {
+    reasons.push("no_supported_capabilities");
+  }
+  if (unsupportedCapabilities.length > 0 && !reasons.includes("unsupported_capability")) {
+    reasons.push("unsupported_capability");
+  }
+  const required = requiredEnforcement({ capabilities: supportedCapabilities });
+  for (const key of missingEnforcement(required, support)) {
+    reasons.push(`unsupported_enforcement:${key}`);
+  }
+  const uniqueReasons = [...new Set(reasons)];
+  return {
+    agentId,
+    eligible: uniqueReasons.length === 0,
+    excluded: uniqueReasons.length > 0,
+    reasons: uniqueReasons,
+    unsupportedCapabilities,
+  };
+}
+
+export function partitionNativeAgents(
+  agents: readonly AgentNativeRequirements[],
+  support: Partial<EnforcementSupport> | undefined,
+): { eligible: AgentNativeAssessment[]; excluded: AgentNativeAssessment[] } {
+  const eligible: AgentNativeAssessment[] = [];
+  const excluded: AgentNativeAssessment[] = [];
+  for (const agent of agents) {
+    const assessment = assessNativeAgent(agent, support);
+    if (assessment.eligible) eligible.push(assessment);
+    else excluded.push(assessment);
+  }
+  return { eligible, excluded };
+}

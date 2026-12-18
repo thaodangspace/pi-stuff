@@ -1,0 +1,1020 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  NativeSessionEngine,
+  NativeSessionError,
+  sessionErrorCode,
+  type DriverFaultKind,
+  type DriverOperationResult,
+  type NativeAuditRecord,
+  type NativeSession,
+  type PageGuardHandle,
+  type PopupAdmission,
+  type PopupEvent,
+  type PopupListener,
+  type PreRequestGuard,
+  type SessionDriver,
+} from "../src/native/session.ts";
+import type {
+  EnforcementSupport,
+  NativeErrorCode,
+  NativePolicyInput,
+  NormalizedNativePolicy,
+} from "../src/native/policy.ts";
+import { normalizeNativePolicy } from "../src/native/policy.ts";
+import type { CleanupReport, NativePageHandle, OwnedTabInfo } from "../src/native/ownership.ts";
+
+const ALL_ENFORCEMENT: EnforcementSupport = Object.freeze({
+  preRequestNavigation: true,
+  preRequestRedirects: true,
+  preRequestFrames: true,
+  preRequestPopupInitial: true,
+  historyDestinationCheck: true,
+  popupOpenerVerification: true,
+});
+
+interface RoutePlan {
+  redirects?: string[];
+  frames?: string[];
+}
+type NavigationHook = (url: string, signal: AbortSignal) => Promise<void>;
+type CloseMode = "ok" | "throw" | "ignore";
+
+function normalizeUrl(url: string): string {
+  try {
+    return new URL(url).toString();
+  } catch {
+    return url;
+  }
+}
+
+class FakePage implements NativePageHandle {
+  closed = false;
+  closeCalls = 0;
+  closeMode: CloseMode = "ok";
+  guard?: PreRequestGuard;
+  popupListener?: PopupListener;
+  #url: string;
+  readonly identity: string;
+
+  constructor(identity: string, url = "about:blank") {
+    this.identity = identity;
+    this.#url = url;
+  }
+
+  setUrl(url: string): void {
+    this.#url = url;
+  }
+
+  url(): string {
+    return this.#url;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  async close(_options?: { runBeforeUnload?: boolean }): Promise<void> {
+    this.closeCalls += 1;
+    if (this.closeMode === "throw") throw new Error("synthetic close failure with SECRET_DETAIL");
+    if (this.closeMode === "ignore") return;
+    this.closed = true;
+  }
+}
+
+class FakeDriver implements SessionDriver {
+  enforcement: Partial<EnforcementSupport> = ALL_ENFORCEMENT;
+  readonly pages: FakePage[] = [];
+  readonly identities = new Map<NativePageHandle, string>();
+  readonly routes = new Map<string, RoutePlan>();
+  readonly history = new Map<FakePage, { back?: string | null; forward?: string | null }>();
+  readonly serverCounts = new Map<string, number>();
+  readonly historyCounts = new Map<string, number>();
+
+  createFreshCalls = 0;
+  guardInstallCalls = 0;
+  guardDisposals = 0;
+  popupListenerInstallCalls = 0;
+  popupListenerDisposals = 0;
+  navigateCalls = 0;
+  goBackCalls = 0;
+  goForwardCalls = 0;
+  peekCalls = 0;
+  popupAttempts = 0;
+  externalPopupAttempts = 0;
+  faultUnsubscribeCalls = 0;
+
+  failNextGuardInstall = false;
+  failNextPopupListenerInstall = false;
+  navigationHook?: NavigationHook;
+  #idCounter = 0;
+  readonly #faultListeners = new Set<(fault: DriverFaultKind) => void>();
+
+  nextIdentity(): string {
+    this.#idCounter += 1;
+    return `identity_${this.#idCounter}`;
+  }
+
+  plan(url: string, plan: RoutePlan): void {
+    this.routes.set(normalizeUrl(url), plan);
+  }
+
+  setHistory(page: FakePage, direction: "back" | "forward", destination: string | null): void {
+    const entry = this.history.get(page) ?? {};
+    entry[direction] = destination;
+    this.history.set(page, entry);
+  }
+
+  #increment(map: Map<string, number>, url: string): void {
+    const key = normalizeUrl(url);
+    map.set(key, (map.get(key) ?? 0) + 1);
+  }
+
+  count(url: string): number {
+    return this.serverCounts.get(normalizeUrl(url)) ?? 0;
+  }
+
+  historyCount(url: string): number {
+    return this.historyCounts.get(normalizeUrl(url)) ?? 0;
+  }
+
+  async createFreshPage(): Promise<{ page: NativePageHandle; identity: string }> {
+    this.createFreshCalls += 1;
+    const identity = this.nextIdentity();
+    const page = new FakePage(identity);
+    this.identities.set(page, identity);
+    this.pages.push(page);
+    return { page, identity };
+  }
+
+  verifyPage(page: NativePageHandle, identity: string): boolean {
+    return this.identities.get(page) === identity;
+  }
+
+  revokeIdentity(page: FakePage): void {
+    this.identities.delete(page);
+  }
+
+  async installPageGuard(page: NativePageHandle, guard: PreRequestGuard): Promise<PageGuardHandle> {
+    this.guardInstallCalls += 1;
+    if (this.failNextGuardInstall) {
+      this.failNextGuardInstall = false;
+      throw new Error("synthetic guard install failure");
+    }
+    const fake = page as FakePage;
+    fake.guard = guard;
+    return {
+      dispose: () => {
+        this.guardDisposals += 1;
+        if (fake.guard === guard) fake.guard = undefined;
+      },
+    };
+  }
+
+  async installPopupListener(page: NativePageHandle, listener: PopupListener): Promise<() => void> {
+    this.popupListenerInstallCalls += 1;
+    if (this.failNextPopupListenerInstall) {
+      this.failNextPopupListenerInstall = false;
+      throw new Error("synthetic popup listener failure");
+    }
+    const fake = page as FakePage;
+    fake.popupListener = listener;
+    return () => {
+      this.popupListenerDisposals += 1;
+      if (fake.popupListener === listener) fake.popupListener = undefined;
+    };
+  }
+
+  async navigate(
+    page: NativePageHandle,
+    url: string,
+    options: { signal: AbortSignal },
+  ): Promise<DriverOperationResult> {
+    this.navigateCalls += 1;
+    const fake = page as FakePage;
+    if (!fake.guard) return { status: "blocked", code: "ownership_lost" };
+    const decision = await fake.guard({ kind: "document", url });
+    if (!decision.allowed) return { status: "blocked", code: decision.code };
+    this.#increment(this.serverCounts, decision.normalizedUrl);
+    fake.setUrl(decision.normalizedUrl);
+    if (this.navigationHook) await this.navigationHook(decision.normalizedUrl, options.signal);
+    const plan = this.routes.get(normalizeUrl(decision.normalizedUrl)) ?? {};
+    for (const target of plan.redirects ?? []) {
+      const redirect = await fake.guard({ kind: "redirect", url: target });
+      if (!redirect.allowed) return { status: "blocked", code: redirect.code };
+      this.#increment(this.serverCounts, redirect.normalizedUrl);
+      fake.setUrl(redirect.normalizedUrl);
+    }
+    for (const frameUrl of plan.frames ?? []) {
+      const frame = await fake.guard({ kind: "subframe", url: frameUrl });
+      if (!frame.allowed) return { status: "blocked", code: frame.code };
+      this.#increment(this.serverCounts, frame.normalizedUrl);
+    }
+    return { status: "ok" };
+  }
+
+  async goBack(page: NativePageHandle, options: { signal: AbortSignal }): Promise<DriverOperationResult> {
+    return this.#historyNavigate(page, "back", options);
+  }
+
+  async goForward(page: NativePageHandle, options: { signal: AbortSignal }): Promise<DriverOperationResult> {
+    return this.#historyNavigate(page, "forward", options);
+  }
+
+  #historyNavigate(
+    page: NativePageHandle,
+    direction: "back" | "forward",
+    options: { signal: AbortSignal },
+  ): DriverOperationResult {
+    if (direction === "back") this.goBackCalls += 1;
+    else this.goForwardCalls += 1;
+    if (options.signal.aborted) return { status: "cancelled" };
+    const destination = this.history.get(page as FakePage)?.[direction] ?? null;
+    if (typeof destination === "string") {
+      this.#increment(this.historyCounts, destination);
+      (page as FakePage).setUrl(normalizeUrl(destination));
+    }
+    return { status: "ok" };
+  }
+
+  async peekHistory(page: NativePageHandle, direction: "back" | "forward"): Promise<string | null> {
+    this.peekCalls += 1;
+    await Promise.resolve();
+    return this.history.get(page as FakePage)?.[direction] ?? null;
+  }
+
+  requestPopup(
+    opener: FakePage,
+    url: string,
+  ): Promise<{ admitted: boolean; code?: NativeErrorCode; tabId?: string; external?: boolean; popupPage?: FakePage }> {
+    return this.#requestPopup(opener, url);
+  }
+
+  async #requestPopup(
+    opener: FakePage,
+    url: string,
+  ): Promise<{ admitted: boolean; code?: NativeErrorCode; tabId?: string; external?: boolean; popupPage?: FakePage }> {
+    this.popupAttempts += 1;
+    if (!opener.guard) {
+      this.externalPopupAttempts += 1;
+      return { admitted: false, external: true };
+    }
+    const decision = await opener.guard({ kind: "popup-initial", url });
+    if (!decision.allowed) return { admitted: false, code: decision.code };
+    this.#increment(this.serverCounts, decision.normalizedUrl);
+    const identity = this.nextIdentity();
+    const popupPage = new FakePage(identity, decision.normalizedUrl);
+    this.identities.set(popupPage, identity);
+    this.pages.push(popupPage);
+    if (!opener.popupListener) return { admitted: false, code: "policy_denied", popupPage };
+    const admission: PopupAdmission = await opener.popupListener({
+      page: popupPage,
+      identity,
+      initialUrl: decision.normalizedUrl,
+    });
+    return { ...admission, popupPage };
+  }
+
+  onFault(listener: (fault: DriverFaultKind) => void): () => void {
+    this.#faultListeners.add(listener);
+    return () => {
+      this.faultUnsubscribeCalls += 1;
+      this.#faultListeners.delete(listener);
+    };
+  }
+
+  emitFault(fault: DriverFaultKind): void {
+    for (const listener of [...this.#faultListeners]) listener(fault);
+  }
+}
+
+function makePolicy(overrides: Partial<NativePolicyInput> & { capabilities: readonly string[] }): NormalizedNativePolicy {
+  const parsed = normalizeNativePolicy({
+    allowedOrigins: ["https://*.fixture.invalid"],
+    ...overrides,
+  });
+  assert.equal(parsed.ok, true, parsed.ok ? "" : parsed.issues.join(","));
+  if (!parsed.ok) throw new Error("invalid test policy");
+  return parsed.policy;
+}
+
+function makeEngine(driver: FakeDriver, options: Partial<{ operationTimeoutMs: number; cleanupTimeoutMs: number; onAudit: (record: NativeAuditRecord) => void }> = {}): NativeSessionEngine {
+  return new NativeSessionEngine({ driver, ...options });
+}
+
+async function expectCode(promise: Promise<unknown>, code: NativeErrorCode): Promise<NativeSessionError> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof NativeSessionError, `expected NativeSessionError(${code}), got ${String(caught)}`);
+  assert.equal(caught.code, code);
+  return caught;
+}
+
+async function readSession(driver: FakeDriver, policy: NormalizedNativePolicy): Promise<{ engine: NativeSessionEngine; session: NativeSession; page: FakePage }> {
+  const engine = makeEngine(driver);
+  const session = await engine.createSession({ policy });
+  const page = driver.pages[0];
+  assert.ok(page);
+  return { engine, session, page };
+}
+
+test("fails closed on invalid policy and missing enforcement before creating any page", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver);
+  await expectCode(
+    engine.createSession({ policy: { capabilities: ["navigate", "evaluate"], allowedOrigins: ["https://*.fixture.invalid"] } }),
+    "unsupported_capability",
+  );
+  assert.equal(driver.createFreshCalls, 0);
+  assert.equal(driver.guardInstallCalls, 0);
+
+  const basePolicy = { capabilities: ["navigate", "popups", "history"], allowedOrigins: ["https://*.fixture.invalid"] };
+  const requiredKeys: (keyof EnforcementSupport)[] = [
+    "preRequestNavigation",
+    "preRequestRedirects",
+    "preRequestFrames",
+    "preRequestPopupInitial",
+    "popupOpenerVerification",
+    "historyDestinationCheck",
+  ];
+  for (const key of requiredKeys) {
+    const missingDriver = new FakeDriver();
+    missingDriver.enforcement = { ...ALL_ENFORCEMENT, [key]: false };
+    const missingEngine = makeEngine(missingDriver);
+    const error = await expectCode(missingEngine.createSession({ policy: basePolicy }), "unsupported_enforcement");
+    assert.equal(error.message.includes("SECRET"), false);
+    assert.equal(missingDriver.createFreshCalls, 0, `no fresh page for missing ${key}`);
+    assert.equal(missingDriver.guardInstallCalls, 0);
+  }
+
+  // Missing popup initial request enforcement fails closed even when only popups are requested.
+  const popupDriver = new FakeDriver();
+  popupDriver.enforcement = { ...ALL_ENFORCEMENT, preRequestPopupInitial: false };
+  await expectCode(
+    makeEngine(popupDriver).createSession({
+      policy: { capabilities: ["navigate", "popups"], allowedOrigins: ["https://*.fixture.invalid"] },
+    }),
+    "unsupported_enforcement",
+  );
+  assert.equal(popupDriver.createFreshCalls, 0);
+
+  const badDriver = {} as unknown as SessionDriver;
+  assert.throws(() => new NativeSessionEngine({ driver: badDriver }), (error: unknown) => {
+    return error instanceof NativeSessionError && error.code === "invalid_configuration";
+  });
+
+  const engineDriver = new FakeDriver();
+  const validEngine = makeEngine(engineDriver);
+  await expectCode(
+    validEngine.createSession({ policy: basePolicy, signal: AbortSignal.abort() }),
+    "cancelled",
+  );
+  assert.equal(engineDriver.createFreshCalls, 0);
+});
+
+test("fresh page setup installs guards/listeners and fails closed cleanly on instrumentation failure", async () => {
+  const driver = new FakeDriver();
+  const humanPage = new FakePage("human_identity");
+  const { session, page } = await readSession(driver, makePolicy({ capabilities: ["navigate"] }));
+  assert.equal(session.state, "active");
+  assert.equal(session.backend, "native");
+  assert.match(session.id, /^sess_/);
+  assert.equal(session.id.includes("fixture"), false);
+  const tabs = session.ownedTabs();
+  assert.equal(tabs.length, 1);
+  assert.equal(tabs[0]?.state, "open");
+  assert.equal(tabs[0]?.id, session.activeTabId);
+  assert.equal(tabs[0]?.id.includes("fixture"), false);
+  assert.equal(driver.createFreshCalls, 1);
+  assert.equal(driver.guardInstallCalls, 1);
+  assert.equal(driver.popupListenerInstallCalls, 1);
+  assert.ok(page.guard);
+  assert.ok(page.popupListener);
+  assert.equal(humanPage.closeCalls, 0);
+  await session.close();
+  assert.equal(humanPage.closeCalls, 0);
+  assert.equal(driver.guardDisposals, 1);
+  assert.equal(driver.popupListenerDisposals, 1);
+
+  const guardFailDriver = new FakeDriver();
+  guardFailDriver.failNextGuardInstall = true;
+  const guardFailEngine = makeEngine(guardFailDriver);
+  await expectCode(
+    guardFailEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) }),
+    "unsupported_enforcement",
+  );
+  assert.equal(guardFailDriver.pages[0]?.closeCalls, 1, "verified fresh page is closed on setup failure");
+  assert.equal(guardFailDriver.pages[0]?.closed, true);
+
+  const listenerFailDriver = new FakeDriver();
+  listenerFailDriver.failNextPopupListenerInstall = true;
+  const listenerFailEngine = makeEngine(listenerFailDriver);
+  await expectCode(
+    listenerFailEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) }),
+    "unsupported_enforcement",
+  );
+  assert.equal(listenerFailDriver.pages[0]?.closeCalls, 1);
+  assert.equal(listenerFailDriver.pages[0]?.closed, true);
+  assert.equal(listenerFailDriver.guardDisposals, 1);
+});
+
+test("enforces capabilities and URL policy before driver access, with positive and negative controls", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver);
+  const session = await engine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const page = driver.pages[0];
+  assert.ok(page);
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+
+  const allowedUrl = "https://www.fixture.invalid/start?token=SECRET_QUERY#SECRET_FRAG";
+  const ok = await session.navigate(tab.id, allowedUrl);
+  assert.equal(ok.tabId, tab.id);
+  assert.equal(ok.generation, 1);
+  assert.equal(driver.count(allowedUrl), 1);
+
+  for (const deniedUrl of [
+    "https://denied.invalid/steal?token=SECRET_QUERY",
+    "javascript:alert('SECRET_QUERY')",
+    "data:text/html,SECRET_QUERY",
+    "file:///etc/passwd",
+    "about:blank",
+    "https://www.fixture.invalid:444/",
+  ]) {
+    const error = await expectCode(session.navigate(tab.id, deniedUrl), "policy_denied");
+    assert.equal(error.message.includes("SECRET_QUERY"), false);
+    assert.equal(error.message.includes("denied.invalid"), false);
+    assert.equal(driver.count(deniedUrl), 0);
+  }
+  assert.equal(driver.navigateCalls, 1);
+  assert.equal(session.ownedTabs()[0]?.generation, 1);
+
+  const noNavigateDriver = new FakeDriver();
+  const noNavigateEngine = makeEngine(noNavigateDriver);
+  const noNavigateSession = await noNavigateEngine.createSession({
+    policy: makePolicy({ capabilities: [] }),
+  });
+  const noNavigateTab = noNavigateSession.ownedTabs()[0];
+  assert.ok(noNavigateTab);
+  await expectCode(noNavigateSession.navigate(noNavigateTab.id, "https://www.fixture.invalid/"), "policy_denied");
+  assert.equal(noNavigateDriver.navigateCalls, 0);
+  assert.equal(noNavigateDriver.count("https://www.fixture.invalid/"), 0);
+
+  const rawFailureDriver = new FakeDriver();
+  rawFailureDriver.navigationHook = async () => {
+    throw new Error("SECRET_RAW_DRIVER_ERROR");
+  };
+  const rawEngine = makeEngine(rawFailureDriver);
+  const rawSession = await rawEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const rawTab = rawSession.ownedTabs()[0];
+  assert.ok(rawTab);
+  const rawError = await expectCode(rawSession.navigate(rawTab.id, "https://www.fixture.invalid/"), "unexpected_error");
+  assert.equal(rawError.message.includes("SECRET_RAW_DRIVER_ERROR"), false);
+});
+
+test("redirect and frame requests are blocked before access using fixture counters", async () => {
+  const positiveDriver = new FakeDriver();
+  const positiveEngine = makeEngine(positiveDriver);
+  const positive = await positiveEngine.createSession({
+    policy: makePolicy({ capabilities: ["navigate", "frames"] }),
+  });
+  const positiveTab = positive.ownedTabs()[0];
+  assert.ok(positiveTab);
+  const startUrl = "https://www.fixture.invalid/start";
+  const redirectUrl = "https://www.fixture.invalid/next";
+  const frameUrl = "https://www.fixture.invalid/frame";
+  positiveDriver.plan(startUrl, { redirects: [redirectUrl], frames: [frameUrl] });
+  const okOutcome = await positive.navigate(positiveTab.id, startUrl);
+  assert.equal(okOutcome.generation, 1);
+  assert.equal(positiveDriver.count(startUrl), 1);
+  assert.equal(positiveDriver.count(redirectUrl), 1);
+  assert.equal(positiveDriver.count(frameUrl), 1);
+
+  const redirectDriver = new FakeDriver();
+  const redirectEngine = makeEngine(redirectDriver);
+  const redirectSession = await redirectEngine.createSession({
+    policy: makePolicy({ capabilities: ["navigate", "frames"] }),
+  });
+  const redirectTab = redirectSession.ownedTabs()[0];
+  assert.ok(redirectTab);
+  const deniedRedirect = "https://denied.invalid/next?secret=SECRET";
+  redirectDriver.plan(startUrl, { redirects: [deniedRedirect] });
+  await expectCode(redirectSession.navigate(redirectTab.id, startUrl), "policy_denied");
+  assert.equal(redirectDriver.count(startUrl), 1);
+  assert.equal(redirectDriver.count(deniedRedirect), 0, "redirect target blocked before request");
+
+  const noFramesDriver = new FakeDriver();
+  const noFramesEngine = makeEngine(noFramesDriver);
+  const noFrames = await noFramesEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const noFramesTab = noFrames.ownedTabs()[0];
+  assert.ok(noFramesTab);
+  noFramesDriver.plan(startUrl, { frames: [frameUrl] });
+  await expectCode(noFrames.navigate(noFramesTab.id, startUrl), "policy_denied");
+  assert.equal(noFramesDriver.count(startUrl), 1);
+  assert.equal(noFramesDriver.count(frameUrl), 0, "frame blocked before request without frames capability");
+
+  const deniedFrameDriver = new FakeDriver();
+  const deniedFrameEngine = makeEngine(deniedFrameDriver);
+  const deniedFrame = await deniedFrameEngine.createSession({
+    policy: makePolicy({ capabilities: ["navigate", "frames"] }),
+  });
+  const deniedFrameTab = deniedFrame.ownedTabs()[0];
+  assert.ok(deniedFrameTab);
+  deniedFrameDriver.plan(startUrl, { frames: ["https://denied.invalid/frame"] });
+  await expectCode(deniedFrame.navigate(deniedFrameTab.id, startUrl), "policy_denied");
+  assert.equal(deniedFrameDriver.count("https://denied.invalid/frame"), 0);
+});
+
+test("history destinations are validated before back/forward and missing enforcement fails closed", async () => {
+  const driver = new FakeDriver();
+  const { session, page } = await readSession(driver, makePolicy({ capabilities: ["navigate", "history"] }));
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+
+  const allowedHistory = "https://www.fixture.invalid/previous";
+  driver.setHistory(page, "back", allowedHistory);
+  const outcome = await session.back(tab.id);
+  assert.equal(outcome.generation, 1);
+  assert.equal(driver.peekCalls, 1);
+  assert.equal(driver.goBackCalls, 1);
+  assert.equal(driver.historyCount(allowedHistory), 1);
+
+  driver.setHistory(page, "forward", "https://denied.invalid/forward");
+  driver.peekCalls = 0;
+  await expectCode(session.forward(tab.id), "policy_denied");
+  assert.equal(driver.peekCalls, 1);
+  assert.equal(driver.goForwardCalls, 0, "disallowed history target never navigates");
+  assert.equal(driver.historyCount("https://denied.invalid/forward"), 0);
+
+  driver.setHistory(page, "back", null);
+  driver.peekCalls = 0;
+  await expectCode(session.back(tab.id), "policy_denied");
+  assert.equal(driver.peekCalls, 1);
+  assert.equal(driver.goBackCalls, 1, "no additional back call when destination is missing");
+
+  const noHistoryDriver = new FakeDriver();
+  const noHistoryEngine = makeEngine(noHistoryDriver);
+  const noHistory = await noHistoryEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const noHistoryTab = noHistory.ownedTabs()[0];
+  assert.ok(noHistoryTab);
+  await expectCode(noHistory.back(noHistoryTab.id), "policy_denied");
+  assert.equal(noHistoryDriver.peekCalls, 0);
+  assert.equal(noHistoryDriver.goBackCalls, 0);
+});
+
+test("popups require an owned opener and approved policy before the initial request", async () => {
+  const driver = new FakeDriver();
+  const { session, page } = await readSession(driver, makePolicy({ capabilities: ["navigate", "popups", "tabs"] }));
+  const opener = session.ownedTabs()[0];
+  assert.ok(opener);
+  const popupUrl = "https://www.fixture.invalid/popup?token=SECRET";
+
+  const positive = await driver.requestPopup(page, popupUrl);
+  assert.equal(positive.admitted, true);
+  assert.ok(positive.tabId);
+  assert.equal(driver.count(popupUrl), 1);
+  assert.equal(driver.pages.length, 2, "popup page created after allowed initial request");
+  const tabs = session.ownedTabs();
+  assert.equal(tabs.length, 2);
+  const popupTab = tabs.find((tab) => tab.id === positive.tabId);
+  assert.ok(popupTab);
+  assert.equal(popupTab.openerTabId, opener.id);
+  assert.notEqual(popupTab.id, opener.id);
+  assert.equal(popupTab.id.includes("fixture"), false);
+  assert.ok(positive.popupPage?.guard, "popup page receives its own guard");
+  assert.equal(driver.guardInstallCalls, 2);
+  assert.equal(driver.popupListenerInstallCalls, 2);
+
+  const deniedOriginUrl = "https://denied.invalid/popup?token=SECRET";
+  const deniedOrigin = await driver.requestPopup(page, deniedOriginUrl);
+  assert.equal(deniedOrigin.admitted, false);
+  assert.equal(deniedOrigin.code, "policy_denied");
+  assert.equal(driver.count(deniedOriginUrl), 0);
+  assert.equal(driver.pages.length, 2, "denied popup never creates a page");
+
+  const noPopupDriver = new FakeDriver();
+  const noPopupEngine = makeEngine(noPopupDriver);
+  const noPopup = await noPopupEngine.createSession({
+    policy: makePolicy({ capabilities: ["navigate"] }),
+  });
+  const noPopupPage = noPopupDriver.pages[0];
+  assert.ok(noPopupPage);
+  const deniedCapability = await noPopupDriver.requestPopup(noPopupPage, "https://www.fixture.invalid/popup");
+  assert.equal(deniedCapability.admitted, false);
+  assert.equal(deniedCapability.code, "policy_denied");
+  assert.equal(noPopupDriver.count("https://www.fixture.invalid/popup"), 0);
+  assert.equal(noPopupDriver.pages.length, 1);
+  assert.equal(noPopup.ownedTabs().length, 1);
+
+  const humanPage = new FakePage("human_popup_identity");
+  const unowned = await driver.requestPopup(humanPage, "https://www.fixture.invalid/popup-human");
+  assert.equal(unowned.admitted, false);
+  assert.equal(unowned.external, true);
+  assert.equal(session.ownedTabs().length, 2, "human popup is never adopted");
+
+  driver.revokeIdentity(page);
+  const lostOpener = await driver.requestPopup(page, "https://www.fixture.invalid/popup-lost");
+  assert.equal(lostOpener.admitted, false);
+  assert.equal(lostOpener.code, "ownership_lost");
+  assert.equal(driver.count("https://www.fixture.invalid/popup-lost"), 0);
+  assert.equal(session.ownedTabs().length, 2);
+});
+
+test("peer and human tabs are isolated across sessions and cleanup closes only owned verified pages", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver);
+  const policy = makePolicy({ capabilities: ["navigate", "popups", "tabs", "close"] });
+  const sessionA = await engine.createSession({ policy });
+  const pageA = driver.pages[0];
+  assert.ok(pageA);
+  const sessionB = await engine.createSession({ policy });
+  const pageB = driver.pages[1];
+  assert.ok(pageB);
+  const humanPage = new FakePage("human_external_identity", "https://human.fixture.invalid/");
+
+  const tabA = sessionA.ownedTabs()[0];
+  const tabB = sessionB.ownedTabs()[0];
+  assert.ok(tabA);
+  assert.ok(tabB);
+  assert.notEqual(tabA.id, tabB.id);
+  assert.equal(tabA.sessionId, sessionA.id);
+  assert.equal(tabB.sessionId, sessionB.id);
+
+  await sessionA.navigate(tabA.id, "https://www.fixture.invalid/a");
+  await sessionB.navigate(tabB.id, "https://www.fixture.invalid/b");
+  assert.equal(driver.count("https://www.fixture.invalid/a"), 1);
+  assert.equal(driver.count("https://www.fixture.invalid/b"), 1);
+
+  // Session A cannot close or operate on session B's tab.
+  await expectCode(sessionA.closeTab(tabB.id), "ownership_lost");
+  assert.equal(pageB.closeCalls, 0);
+  assert.equal(pageB.closed, false);
+  await expectCode(sessionA.navigate(tabB.id, "https://www.fixture.invalid/x"), "ownership_lost");
+  assert.equal(driver.count("https://www.fixture.invalid/x"), 0);
+  assert.equal(sessionB.ownedTabs()[0]?.state, "open");
+
+  // Session B popup stays with B; A's tab list and pages are unchanged.
+  const popup = await driver.requestPopup(pageB, "https://www.fixture.invalid/b-popup");
+  assert.equal(popup.admitted, true);
+  assert.equal(sessionA.ownedTabs().length, 1);
+  assert.equal(sessionB.ownedTabs().length, 2);
+
+  // A human popup on an unowned page is ignored.
+  const humanPopup = await driver.requestPopup(humanPage, "https://www.fixture.invalid/human-popup");
+  assert.equal(humanPopup.admitted, false);
+  assert.equal(humanPopup.external, true);
+  assert.equal(humanPage.closeCalls, 0);
+
+  // Session A close closes only A's page; B and human remain intact.
+  const reportA = await sessionA.close();
+  assert.equal(reportA.closed, 1);
+  assert.equal(reportA.unconfirmed, false);
+  assert.equal(pageA.closeCalls, 1);
+  assert.equal(pageB.closeCalls, 0);
+  assert.equal(humanPage.closeCalls, 0);
+  assert.equal(sessionA.state, "closed");
+  assert.equal(sessionB.state, "active");
+  await sessionB.navigate(tabB.id, "https://www.fixture.invalid/b2");
+  assert.equal(driver.count("https://www.fixture.invalid/b2"), 1);
+
+  const reportB = await sessionB.close();
+  assert.equal(reportB.closed, 2);
+  assert.equal(pageB.closeCalls, 1);
+  assert.equal(popup.popupPage?.closeCalls, 1);
+  assert.equal(humanPage.closeCalls, 0);
+  assert.equal(humanPage.closed, false);
+  engine.dispose();
+  assert.equal(driver.faultUnsubscribeCalls, 1);
+});
+
+test("operations and transitions are serialized; queued cancellation never dispatches", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver);
+  const session = await engine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+
+  const startResolvers: Array<() => void> = [];
+  const releaseResolvers: Array<() => void> = [];
+  let hookCount = 0;
+  const waitStart = (index: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      startResolvers[index] = resolve;
+    });
+  driver.navigationHook = () =>
+    new Promise<void>((resolve) => {
+      const index = hookCount;
+      hookCount += 1;
+      releaseResolvers[index] = resolve;
+      startResolvers[index]?.();
+    });
+
+  const start1 = waitStart(0);
+  const start2 = waitStart(1);
+  const nav1 = session.navigate(tab.id, "https://www.fixture.invalid/one");
+  await start1;
+  const nav2 = session.navigate(tab.id, "https://www.fixture.invalid/two");
+  const pause = session.pause();
+  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  assert.equal(driver.navigateCalls, 1, "second navigation waits for the first");
+  assert.equal(session.state, "active", "pause waits behind queued operations");
+  assert.equal(session.ownedTabs()[0]?.generation, 0);
+  releaseResolvers[0]?.();
+  const first = await nav1;
+  assert.equal(first.generation, 1);
+  await start2;
+  assert.equal(driver.navigateCalls, 2);
+  assert.equal(session.state, "active", "pause still waits for the second navigation");
+  releaseResolvers[1]?.();
+  const second = await nav2;
+  assert.equal(second.generation, 2);
+  await pause;
+  assert.equal(session.state, "paused");
+  await expectCode(session.navigate(tab.id, "https://www.fixture.invalid/three"), "policy_denied");
+  assert.equal(driver.navigateCalls, 2);
+  await session.resume();
+  assert.equal(session.state, "active");
+
+  // Abort a queued operation before it starts: no driver call.
+  const start3 = waitStart(2);
+  const gated = session.navigate(tab.id, "https://www.fixture.invalid/four");
+  await start3;
+  const controller = new AbortController();
+  const queued = session.navigate(tab.id, "https://www.fixture.invalid/five", { signal: controller.signal });
+  controller.abort();
+  releaseResolvers[2]?.();
+  await gated;
+  await expectCode(queued, "cancelled");
+  assert.equal(driver.navigateCalls, 3, "cancelled queued operation never reached the driver");
+  assert.equal(driver.count("https://www.fixture.invalid/five"), 0);
+
+  // Pre-aborted operation fails before any dispatch.
+  await expectCode(
+    session.navigate(tab.id, "https://www.fixture.invalid/six", { signal: AbortSignal.abort() }),
+    "cancelled",
+  );
+  assert.equal(driver.navigateCalls, 3);
+  assert.equal(driver.count("https://www.fixture.invalid/six"), 0);
+  await session.close();
+});
+
+test("cancellation, timeout and tunnel loss mark uncertain outcomes without replay", async () => {
+  const cancelDriver = new FakeDriver();
+  let cancelStartedResolve!: () => void;
+  const cancelStarted = new Promise<void>((resolve) => {
+    cancelStartedResolve = resolve;
+  });
+  cancelDriver.navigationHook = (_url, signal) =>
+    new Promise<void>((_resolve, reject) => {
+      cancelStartedResolve();
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+  const cancelEngine = makeEngine(cancelDriver);
+  const cancelSession = await cancelEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const cancelTab = cancelSession.ownedTabs()[0];
+  assert.ok(cancelTab);
+  const controller = new AbortController();
+  const cancelled = cancelSession.navigate(cancelTab.id, "https://www.fixture.invalid/cancel", {
+    signal: controller.signal,
+  });
+  await cancelStarted;
+  controller.abort();
+  await expectCode(cancelled, "outcome_unknown");
+  assert.equal(cancelDriver.navigateCalls, 1);
+  assert.equal(cancelDriver.count("https://www.fixture.invalid/cancel"), 1);
+  assert.equal(cancelSession.ownedTabs()[0]?.state, "uncertain");
+  await expectCode(cancelSession.navigate(cancelTab.id, "https://www.fixture.invalid/cancel"), "outcome_unknown");
+  assert.equal(cancelDriver.navigateCalls, 1, "uncertain action is never replayed");
+  const retryReport = await cancelSession.close();
+  assert.equal(retryReport.closed, 1);
+  assert.equal(cancelDriver.pages[0]?.closeCalls, 1);
+
+  const timeoutDriver = new FakeDriver();
+  let timeoutStartedResolve!: () => void;
+  const timeoutStarted = new Promise<void>((resolve) => {
+    timeoutStartedResolve = resolve;
+  });
+  timeoutDriver.navigationHook = () => {
+    timeoutStartedResolve();
+    return new Promise<void>(() => {});
+  };
+  const timeoutEngine = makeEngine(timeoutDriver, { operationTimeoutMs: 40 });
+  const timeoutSession = await timeoutEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const timeoutTab = timeoutSession.ownedTabs()[0];
+  assert.ok(timeoutTab);
+  const timedOut = timeoutSession.navigate(timeoutTab.id, "https://www.fixture.invalid/timeout");
+  await timeoutStarted;
+  await expectCode(timedOut, "outcome_unknown");
+  assert.equal(timeoutSession.ownedTabs()[0]?.state, "uncertain");
+  await expectCode(timeoutSession.navigate(timeoutTab.id, "https://www.fixture.invalid/timeout"), "outcome_unknown");
+  assert.equal(timeoutDriver.navigateCalls, 1, "timed-out action is never replayed");
+  const timeoutReport = await timeoutSession.close();
+  assert.equal(timeoutReport.closed, 1);
+  assert.equal(timeoutDriver.pages[0]?.closeCalls, 1);
+
+  const faultDriver = new FakeDriver();
+  let faultStartedResolve!: () => void;
+  const faultStarted = new Promise<void>((resolve) => {
+    faultStartedResolve = resolve;
+  });
+  faultDriver.navigationHook = (_url, signal) => {
+    faultStartedResolve();
+    return new Promise<void>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("tunnel gone")), { once: true });
+    });
+  };
+  const faultEngine = makeEngine(faultDriver);
+  const faultSession = await faultEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const faultTab = faultSession.ownedTabs()[0];
+  const faultPage = faultDriver.pages[0];
+  assert.ok(faultTab);
+  assert.ok(faultPage);
+  const inFlight = faultSession.navigate(faultTab.id, "https://www.fixture.invalid/fault");
+  await faultStarted;
+  faultDriver.emitFault("tunnel_lost");
+  await expectCode(inFlight, "outcome_unknown");
+  assert.equal(faultSession.state, "disconnected");
+  assert.equal(faultSession.ownedTabs()[0]?.state, "lost");
+  assert.equal(faultPage.closeCalls, 0);
+  await expectCode(faultSession.navigate(faultTab.id, "https://www.fixture.invalid/after-fault"), "connection_unavailable");
+  assert.equal(faultDriver.navigateCalls, 1, "no replay after tunnel loss");
+  const faultReport = await faultSession.close();
+  assert.equal(faultReport.unconfirmed, true);
+  assert.equal(faultReport.lost, 1);
+  assert.deepEqual(faultReport.unclosedTabIds, [faultTab.id]);
+  assert.equal(faultPage.closeCalls, 0, "lost page is left untouched");
+  assert.equal(faultPage.closed, false);
+
+  const crashDriver = new FakeDriver();
+  const { session: crashSession } = await readSession(crashDriver, makePolicy({ capabilities: ["navigate"] }));
+  const crashPage = crashDriver.pages[0];
+  assert.ok(crashPage);
+  crashDriver.emitFault("browser_crashed");
+  assert.equal(crashSession.state, "disconnected");
+  assert.equal(crashSession.ownedTabs()[0]?.state, "lost");
+  const crashReport = await crashSession.close();
+  assert.equal(crashReport.unconfirmed, true);
+  assert.equal(crashReport.lost, 1);
+  assert.equal(crashPage.closeCalls, 0);
+  assert.equal(crashPage.closed, false);
+});
+
+test("cleanup reports unconfirmed outcomes for lost identity and failed closes", async () => {
+  const driver = new FakeDriver();
+  const { session, page } = await readSession(driver, makePolicy({ capabilities: ["navigate"] }));
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+  driver.revokeIdentity(page);
+  const report = await session.close();
+  assert.equal(report.closed, 0);
+  assert.equal(report.lost, 1);
+  assert.equal(report.unconfirmed, true);
+  assert.deepEqual(report.unclosedTabIds, [tab.id]);
+  assert.equal(page.closeCalls, 0);
+  assert.equal(page.closed, false);
+  assert.equal(session.state, "closed");
+
+  const failDriver = new FakeDriver();
+  const { session: failSession, page: failPage } = await readSession(failDriver, makePolicy({ capabilities: ["navigate"] }));
+  const failTab = failSession.ownedTabs()[0];
+  assert.ok(failTab);
+  failPage.closeMode = "throw";
+  const failReport = await failSession.close();
+  assert.equal(failReport.failed, 1);
+  assert.equal(failReport.unconfirmed, true);
+  assert.deepEqual(failReport.unclosedTabIds, [failTab.id]);
+  assert.equal(failPage.closeCalls, 1);
+  assert.equal(failPage.closed, false);
+  assert.equal(failSession.state, "closed");
+
+  const closeTabDriver = new FakeDriver();
+  const { session: closeTabSession, page: closeTabPage } = await readSession(
+    closeTabDriver,
+    makePolicy({ capabilities: ["navigate", "close"] }),
+  );
+  const closeTab = closeTabSession.ownedTabs()[0];
+  assert.ok(closeTab);
+  closeTabPage.closeMode = "throw";
+  await expectCode(closeTabSession.closeTab(closeTab.id), "outcome_unknown");
+  assert.equal(closeTabPage.closeCalls, 1);
+  assert.equal(closeTabPage.closed, false);
+  assert.equal(closeTabSession.ownedTabs()[0]?.state, "uncertain");
+  const cleanup = await closeTabSession.close();
+  assert.equal(cleanup.unconfirmed, true);
+  assert.equal(cleanup.failed, 1);
+  assert.equal(closeTabPage.closeCalls, 2);
+});
+
+test("capabilities for tabs/close and bounded output are enforced by the session", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver);
+  const session = await engine.createSession({
+    policy: makePolicy({ capabilities: ["navigate", "tabs", "close"], maxOutputBytes: 128 }),
+  });
+  const initial = session.ownedTabs()[0];
+  assert.ok(initial);
+  const opened = await session.openTab();
+  assert.equal(opened.id === initial.id, false);
+  assert.equal(opened.state, "open");
+  assert.equal(session.activeTabId, opened.id);
+  assert.equal(driver.createFreshCalls, 2);
+  await session.closeTab(opened.id);
+  assert.equal(driver.pages[1]?.closed, true);
+  assert.equal(driver.pages[1]?.closeCalls, 1);
+  assert.equal(session.activeTabId, initial.id);
+
+  const bounded = session.boundOutput("é".repeat(200));
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.bytes <= 128, true);
+  assert.equal(bounded.text.includes("\uFFFD"), false);
+  const small = session.boundOutput("ok");
+  assert.equal(small.text, "ok");
+  assert.equal(small.truncated, false);
+
+  const noCloseDriver = new FakeDriver();
+  const noCloseEngine = makeEngine(noCloseDriver);
+  const noClose = await noCloseEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const noCloseTab = noClose.ownedTabs()[0];
+  assert.ok(noCloseTab);
+  await expectCode(noClose.closeTab(noCloseTab.id), "policy_denied");
+  assert.equal(noCloseDriver.pages[0]?.closeCalls, 0);
+  const trustedCleanup = await noClose.close();
+  assert.equal(trustedCleanup.closed, 1);
+  assert.equal(noCloseDriver.pages[0]?.closeCalls, 1);
+});
+
+test("audit records stay opaque and redacted across success, denial and cleanup", async () => {
+  const theSecret = "SECRET_TOKEN_AUDIT_987";
+  const deniedOrigin = "https://denied.invalid/private";
+  const records: NativeAuditRecord[] = [];
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver, { onAudit: (record) => records.push(record) });
+  const session = await engine.createSession({
+    policy: makePolicy({
+      capabilities: ["navigate", "popups"],
+      allowedOrigins: ["https://*.fixture.invalid"],
+    }),
+  });
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+  const page = driver.pages[0];
+  assert.ok(page);
+
+  await session.navigate(tab.id, `https://www.fixture.invalid/page?token=${theSecret}#${theSecret}`);
+  await expectCode(
+    session.navigate(tab.id, `${deniedOrigin}/path?token=${theSecret}`),
+    "policy_denied",
+  );
+  await expectCode(
+    driver.requestPopup(page, `${deniedOrigin}/popup?token=${theSecret}`).then((result) => {
+      if (result.admitted) throw new Error("popup should not be admitted");
+      throw new NativeSessionError(result.code ?? "policy_denied", "popup denied");
+    }),
+    "policy_denied",
+  );
+  const report = await session.close();
+  assert.equal(report.closed, 1);
+
+  const allowedKeys = new Set([
+    "backend",
+    "sessionId",
+    "operation",
+    "tabId",
+    "durationMs",
+    "outputBytes",
+    "truncated",
+    "errorCode",
+    "cleanup",
+  ]);
+  assert.ok(records.length >= 3);
+  for (const record of records) {
+    assert.equal(record.backend, "native");
+    for (const key of Object.keys(record)) assert.equal(allowedKeys.has(key), true, `unexpected audit key ${key}`);
+    assert.equal(record.sessionId, session.id);
+    if (record.tabId !== null) assert.match(record.tabId, /^tab_/);
+    const serialized = JSON.stringify(record);
+    assert.equal(serialized.includes(theSecret), false);
+    assert.equal(serialized.includes("fixture.invalid"), false);
+    assert.equal(serialized.includes("denied.invalid"), false);
+    assert.equal(serialized.includes("token="), false);
+  }
+  const closeRecord = records.find((record) => record.operation === "close");
+  assert.ok(closeRecord);
+  assert.equal(closeRecord.cleanup?.closed, 1);
+  assert.equal(closeRecord.errorCode, null);
+
+  const funkyDriver = new FakeDriver();
+  const funkyRecords: NativeAuditRecord[] = [];
+  const funkyEngine = makeEngine(funkyDriver, { onAudit: (record) => funkyRecords.push(record) });
+  const funkySession = await funkyEngine.createSession({ policy: makePolicy({ capabilities: ["navigate"] }) });
+  const funkyTab = funkySession.ownedTabs()[0];
+  assert.ok(funkyTab);
+  await expectCode(funkySession.navigate(funkyTab.id, "javascript:alert('SECRET')"), "policy_denied");
+  assert.equal(JSON.stringify(funkyRecords).includes("SECRET"), false);
+  assert.equal(sessionErrorCode(new Error("SECRET")), "unexpected_error");
+});

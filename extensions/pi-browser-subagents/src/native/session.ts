@@ -1,0 +1,968 @@
+/**
+ * Fail-closed native browser session engine (Phase 3, unregistered).
+ *
+ * Serializes session transitions and operations, creates fresh owned pages,
+ * enforces policy before requests/operations through the driver contract,
+ * admits only policy-approved owned-opener popups, and closes only verified
+ * owned pages. Synthetic fixture tests exercise this contract; they do not
+ * prove real browser behavior or bypass live prerequisites.
+ */
+import { randomUUID } from "node:crypto";
+
+import {
+  OwnershipRegistry,
+  type CleanupReport,
+  type CloseTabOutcome,
+  type NativePageHandle,
+  type OwnedTabInfo,
+} from "./ownership.ts";
+import {
+  boundOutput,
+  checkCapability,
+  evaluateNavigation,
+  evaluateRequest,
+  missingEnforcement,
+  normalizeNativePolicy,
+  requiredEnforcement,
+  type BoundedOutput,
+  type EnforcementSupport,
+  type NativeErrorCode,
+  type NormalizedNativePolicy,
+  type PolicyDecision,
+  type PolicyParseResult,
+  type RequestKind,
+} from "./policy.ts";
+
+export type SessionState = "connecting" | "active" | "paused" | "disconnected" | "closed";
+
+export type DriverFaultKind = "tunnel_lost" | "browser_crashed" | "connection_closed";
+
+export interface FreshPage {
+  page: NativePageHandle;
+  identity: string;
+}
+
+export interface GuardedRequest {
+  kind: RequestKind;
+  url: string;
+}
+
+export type PreRequestGuard = (request: GuardedRequest) => PolicyDecision | Promise<PolicyDecision>;
+
+export interface PageGuardHandle {
+  dispose(): void;
+}
+
+export interface DriverOperationResult {
+  status: "ok" | "blocked" | "cancelled" | "failed";
+  code?: NativeErrorCode;
+}
+
+export interface PopupEvent {
+  page: NativePageHandle;
+  identity: string;
+  initialUrl: string;
+}
+
+export interface PopupAdmission {
+  admitted: boolean;
+  tabId?: string;
+  code?: NativeErrorCode;
+}
+
+export type PopupListener = (popup: PopupEvent) => Promise<PopupAdmission> | PopupAdmission;
+
+/**
+ * Trusted driver boundary. A driver must enforce the supplied guards before
+ * any network access (documents, redirects, frames and popup initial requests)
+ * and must declare any guarantee it cannot provide as false.
+ */
+export interface SessionDriver {
+  readonly enforcement: Partial<EnforcementSupport>;
+  createFreshPage(): Promise<FreshPage>;
+  verifyPage(page: NativePageHandle, identity: string): boolean;
+  installPageGuard(page: NativePageHandle, guard: PreRequestGuard): PageGuardHandle | Promise<PageGuardHandle>;
+  installPopupListener(page: NativePageHandle, listener: PopupListener): (() => void) | Promise<() => void>;
+  navigate(page: NativePageHandle, url: string, options: { signal: AbortSignal }): Promise<DriverOperationResult>;
+  goBack(page: NativePageHandle, options: { signal: AbortSignal }): Promise<DriverOperationResult>;
+  goForward(page: NativePageHandle, options: { signal: AbortSignal }): Promise<DriverOperationResult>;
+  peekHistory(page: NativePageHandle, direction: "back" | "forward"): Promise<string | null>;
+  onFault(listener: (fault: DriverFaultKind) => void): () => void;
+}
+
+export const NATIVE_SESSION_DEFAULTS = Object.freeze({
+  operationTimeoutMs: 15_000,
+  cleanupTimeoutMs: 5_000,
+});
+
+export interface NativeAuditCleanup {
+  readonly closed: number;
+  readonly alreadyClosed: number;
+  readonly failed: number;
+  readonly lost: number;
+  readonly unclosed: number;
+  readonly unconfirmed: boolean;
+  readonly cancelled: boolean;
+}
+
+/** Redacted observability record; never contains URLs, page content or secrets. */
+export interface NativeAuditRecord {
+  readonly backend: "native";
+  readonly sessionId: string;
+  readonly operation: string;
+  readonly tabId: string | null;
+  readonly durationMs: number;
+  readonly outputBytes: number;
+  readonly truncated: boolean;
+  readonly errorCode: NativeErrorCode | null;
+  readonly cleanup?: NativeAuditCleanup;
+}
+
+export interface NativeSessionEngineOptions {
+  driver: SessionDriver;
+  operationTimeoutMs?: number;
+  cleanupTimeoutMs?: number;
+  onAudit?: (record: NativeAuditRecord) => void;
+}
+
+export interface CreateSessionOptions {
+  policy: unknown;
+  signal?: AbortSignal;
+}
+
+export interface SessionOperationOptions {
+  signal?: AbortSignal;
+}
+
+export interface TabOutcome {
+  tabId: string;
+  generation: number;
+}
+
+export interface NativeSession {
+  readonly id: string;
+  readonly backend: "native";
+  readonly state: SessionState;
+  readonly activeTabId: string | null;
+  readonly policy: NormalizedNativePolicy;
+  ownedTabs(): OwnedTabInfo[];
+  navigate(tabId: string, url: string, options?: SessionOperationOptions): Promise<TabOutcome>;
+  back(tabId: string, options?: SessionOperationOptions): Promise<TabOutcome>;
+  forward(tabId: string, options?: SessionOperationOptions): Promise<TabOutcome>;
+  openTab(options?: SessionOperationOptions): Promise<OwnedTabInfo>;
+  closeTab(tabId: string, options?: SessionOperationOptions): Promise<CloseTabOutcome>;
+  pause(options?: SessionOperationOptions): Promise<void>;
+  resume(options?: SessionOperationOptions): Promise<void>;
+  close(options?: SessionOperationOptions): Promise<CleanupReport>;
+  boundOutput(content: unknown): BoundedOutput;
+}
+
+export class NativeSessionError extends Error {
+  readonly code: NativeErrorCode;
+
+  constructor(code: NativeErrorCode, message: string) {
+    super(message);
+    this.name = "NativeSessionError";
+    this.code = code;
+  }
+}
+
+export function sessionErrorCode(error: unknown): NativeErrorCode {
+  return error instanceof NativeSessionError ? error.code : "unexpected_error";
+}
+
+const KNOWN_ERROR_CODES = new Set<NativeErrorCode>([
+  "invalid_configuration",
+  "policy_denied",
+  "unsupported_capability",
+  "unsupported_enforcement",
+  "ownership_lost",
+  "connection_unavailable",
+  "outcome_unknown",
+  "timeout",
+  "cancelled",
+  "stale_ref",
+  "unconfirmed_cleanup",
+  "unexpected_error",
+]);
+
+const OPAQUE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function safeCode(value: unknown, fallback: NativeErrorCode): NativeErrorCode {
+  return typeof value === "string" && KNOWN_ERROR_CODES.has(value as NativeErrorCode)
+    ? (value as NativeErrorCode)
+    : fallback;
+}
+
+function normalizeError(error: unknown): NativeSessionError {
+  if (error instanceof NativeSessionError) return error;
+  return new NativeSessionError("unexpected_error", "Native session operation failed");
+}
+
+interface EngineContext {
+  driver: SessionDriver;
+  ownership: OwnershipRegistry;
+  operationTimeoutMs: number;
+  cleanupTimeoutMs: number;
+  onAudit?: (record: NativeAuditRecord) => void;
+  onSessionClosed(session: NativeSessionImpl): void;
+}
+
+interface SerializedResult<T> {
+  value: T;
+  outputBytes?: number;
+  truncated?: boolean;
+  auditErrorCode?: NativeErrorCode | null;
+  cleanup?: NativeAuditCleanup;
+}
+
+function cleanupAudit(report: CleanupReport): NativeAuditCleanup {
+  return {
+    closed: report.closed,
+    alreadyClosed: report.alreadyClosed,
+    failed: report.failed,
+    lost: report.lost,
+    unclosed: report.unclosedTabIds.length,
+    unconfirmed: report.unconfirmed,
+    cancelled: report.cancelled,
+  };
+}
+
+class NativeSessionImpl implements NativeSession {
+  readonly id = `sess_${randomUUID()}`;
+  readonly backend = "native" as const;
+  readonly #context: EngineContext;
+  readonly #policy: NormalizedNativePolicy;
+  #tail = Promise.resolve();
+  readonly #instruments = new Map<string, Array<() => void>>();
+  #state: SessionState = "connecting";
+  #activeTabId: string | null = null;
+  #fault: DriverFaultKind | null = null;
+  #activeController: AbortController | null = null;
+  #closeReport: CleanupReport | null = null;
+
+  constructor(context: EngineContext, policy: NormalizedNativePolicy) {
+    this.#context = context;
+    this.#policy = policy;
+  }
+
+  get state(): SessionState {
+    return this.#state;
+  }
+
+  get policy(): NormalizedNativePolicy {
+    return this.#policy;
+  }
+
+  get activeTabId(): string | null {
+    const tabs = this.#context.ownership.listTabs(this.id);
+    if (this.#activeTabId !== null) {
+      const current = tabs.find((tab) => tab.id === this.#activeTabId && tab.state === "open");
+      if (current) return current.id;
+    }
+    return tabs.find((tab) => tab.state === "open")?.id ?? null;
+  }
+
+  ownedTabs(): OwnedTabInfo[] {
+    return this.#context.ownership.listTabs(this.id);
+  }
+
+  async start(): Promise<void> {
+    const started = Date.now();
+    try {
+      const tab = await this.#createAndRegisterFreshTab();
+      if (this.#state !== "connecting" && this.#state !== "disconnected") {
+        throw new NativeSessionError("connection_unavailable", "Native session changed state during setup");
+      }
+      if (this.#fault || this.#state === "disconnected") {
+        this.#state = "closed";
+        await this.#context.ownership.cleanupSession(this.id);
+        throw new NativeSessionError("connection_unavailable", "Native connection was lost during setup");
+      }
+      this.#activeTabId = tab.id;
+      this.#state = "active";
+      this.#emitAudit({
+        operation: "session_open",
+        tabId: tab.id,
+        durationMs: Math.max(0, Date.now() - started),
+        outputBytes: 0,
+        truncated: false,
+        errorCode: null,
+      });
+    } catch (error) {
+      this.#state = "closed";
+      const mapped = normalizeError(error);
+      this.#emitAudit({
+        operation: "session_open",
+        tabId: null,
+        durationMs: Math.max(0, Date.now() - started),
+        outputBytes: 0,
+        truncated: false,
+        errorCode: mapped.code,
+      });
+      throw mapped;
+    }
+  }
+
+  #emitAudit(input: {
+    operation: string;
+    tabId: string | null;
+    durationMs: number;
+    outputBytes: number;
+    truncated: boolean;
+    errorCode: NativeErrorCode | null;
+    cleanup?: NativeAuditCleanup;
+  }): void {
+    const record: NativeAuditRecord = Object.freeze({
+      backend: "native" as const,
+      sessionId: this.id,
+      operation: input.operation,
+      tabId: input.tabId,
+      durationMs: Math.max(0, Math.round(input.durationMs)),
+      outputBytes: Math.max(0, Math.round(input.outputBytes)),
+      truncated: input.truncated,
+      errorCode: input.errorCode,
+      ...(input.cleanup ? { cleanup: Object.freeze({ ...input.cleanup }) } : {}),
+    });
+    if (!this.#context.onAudit) return;
+    try {
+      this.#context.onAudit(record);
+    } catch {
+      // Audit consumers must not affect session safety.
+    }
+  }
+
+  #auditTabId(tabId: string | null): string | null {
+    if (typeof tabId !== "string" || !OPAQUE_ID_PATTERN.test(tabId)) return null;
+    return this.#context.ownership.listTabs(this.id).some((tab) => tab.id === tabId) ? tabId : null;
+  }
+
+  #serialize<T>(
+    operation: string,
+    tabId: string | null,
+    signal: AbortSignal | undefined,
+    execute: () => Promise<SerializedResult<T>>,
+  ): Promise<T> {
+    const started = Date.now();
+    const previous = this.#tail;
+    let release!: () => void;
+    this.#tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return (async () => {
+      let outputBytes = 0;
+      let truncated = false;
+      let errorCode: NativeErrorCode | null = null;
+      let cleanup: NativeAuditCleanup | undefined;
+      try {
+        await previous;
+        if (signal?.aborted) {
+          throw new NativeSessionError("cancelled", "Operation cancelled before start");
+        }
+        const result = await execute();
+        outputBytes = result.outputBytes ?? 0;
+        truncated = result.truncated ?? false;
+        errorCode = result.auditErrorCode ?? null;
+        cleanup = result.cleanup;
+        return result.value;
+      } catch (error) {
+        const mapped = normalizeError(error);
+        errorCode = mapped.code;
+        throw mapped;
+      } finally {
+        release();
+        this.#emitAudit({
+          operation,
+          tabId: this.#auditTabId(tabId),
+          durationMs: Date.now() - started,
+          outputBytes,
+          truncated,
+          errorCode,
+          ...(cleanup ? { cleanup } : {}),
+        });
+      }
+    })();
+  }
+
+  #assertActive(): void {
+    if (this.#fault || this.#state === "disconnected") {
+      throw new NativeSessionError("connection_unavailable", "Native connection is unavailable");
+    }
+    if (this.#state !== "active") {
+      throw new NativeSessionError("policy_denied", "Native session is not active");
+    }
+  }
+
+  #requireCapability(capability: string): void {
+    const decision = checkCapability(this.#policy, capability);
+    if (!decision.allowed) {
+      throw new NativeSessionError("policy_denied", decision.message);
+    }
+  }
+
+  #makeGuard(tabId: string): PreRequestGuard {
+    return (request: GuardedRequest): PolicyDecision => {
+      if (this.#state !== "active") {
+        return {
+          allowed: false,
+          code: this.#fault || this.#state === "disconnected" ? "connection_unavailable" : "policy_denied",
+          message: "Native session is not active",
+        };
+      }
+      const verified = this.#context.ownership.verifyForOperation(tabId, this.id);
+      if (!verified.ok) {
+        return { allowed: false, code: verified.code, message: verified.message };
+      }
+      if (!isRecord(request) || typeof request.url !== "string") {
+        return { allowed: false, code: "policy_denied", message: "Request is not permitted by policy" };
+      }
+      if (request.kind === "popup-initial") {
+        return evaluateRequest(this.#policy, {
+          kind: "popup-initial",
+          url: request.url,
+          openerOwned: true,
+        });
+      }
+      return evaluateRequest(this.#policy, { kind: request.kind, url: request.url });
+    };
+  }
+
+  #makePopupListener(openerTabId: string): PopupListener {
+    return async (popup: PopupEvent): Promise<PopupAdmission> => {
+      try {
+        return await this.#serialize("popup", openerTabId, undefined, async () => {
+          this.#assertActive();
+          const opener = this.#context.ownership.verifyForOperation(openerTabId, this.id);
+          if (!opener.ok) throw new NativeSessionError(opener.code, opener.message);
+          if (!isRecord(popup) || typeof popup.identity !== "string" || typeof popup.initialUrl !== "string") {
+            throw new NativeSessionError("invalid_configuration", "Invalid popup event");
+          }
+          const admitted = this.#context.ownership.admitPopup({
+            sessionId: this.id,
+            openerTabId,
+            page: popup.page,
+            identity: popup.identity,
+            url: popup.initialUrl,
+            policy: this.#policy,
+          });
+          if (!admitted.ok) throw new NativeSessionError(admitted.code, admitted.message);
+          try {
+            await this.#installTabInstruments(admitted.tab.id, popup.page);
+          } catch (error) {
+            const closed = await this.#context.ownership.closeVerifiedTab(admitted.tab.id, this.id);
+            if (!closed.ok && closed.code === "outcome_unknown") {
+              throw new NativeSessionError("outcome_unknown", "Popup enforcement failed with uncertain cleanup");
+            }
+            throw error;
+          }
+          return { value: { admitted: true, tabId: admitted.tab.id } };
+        });
+      } catch (error) {
+        return { admitted: false, code: normalizeError(error).code };
+      }
+    };
+  }
+
+  async #installTabInstruments(tabId: string, page: NativePageHandle): Promise<void> {
+    let guard: PageGuardHandle | undefined;
+    try {
+      const result = await this.#context.driver.installPageGuard(page, this.#makeGuard(tabId));
+      if (!result || typeof result !== "object" || typeof result.dispose !== "function") {
+        throw new NativeSessionError("unsupported_enforcement", "Page request enforcement is unavailable");
+      }
+      guard = result;
+      const unsubscribe = await this.#context.driver.installPopupListener(page, this.#makePopupListener(tabId));
+      if (typeof unsubscribe !== "function") {
+        throw new NativeSessionError("unsupported_enforcement", "Popup opener enforcement is unavailable");
+      }
+      this.#instruments.set(tabId, [
+        () => {
+          try {
+            guard?.dispose();
+          } catch {
+            // Best-effort disposal of a closed page hook.
+          }
+        },
+        () => {
+          try {
+            unsubscribe();
+          } catch {
+            // Best-effort disposal of a closed page listener.
+          }
+        },
+      ]);
+    } catch (error) {
+      try {
+        guard?.dispose();
+      } catch {
+        // Ignore disposal failure; the enforcement error is what matters.
+      }
+      if (error instanceof NativeSessionError) throw error;
+      throw new NativeSessionError("unsupported_enforcement", "Required page enforcement is unavailable");
+    }
+  }
+
+  #disposeInstruments(tabId: string): void {
+    const disposers = this.#instruments.get(tabId);
+    if (!disposers) return;
+    this.#instruments.delete(tabId);
+    for (const dispose of disposers) {
+      try {
+        dispose();
+      } catch {
+        // Ignore best-effort hook cleanup.
+      }
+    }
+  }
+
+  async #createAndRegisterFreshTab(): Promise<OwnedTabInfo> {
+    let fresh: FreshPage;
+    try {
+      fresh = await this.#context.driver.createFreshPage();
+    } catch {
+      throw new NativeSessionError("connection_unavailable", "Native browser could not create a fresh tab");
+    }
+    if (!isRecord(fresh)) {
+      throw new NativeSessionError("connection_unavailable", "Native browser returned an invalid fresh tab");
+    }
+    const registered = this.#context.ownership.registerFreshTab({
+      sessionId: this.id,
+      page: fresh.page,
+      identity: fresh.identity,
+    });
+    if (!registered.ok) {
+      throw new NativeSessionError(registered.code, registered.message);
+    }
+    try {
+      await this.#installTabInstruments(registered.tab.id, fresh.page as NativePageHandle);
+    } catch (error) {
+      const closed = await this.#context.ownership.closeVerifiedTab(registered.tab.id, this.id);
+      this.#disposeInstruments(registered.tab.id);
+      if (!closed.ok && closed.code === "outcome_unknown") {
+        throw new NativeSessionError("outcome_unknown", "Page enforcement failed with uncertain cleanup");
+      }
+      throw error;
+    }
+    return registered.tab;
+  }
+
+  async #dispatchCall<T>(
+    sideEffect: boolean,
+    tabId: string | null,
+    signal: AbortSignal | undefined,
+    call: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw new NativeSessionError("cancelled", "Operation cancelled before dispatch");
+    }
+    const controller = new AbortController();
+    let timedOut = false;
+    let abortReason: unknown = null;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.#context.operationTimeoutMs);
+    timer.unref?.();
+    const onAbort = (): void => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.#activeController = controller;
+    let dispatched = false;
+    try {
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            abortReason = new Error("aborted");
+            reject(abortReason);
+          },
+          { once: true },
+        );
+      });
+      dispatched = true;
+      return await Promise.race([Promise.resolve().then(() => call(controller.signal)), abortPromise]);
+    } catch (error) {
+      if (error instanceof NativeSessionError) throw error;
+      const abortedByUs = error === abortReason || controller.signal.aborted || this.#fault !== null;
+      if (abortedByUs) {
+        if (sideEffect && dispatched && tabId) {
+          this.#context.ownership.markUncertain(tabId, this.id);
+          throw new NativeSessionError("outcome_unknown", "Operation outcome is uncertain");
+        }
+        if (timedOut) throw new NativeSessionError("timeout", "Operation timed out");
+        if (signal?.aborted) throw new NativeSessionError("cancelled", "Operation cancelled");
+        throw new NativeSessionError("connection_unavailable", "Native connection is unavailable");
+      }
+      throw new NativeSessionError("unexpected_error", "Native operation failed");
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (this.#activeController === controller) this.#activeController = null;
+    }
+  }
+
+  #driverResultError(result: DriverOperationResult): NativeSessionError | null {
+    if (!isRecord(result)) {
+      return new NativeSessionError("unexpected_error", "Native driver returned an invalid result");
+    }
+    if (result.status === "ok") return null;
+    if (result.status === "blocked") {
+      return new NativeSessionError(
+        safeCode(result.code, "policy_denied"),
+        "Operation denied by policy or ownership",
+      );
+    }
+    if (result.status === "cancelled") {
+      return new NativeSessionError("cancelled", "Operation was cancelled");
+    }
+    if (result.status === "failed") {
+      return new NativeSessionError(
+        safeCode(result.code, "connection_unavailable"),
+        "Native driver operation failed",
+      );
+    }
+    return new NativeSessionError("unexpected_error", "Native driver returned an invalid result");
+  }
+
+  async #callDriver(
+    sideEffect: boolean,
+    tabId: string,
+    signal: AbortSignal | undefined,
+    call: (signal: AbortSignal) => Promise<DriverOperationResult>,
+  ): Promise<void> {
+    const result = await this.#dispatchCall(sideEffect, tabId, signal, call);
+    const error = this.#driverResultError(result);
+    if (error) throw error;
+  }
+
+  #operationSignal(options: SessionOperationOptions | undefined): AbortSignal | undefined {
+    return options?.signal;
+  }
+
+  navigate(tabId: string, url: string, options?: SessionOperationOptions): Promise<TabOutcome> {
+    const signal = this.#operationSignal(options);
+    return this.#serialize("navigate", tabId, signal, async () => {
+      this.#assertActive();
+      this.#requireCapability("navigate");
+      const verified = this.#context.ownership.verifyForOperation(tabId, this.id);
+      if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
+      const decision = evaluateNavigation(this.#policy, url);
+      if (!decision.allowed) throw new NativeSessionError("policy_denied", decision.message);
+      const page = verified.tab.page;
+      await this.#callDriver(true, tabId, signal, (opSignal) =>
+        this.#context.driver.navigate(page, decision.normalizedUrl, { signal: opSignal }),
+      );
+      const bumped = this.#context.ownership.bumpGeneration(tabId, this.id);
+      if (!bumped.ok) throw new NativeSessionError(bumped.code, bumped.message);
+      return { value: { tabId, generation: bumped.tab.generation } };
+    });
+  }
+
+  #history(direction: "back" | "forward", tabId: string, options?: SessionOperationOptions): Promise<TabOutcome> {
+    const operation = direction === "back" ? "back" : "forward";
+    const signal = this.#operationSignal(options);
+    return this.#serialize(operation, tabId, signal, async () => {
+      this.#assertActive();
+      this.#requireCapability("history");
+      const verified = this.#context.ownership.verifyForOperation(tabId, this.id);
+      if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
+      const page = verified.tab.page;
+      const rawDestination = await this.#dispatchCall(false, tabId, signal, () =>
+        Promise.resolve()
+          .then(() => this.#context.driver.peekHistory(page, direction))
+          .catch(() => null),
+      );
+      if (typeof rawDestination !== "string" || rawDestination.length === 0) {
+        throw new NativeSessionError("policy_denied", "History destination could not be validated");
+      }
+      const decision = evaluateNavigation(this.#policy, rawDestination);
+      if (!decision.allowed) throw new NativeSessionError("policy_denied", decision.message);
+      await this.#callDriver(true, tabId, signal, (opSignal) =>
+        direction === "back"
+          ? this.#context.driver.goBack(page, { signal: opSignal })
+          : this.#context.driver.goForward(page, { signal: opSignal }),
+      );
+      const bumped = this.#context.ownership.bumpGeneration(tabId, this.id);
+      if (!bumped.ok) throw new NativeSessionError(bumped.code, bumped.message);
+      return { value: { tabId, generation: bumped.tab.generation } };
+    });
+  }
+
+  back(tabId: string, options?: SessionOperationOptions): Promise<TabOutcome> {
+    return this.#history("back", tabId, options);
+  }
+
+  forward(tabId: string, options?: SessionOperationOptions): Promise<TabOutcome> {
+    return this.#history("forward", tabId, options);
+  }
+
+  openTab(options?: SessionOperationOptions): Promise<OwnedTabInfo> {
+    const signal = this.#operationSignal(options);
+    return this.#serialize("open_tab", null, signal, async () => {
+      this.#assertActive();
+      this.#requireCapability("tabs");
+      if (signal?.aborted) throw new NativeSessionError("cancelled", "Operation cancelled before start");
+      const tab = await this.#createAndRegisterFreshTab();
+      this.#activeTabId = tab.id;
+      return { value: tab };
+    });
+  }
+
+  closeTab(tabId: string, options?: SessionOperationOptions): Promise<CloseTabOutcome> {
+    const signal = this.#operationSignal(options);
+    return this.#serialize("close_tab", tabId, signal, async () => {
+      this.#assertActive();
+      this.#requireCapability("close");
+      const closed = await this.#context.ownership.closeVerifiedTab(tabId, this.id);
+      if (!closed.ok) throw new NativeSessionError(closed.code, closed.message);
+      this.#disposeInstruments(closed.tab.tab.id);
+      return { value: closed.tab };
+    });
+  }
+
+  pause(options?: SessionOperationOptions): Promise<void> {
+    const signal = this.#operationSignal(options);
+    return this.#serialize("pause", null, signal, async () => {
+      if (this.#fault || this.#state === "disconnected") {
+        throw new NativeSessionError("connection_unavailable", "Native connection is unavailable");
+      }
+      if (this.#state === "closed") {
+        throw new NativeSessionError("policy_denied", "Native session is closed");
+      }
+      if (this.#state === "active") this.#state = "paused";
+      return { value: undefined };
+    });
+  }
+
+  resume(options?: SessionOperationOptions): Promise<void> {
+    const signal = this.#operationSignal(options);
+    return this.#serialize("resume", null, signal, async () => {
+      if (this.#fault || this.#state === "disconnected") {
+        throw new NativeSessionError("connection_unavailable", "Native connection is unavailable");
+      }
+      if (this.#state === "closed") {
+        throw new NativeSessionError("policy_denied", "Native session is closed");
+      }
+      if (this.#state === "paused") this.#state = "active";
+      return { value: undefined };
+    });
+  }
+
+  async #cleanup(signal: AbortSignal | undefined): Promise<CleanupReport> {
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), this.#context.cleanupTimeoutMs);
+    timer.unref?.();
+    try {
+      return await this.#context.ownership.cleanupSession(this.id, { signal: controller.signal });
+    } catch {
+      const tabs = this.#context.ownership.listTabs(this.id).filter((tab) => tab.state !== "closed");
+      const unclosedTabIds = tabs.map((tab) => tab.id);
+      return Object.freeze({
+        sessionId: this.id,
+        closed: 0,
+        alreadyClosed: 0,
+        failed: tabs.length,
+        lost: 0,
+        unclosedTabIds: Object.freeze(unclosedTabIds),
+        unconfirmed: unclosedTabIds.length > 0,
+        cancelled: controller.signal.aborted,
+      });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  close(options?: SessionOperationOptions): Promise<CleanupReport> {
+    const signal = this.#operationSignal(options);
+    return this.#serialize("close", null, signal, async () => {
+      if (this.#state === "closed" && this.#closeReport) {
+        return {
+          value: this.#closeReport,
+          auditErrorCode: this.#closeReport.unconfirmed ? "unconfirmed_cleanup" : null,
+          cleanup: cleanupAudit(this.#closeReport),
+        };
+      }
+      const report = await this.#cleanup(signal);
+      this.#state = "closed";
+      this.#activeTabId = null;
+      this.#closeReport = report;
+      for (const tab of this.#context.ownership.listTabs(this.id)) {
+        if (tab.state === "closed") this.#disposeInstruments(tab.id);
+      }
+      this.#context.onSessionClosed(this);
+      return {
+        value: report,
+        auditErrorCode: report.unconfirmed ? "unconfirmed_cleanup" : null,
+        cleanup: cleanupAudit(report),
+      };
+    });
+  }
+
+  boundOutput(content: unknown): BoundedOutput {
+    return boundOutput(this.#policy, content);
+  }
+
+  /** Called synchronously by the engine on a driver fault. Leaves pages untouched. */
+  handleFault(fault: DriverFaultKind): void {
+    if (this.#state === "closed" || this.#state === "disconnected") return;
+    this.#fault = fault;
+    this.#activeController?.abort();
+    const lostTabs = this.#context.ownership.markLostBySession(this.id);
+    this.#state = "disconnected";
+    this.#activeTabId = null;
+    this.#emitAudit({
+      operation: "connection_lost",
+      tabId: null,
+      durationMs: 0,
+      outputBytes: 0,
+      truncated: false,
+      errorCode: "connection_unavailable",
+      cleanup: {
+        closed: 0,
+        alreadyClosed: 0,
+        failed: 0,
+        lost: lostTabs.length,
+        unclosed: lostTabs.length,
+        unconfirmed: lostTabs.length > 0,
+        cancelled: false,
+      },
+    });
+  }
+}
+
+const DRIVER_METHODS = [
+  "createFreshPage",
+  "verifyPage",
+  "installPageGuard",
+  "installPopupListener",
+  "navigate",
+  "goBack",
+  "goForward",
+  "peekHistory",
+  "onFault",
+] as const;
+
+export class NativeSessionEngine {
+  readonly #driver: SessionDriver;
+  readonly #ownership: OwnershipRegistry;
+  readonly #operationTimeoutMs: number;
+  readonly #cleanupTimeoutMs: number;
+  readonly #onAudit?: (record: NativeAuditRecord) => void;
+  readonly #sessions = new Set<NativeSessionImpl>();
+  readonly #faultUnsubscribe: () => void;
+  readonly #context: EngineContext;
+
+  constructor(options: NativeSessionEngineOptions) {
+    if (!isRecord(options) || !isRecord(options.driver)) {
+      throw new NativeSessionError("invalid_configuration", "Invalid native session engine options");
+    }
+    const driver = options.driver as unknown as SessionDriver;
+    for (const method of DRIVER_METHODS) {
+      if (typeof (driver as unknown as Record<string, unknown>)[method] !== "function") {
+        throw new NativeSessionError("invalid_configuration", "Native session driver is incomplete");
+      }
+    }
+    if (options.onAudit !== undefined && typeof options.onAudit !== "function") {
+      throw new NativeSessionError("invalid_configuration", "Invalid audit callback");
+    }
+    const operationTimeoutMs = options.operationTimeoutMs ?? NATIVE_SESSION_DEFAULTS.operationTimeoutMs;
+    if (
+      typeof operationTimeoutMs !== "number" ||
+      !Number.isInteger(operationTimeoutMs) ||
+      operationTimeoutMs < 10 ||
+      operationTimeoutMs > 120_000
+    ) {
+      throw new NativeSessionError("invalid_configuration", "Invalid operationTimeoutMs");
+    }
+    const cleanupTimeoutMs = options.cleanupTimeoutMs ?? NATIVE_SESSION_DEFAULTS.cleanupTimeoutMs;
+    if (
+      typeof cleanupTimeoutMs !== "number" ||
+      !Number.isInteger(cleanupTimeoutMs) ||
+      cleanupTimeoutMs < 10 ||
+      cleanupTimeoutMs > 60_000
+    ) {
+      throw new NativeSessionError("invalid_configuration", "Invalid cleanupTimeoutMs");
+    }
+    this.#driver = driver;
+    this.#operationTimeoutMs = operationTimeoutMs;
+    this.#cleanupTimeoutMs = cleanupTimeoutMs;
+    this.#onAudit = options.onAudit;
+    this.#ownership = new OwnershipRegistry({
+      verifyPage: (page, identity) => {
+        try {
+          return driver.verifyPage(page, identity) === true;
+        } catch {
+          return false;
+        }
+      },
+    });
+    this.#context = {
+      driver,
+      ownership: this.#ownership,
+      operationTimeoutMs: this.#operationTimeoutMs,
+      cleanupTimeoutMs: this.#cleanupTimeoutMs,
+      onAudit: this.#onAudit,
+      onSessionClosed: (session) => {
+        this.#sessions.delete(session);
+      },
+    };
+    let unsubscribe: unknown;
+    try {
+      unsubscribe = driver.onFault((fault) => {
+        const normalized: DriverFaultKind =
+          fault === "tunnel_lost" || fault === "browser_crashed" || fault === "connection_closed"
+            ? fault
+            : "connection_closed";
+        for (const session of this.#sessions) session.handleFault(normalized);
+      });
+    } catch {
+      throw new NativeSessionError("invalid_configuration", "Native driver fault listener is unavailable");
+    }
+    if (typeof unsubscribe !== "function") {
+      throw new NativeSessionError("invalid_configuration", "Native driver did not return a fault unsubscriber");
+    }
+    this.#faultUnsubscribe = unsubscribe as () => void;
+  }
+
+  /** Create one unregistered, fail-closed session with a fresh owned tab. */
+  async createSession(options: CreateSessionOptions): Promise<NativeSession> {
+    if (!isRecord(options)) {
+      throw new NativeSessionError("invalid_configuration", "Invalid session options");
+    }
+    const parsed: PolicyParseResult = normalizeNativePolicy(options.policy);
+    if (!parsed.ok) {
+      throw new NativeSessionError(parsed.code, `Invalid native policy: ${parsed.issues.join("; ")}`);
+    }
+    const required = requiredEnforcement(parsed.policy);
+    const missing = missingEnforcement(required, this.#driver.enforcement);
+    if (missing.length > 0) {
+      throw new NativeSessionError(
+        "unsupported_enforcement",
+        `Missing required enforcement: ${missing.join(", ")}`,
+      );
+    }
+    if (options.signal?.aborted) {
+      throw new NativeSessionError("cancelled", "Session creation was cancelled");
+    }
+    const session = new NativeSessionImpl(this.#context, parsed.policy);
+    await session.start();
+    this.#sessions.add(session);
+    return session;
+  }
+
+  /** Release the engine fault subscription. Sessions must be closed separately. */
+  dispose(): void {
+    try {
+      this.#faultUnsubscribe();
+    } catch {
+      // Best-effort local unsubscription.
+    }
+  }
+}
