@@ -2868,3 +2868,171 @@ browser/VM behavior evidence; all live gates remain **blocked/pending**; no
 real profile migration, real account login, parity claim or production
 qualification is made; all six agents remain **unqualified (0/6)**; no default
 switch authorized and no legacy MCP/bridge removal performed.
+
+## Isolated native candidate fixtures, shared-runtime canary tests, and guarded Reddit canary (local code plus narrow live smoke; base `e4e8992`; not qualification)
+
+Status: added sanitized isolated candidate definitions under
+`bench/fixtures/native-canaries/` plus `test/native-canaries.test.ts`, and
+updated this document only. The candidates are **not** installed or repository
+agent definitions (`agents/*` unchanged), contain no secrets, memory data,
+private paths, MCP fields or skill instructions from personal data, and no
+production gate, setting, profile, launcher, permission, extension, existing
+pinned benchmark or installed config was changed. The pre-existing untracked
+`agents/slack/index.md` was inspected read-only and remains untouched. No
+default switch, MCP Bridge removal or production migration was performed; all
+six agents remain unqualified (`0/6`) and every candidate is marked
+`qualification: "blocked"` / `fullParity: false` in the fixture manifest. A
+single narrow guarded live Reddit main-document smoke passed through the new
+shared runtime factory with the actual parsed isolated candidate config, but
+qualifies no agent and creates no production attestation.
+
+### Candidate fixtures exercised through the actual parser, resolver and shared runtime
+
+Fixture directory `bench/fixtures/native-canaries/` contains `manifest.json`
+and seven sanitized candidate agent files (six real agent workflows plus one
+exact-URL Reddit main-document candidate). Every candidate uses explicit
+`browser.backend: native`, explicit `browser.native.enforcementMode:
+action-content`, explicit native tool names in `tools`, explicit capabilities,
+`memory: false` and no legacy MCP/token/profile fields. No candidate invents
+an origin allowlist or adds a new permission:
+
+| Candidate file | Workflow represented | Parser/resolver/factory result (fake dependencies) | Actionable technical gaps marked blocked (not human gates) |
+|---|---|---|---|
+| `browser-vm.md` | General VM Chrome browsing with human takeover | **blocked**: real definition has no reviewed explicit `allowedOrigins`; parser/resolver reject with `invalid_configuration`, factory registers no tools/connection/MCP fallback. Candidate lists only currently map-able native tools `browser_open/snapshot/click/type/select/screenshot`. | reviewed origin policy; `evaluate`, `browser_file_upload`, `hover`, `dialog`; `navigate_back/find/press_key/wait_for/fill_form/tabs/close` native child equivalents unavailable; explicit frames-origin decision. |
+| `reddit.md` | Read-only Reddit research over a subreddit/thread | **runtime-compatible locally** (not qualified): resolves `navigate/snapshot/click/type` with existing `https://*.reddit.com`; shared factory registers exactly `browser_open/snapshot/click/type`, allows approved navigation, denies outside origins before dispatch, and cleans owned tabs once. | `evaluate`, `hover`, missing back/find/press/wait/tabs/close tools, frames-origin decision, memory playbook disabled, DOM extraction parity unproven. |
+| `reddit-main-document.md` | Exact single public-read main-document canary for `https://www.reddit.com/r/programming/` | **runtime-compatible locally** (not qualified): resolves only `read_main_document` with `allowedOrigins: ["https://www.reddit.com"]`, exact `allowedMainDocumentUrls`, `allowedSchemes: ["https"]`, `maxOutputBytes: 16384`; shared factory registers only `browser_read_main_document`; fake-driver read verified fixed-selector bounded text/link output, exact-URL denial, reread and teardown. | full Reddit interactions/search/multi-page/comments absent; fixed selectors and bounded/truncated output; action/content is not network isolation; memory disabled. This reduced exact-URL policy is not full parity. |
+| `threads.md` | Read-only Threads research | **runtime-compatible locally** (not qualified): resolves `navigate/snapshot/click/type` with only existing `https://*.threads.com` and `https://*.threads.net`; factory registers exactly those four tools and denies Instagram/CDN origins before dispatch. | asset-CDN/request-filter mismatch: `instagram.com`, `cdninstagram.com`, `fbcdn.net` MCP request-filter origins are intentionally **not** carried as native navigable/content origins; frames-origin decision; `evaluate`, `hover`, missing back/find/press/wait/tabs/close tools; memory disabled. |
+| `slack.md` | Bounded Slack channel/thread web reads after manual login | **blocked**: real definition has no explicit `allowedOrigins` and no workspace is configured/invented; resolver rejects, factory registers no tools/connection/MCP fallback. Candidate omits unsupported `browser_press`. | explicit reviewed origin/workspace policy; `browser_press`/PageUp/PageDown scrolling has no supported native child mapping; `closeOnSettle: false` needs a reviewed native pause/handback/close policy; no workspace/private login URL/credentials configured; read/grep/memory absent/disabled. |
+| `appstoreconnect.md` | App Store Connect reads and explicitly requested reversible edits | **runtime-compatible locally** (not qualified): resolves the five existing explicit Apple origins and `navigate/snapshot/click/type/select/screenshot`; factory registers exactly those six tools, denies outside origins before dispatch, cleans up once. | `evaluate`, `file_upload` (outside agent job; user selects files), `hover`, `dialog`, missing back/find/press/wait/fill_form/tabs/close tools, frames-origin decision, native enforcement of write-confirmation and run `browser/` screenshot output path, memory disabled. |
+| `engineering.md` | Read-only curated engineering source research | **blocked**: real definition intentionally has no `allowedOrigins`; no origin allow-all/default is invented; resolver rejects, factory registers no tools/connection/MCP fallback. | explicit reviewed origin policy; `evaluate` link/heading extraction; `hover`, missing back/find/press/wait/tabs/close tools; frames-origin decision; exact-URL main-document mode cannot perform multi-page link extraction/search; memory disabled. |
+
+`test/native-canaries.test.ts` exercises the actual `loadAgentConfig` parser,
+`resolveNativeRuntimePolicy` resolver and `createNativeRuntimeExtension` shared
+factory with isolated fake `NativeBrowserConnection`/browser/context/page/
+locator dependencies (no real browser, VM, network, profile, token, installed
+agent or account). It verifies fixture sanitization/isolation, manifest
+coverage and separated technical/human-only gates, parser/resolver status per
+candidate, positive registered-tool subsets and policy denials, blocked
+candidates before any connection/tool, exact-URL bounded main-document reads
+and teardown, and negative variants: MCP-only allowlists, omitted enforcement,
+capability escalation, forbidden connection/secret fields, legacy token/profile
+fields never read (present token file unused/redacted), query/fragment
+main-document URLs, mixed main-document capabilities, and missing/mismatched
+agent/session bindings. No candidate is treated as full parity and no reduced
+smoke policy replaces live qualification.
+
+### Human-only gates kept separate
+
+- Manual VNC takeover/handback for real login, 2FA, captcha/Cloudflare/
+  Turnstile, cookie walls, SSO/MFA, permission or unusual-activity prompts
+  (Reddit, Threads, Slack, App Store Connect, browser-vm general browsing and
+  engineering challenges). Automation never authenticates, bypasses or solves
+  a challenge.
+- Slack requires a user-supplied explicit workspace, channel/thread and finite
+  time range/message count plus explicit login confirmation; no workspace,
+  credentials or private login URL was invented or stored.
+- App Store Connect requires operator/account verification of Apple ID, team,
+  app and platform before any edit; no real production account, edit,
+  credential migration or profile copy was exercised.
+- Shared main-profile logins are not copied, migrated, restarted or inspected;
+  dedicated test-profile scope/identity guards remain required.
+- Separate macOS-local-principal negative probe remains **NOT RUN /
+  UNVERIFIED**. Live Phase 2-7 gates, paired MCP/native qualification and the
+  manual VNC takeover/handback operator attestation remain blocked/pending.
+
+### Guarded real Reddit canary (narrow live smoke; deterministic provider; not qualification)
+
+The previous `/tmp/pi-browser-native-main-document-smoke-20261218T160904Z`
+harness was left untouched. A new temporary copy
+`/tmp/pi-browser-native-canary-runtime-smoke-20261218T171809Z/` (`run.mjs`,
+`child-runner.mjs`, redacted `last-report.json`) preserved all previous SSH/
+transport/loopback/profile identity/owner/mode/display/scope/peer/cleanup
+guards and was updated so the isolated real Pi SDK child:
+
+- parses the actual fixture
+  `bench/fixtures/native-canaries/reddit-main-document.md` through
+  `loadAgentConfig` (explicit env object, no process-env child marker or API
+  key), checks memory disabled/token `null`/native backend/exact tool list;
+- resolves the exact action/content main-document policy through
+  `resolveNativeRuntimePolicy` and creates the extension with the shared
+  `createNativeRuntimeExtension` factory (not the direct child factory, not
+  library):
+  `{agentName, sessionId, connect}` binding is injected by the guarded
+  temporary test harness only, matched to the exact Pi session ID from
+  `session_start`; no production binding/attestation is claimed;
+- uses a deterministic local faux provider (`native-canary-det-mock/mock-model`,
+  auth source `deterministic-faux-provider`) inside the isolated Pi SDK child
+  to drive exactly one `browser_read_main_document` call with the exact
+  `{"url":"https://www.reddit.com/r/programming/"}` argument; no MCP, curl,
+  shell/file tools, normal extensions, page evaluation or raw CDP.
+
+Command (from the temporary copy; approved target/profile/display/scope guards
+preserved; stderr empty, exit `0`):
+
+```bash
+PI_MAIN_DOC_APPROVED=1 PI_MAIN_DOC_TARGET=browser@orb \
+PI_MAIN_DOC_PROFILE=/home/dt/.pi-browser-test.iZw6n0s1 \
+PI_MAIN_DOC_DISPLAY=:99 PI_MAIN_DOC_SCOPE=pi-browser-test-chrome.scope \
+node /tmp/pi-browser-native-canary-runtime-smoke-20261218T171809Z/run.mjs
+```
+
+Final redacted report result (`last-report.json` in that temporary copy; no raw
+logs, page dumps or credentials):
+
+- `status: "passed"`; preflight host `browser`, remote user matched, dedicated
+  non-symlink profile owner/mode `0700`, single main process/flags, display
+  `:99`, dedicated scope active, DTAP/loopback listener owned and loopback-only,
+  Chrome major `158 >= 136`, peer process baseline preserved; transport no
+  forwarding flags and Mac shared loopback denied; post-canary identity same
+  main PID/scope/loopback and peer baseline preserved; cleanup `chromeStillAlive:
+  true`, `sharedDefaultChromePreserved: true`, errors `[]`.
+- Child guards: `ok: true`, `activeToolsBeforeBind: []`,
+  `activeToolsAfterBind/registeredTools: ["browser_read_main_document"]`,
+  candidate config parsed (`memoryDisabled`, `tokenNull`, `toolsExact`,
+  `nativeConfigParsed`, no warnings), shared runtime factory used, binding
+  calls `1` with agent/session matched and qualified, policy exact main-document
+  only; audit `session_open: 1`, `read_main_document: 1`, `close: 1`, no errors;
+  cleanup report `closed: 1`, `unconfirmed: false`, `detachCompleted: true`,
+  `disposed: true`, no error codes; fresh owned tab closed, baseline peer page
+  intact, no orphan pages; connection detached and transport closed.
+- Tool response: one `browser_read_main_document` result, `status: "ok"`,
+  `scope: "main-document-only"`, `source` expected, `bytes: 7756` within
+  `maxOutputBytes: 16384`, `truncated: true`, `textCharCount: 4979`,
+  `linkCount: 32`, `canonicalPostLinkCount: 3`, all links policy-safe,
+  `textHintLoginOrChallenge: false`, details matched payload. Actual public
+  titles/links verified from the tool response:
+  1. `pgvector in Production: What Nobody Tells You` —
+     `https://www.reddit.com/r/programming/comments/1ynt54q/pgvector_in_production_what_nobody_tells_you/`
+  2. `Have you ever just wanted to go back to Pascal and do database design?` —
+     `https://www.reddit.com/r/programming/comments/1ynnub4/have_you_ever_just_wanted_to_go_back_to_pascal/`
+  3. `Making performant Haskell dataframes` —
+     `https://www.reddit.com/r/programming/comments/1ynn3cv/making_performant_haskell_dataframes/`
+
+Harness note: an initial run of the new copy successfully fetched the page and
+completed teardown but failed its own local report validation because the
+copied summary dropped the child `guards` field and the binding match was
+computed before `session.bindExtensions`; both local verification bugs were
+fixed in the temporary copy without changing or relaxing any safety guard, and
+the final run above passed. No other sites/accounts/login/interaction/private
+content was accessed; no Chrome restart/shared settings change occurred. The
+live smoke is a single exact-URL reduced-policy check through the shared
+runtime path, not full Reddit workflow parity or qualification; all agents and
+production gates remain blocked.
+
+### Local verification commands and results
+
+From `extensions/pi-browser-subagents` on 2026-12-18:
+
+```bash
+npm run typecheck && npm test
+# pass (tsc --noEmit); 202 tests, 0 failures (193 existing + 9 native-canaries)
+node --test test/native-canaries.test.ts
+# pass: 9 tests, 0 failures
+cd ../.. && git diff --check
+# pass (exit 0)
+```
+
+All six browser agents remain **unqualified (0/6)**; production native
+selection stays fail-closed, no agent/default/MCP removal was changed, and the
+next step is resolving the per-agent technical gaps plus authorized live
+Phase 2-7 gates/human-only gates before any per-agent migration.

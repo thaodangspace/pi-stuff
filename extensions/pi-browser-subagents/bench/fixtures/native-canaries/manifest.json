@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "fixtureVersion": 1,
+  "frozenAt": "2026-12-18",
+  "description": "Sanitized isolated native candidate definitions for the six real browser agents plus one exact-URL Reddit main-document canary candidate. These are not installed agent definitions, contain no secrets, memory data, private paths or skill instructions from personal data, and do not qualify any agent.",
+  "qualification": "blocked",
+  "fullParity": false,
+  "sharedFactoryApi": "src/native/runtime.ts:createNativeRuntimeExtension",
+  "candidates": [
+    {
+      "candidate": "browser-vm",
+      "agent": "browser-vm",
+      "file": "browser-vm.md",
+      "workflow": "General VM Chrome browsing with human takeover",
+      "localStatus": "blocked",
+      "blockedFeatures": [
+        "reviewed explicit allowedOrigins policy (real definition has none; allow-all/default forbidden)",
+        "frames-origin capability review",
+        "evaluate",
+        "file_upload",
+        "hover",
+        "dialog",
+        "navigate_back/find/press_key/wait_for/fill_form/tabs/close native child equivalents unavailable"
+      ],
+      "humanOnlyGates": [
+        "manual VNC takeover/handback for captcha, Cloudflare/Turnstile, 2FA, cookie walls or destructive/payment confirmations",
+        "dedicated test profile/scope preflight and no shared main profile migration",
+        "separate macOS-local-principal negative probe NOT RUN / UNVERIFIED"
+      ]
+    },
+    {
+      "candidate": "reddit",
+      "agent": "reddit",
+      "file": "reddit.md",
+      "workflow": "Read-only Reddit research over a subreddit or thread",
+      "localStatus": "runtime-compatible",
+      "blockedFeatures": [
+        "evaluate",
+        "hover",
+        "navigate_back/find/press_key/wait_for/tabs/close native child equivalents unavailable",
+        "frames-origin capability review",
+        "memory playbook (memory disabled in sanitized candidate)",
+        "DOM extraction parity for post/comment facts unproven"
+      ],
+      "humanOnlyGates": [
+        "manual VNC login/challenge handoff for real Reddit account sessions",
+        "shared main profile login is not copied or migrated; dedicated test profile only",
+        "separate macOS-local-principal negative probe NOT RUN / UNVERIFIED"
+      ]
+    },
+    {
+      "candidate": "reddit-main-document",
+      "agent": "reddit",
+      "file": "reddit-main-document.md",
+      "workflow": "Exact single public-read main-document canary for https://www.reddit.com/r/programming/",
+      "localStatus": "runtime-compatible",
+      "blockedFeatures": [
+        "full Reddit workflow: interactions, search, multi-page navigation and comments are absent",
+        "fixed-selector bounded extraction and truncation possible; not generic DOM extraction",
+        "action/content enforcement is not network isolation",
+        "memory playbook (memory disabled in sanitized candidate)"
+      ],
+      "humanOnlyGates": [
+        "manual VNC login/challenge handoff if Reddit presents login or anti-bot content",
+        "shared main profile login is not copied or migrated; dedicated test profile only",
+        "separate macOS-local-principal negative probe NOT RUN / UNVERIFIED"
+      ]
+    },
+    {
+      "candidate": "threads",
+      "agent": "threads",
+      "file": "threads.md",
+      "workflow": "Read-only Threads research and post/reply evidence collection",
+      "localStatus": "runtime-compatible",
+      "blockedFeatures": [
+        "asset-CDN/request-filter mismatch: instagram.com, cdninstagram.com and fbcdn.net are not carried as native navigable/content origins",
+        "frames-origin capability review",
+        "evaluate",
+        "hover",
+        "navigate_back/find/press_key/wait_for/tabs/close native child equivalents unavailable",
+        "memory playbook (memory disabled in sanitized candidate)"
+      ],
+      "humanOnlyGates": [
+        "manual VNC login handoff for Meta/Threads login walls",
+        "shared main profile Meta login is not copied or migrated; dedicated test profile is unauthenticated",
+        "separate macOS-local-principal negative probe NOT RUN / UNVERIFIED"
+      ]
+    },
+    {
+      "candidate": "slack",
+      "agent": "slack",
+      "file": "slack.md",
+      "workflow": "Bounded Slack channel/thread web reads after manual login",
+      "localStatus": "blocked",
+      "blockedFeatures": [
+        "explicit reviewed allowedOrigins and workspace policy (real definition has none; workspace/origins not invented)",
+        "browser_press/PageUp/PageDown scrolling has no supported native child mapping",
+        "closeOnSettle:false lifecycle needs reviewed native pause/handback/close policy",
+        "no Slack workspace, private login URL or credentials configured",
+        "read/grep/memory absent from real definition and disabled here"
+      ],
+      "humanOnlyGates": [
+        "manual login/SSO/MFA/CAPTCHA takeover over VNC with explicit login confirmation",
+        "user supplies explicit workspace, channel or thread plus finite time range or message count",
+        "dedicated test profile is not logged into Slack; shared profile login not copied or migrated",
+        "separate macOS-local-principal negative probe NOT RUN / UNVERIFIED"
+      ]
+    },
+    {
+      "candidate": "appstoreconnect",
+      "agent": "appstoreconnect",
+      "file": "appstoreconnect.md",
+      "workflow": "App Store Connect reads and explicitly requested reversible edits",
+      "localStatus": "runtime-compatible",
+      "blockedFeatures": [
+        "evaluate",
+        "file_upload (outside the agent's job; user picks files)",
+        "hover",
+        "dialog",
+        "navigate_back/find/press_key/wait_for/fill_form/tabs/close native child equivalents unavailable",
+        "frames-origin capability review",
+        "native enforcement of write-confirmation and run browser/ screenshot output path",
+        "memory playbook (memory disabled in sanitized candidate)"
+      ],
+      "humanOnlyGates": [
+        "manual VNC login/2FA/permission or unusual-activity handoff",
+        "operator/account verification of Apple ID, team, app and platform before any edit",
+        "no real production account, edits, credential migration or profile copy in canary",
+        "separate macOS-local-principal negative probe NOT RUN / UNVERIFIED"
+      ]
+    },
+    {
+      "candidate": "engineering",
+      "agent": "engineering",
+      "file": "engineering.md",
+      "workflow": "Read-only curated engineering source research",
+      "localStatus": "blocked",
+      "blockedFeatures": [
+        "explicit reviewed allowedOrigins policy (real definition intentionally has none; allow-all/default forbidden)",
+        "evaluate link/heading extraction",
+        "hover",
+        "navigate_back/find/press_key/wait_for/tabs/close native child equivalents unavailable",
+        "frames-origin capability review",
+        "main-document mode cannot perform link extraction/search across multiple pages",
+        "memory playbook (memory disabled in sanitized candidate)"
+      ],
+      "humanOnlyGates": [
+        "manual VNC human step for login walls, paywalls, 2FA or challenges",
+        "dedicated test profile only; no shared main profile use",
+        "separate macOS-local-principal negative probe NOT RUN / UNVERIFIED"
+      ]
+    }
+  ]
+}
