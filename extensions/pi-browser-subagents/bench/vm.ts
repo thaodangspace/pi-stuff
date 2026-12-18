@@ -1,0 +1,895 @@
+/**
+ * Phase 2 VM feasibility probe (live, operator-approved only).
+ *
+ * `npm run test:vm -- --probe` fails closed before touching the VM, SSH, or a
+ * browser unless every operator prerequisite below is explicitly supplied.
+ * The report is redacted: it never contains endpoints, target names, profile
+ * paths, page URLs/content, command output, secrets, or raw protocol data.
+ */
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  PLAYWRIGHT_CORE_PIN,
+  NativeConnectionError,
+  connectNativeBrowser,
+  connectionErrorCode,
+  normalizeSshTunnelConfig,
+  type NativeBrowserConnection,
+  type SshTunnelConfig,
+} from "../src/native/connection.ts";
+
+export const VM_PROBE_ENV = Object.freeze({
+  approved: "PI_VM_PROBE_APPROVED",
+  target: "PI_VM_PROBE_TARGET",
+  debugPort: "PI_VM_PROBE_DEBUG_PORT",
+  machine: "PI_VM_PROBE_MACHINE",
+  localPrincipalArgv: "PI_VM_PROBE_LOCAL_PRINCIPAL_ARGV",
+  nonVmHostArgv: "PI_VM_PROBE_NON_VM_HOST_ARGV",
+  operatorConfirm: "PI_VM_PROBE_OPERATOR_CONFIRM",
+});
+
+export const VM_PROBE_REQUIRED_CONFIRMATIONS = ["restart-login-retention", "vnc"] as const;
+
+const MIN_CHROME_MAJOR = 136;
+const SYNTHETIC_ARIA_HTML = `<!doctype html>
+<html>
+  <body>
+    <main>
+      <h1>Phase 2 probe fixture</h1>
+      <button>Duplicate</button>
+      <button>Duplicate</button>
+      <label for="probe-name">Name</label>
+      <input id="probe-name" />
+      <ul id="probe-list">
+        <li>First item</li>
+      </ul>
+      <iframe title="Probe frame" srcdoc="<button>Frame action</button>"></iframe>
+      <a href="https://fixture.invalid/probe">Probe link</a>
+    </main>
+  </body>
+</html>`;
+
+export type ProbeCheckStatus = "passed" | "failed" | "blocked" | "not-run" | "operator-attested";
+
+export interface VmProbeArgs {
+  probe: boolean;
+  json: boolean;
+  help: boolean;
+}
+
+export interface VmProbeConfig {
+  tunnel: SshTunnelConfig;
+  machine: string;
+  localPrincipalArgv: string[];
+  nonVmHostArgv: string[];
+  confirmations: string[];
+}
+
+export interface ProbeConfigParse {
+  config: VmProbeConfig | null;
+  missing: string[];
+}
+
+export interface ListenerSummary {
+  total: number;
+  loopback4: number;
+  loopback6: number;
+  wildcard4: number;
+  wildcard6: number;
+  lan: number;
+  other: number;
+}
+
+export interface DebugPortBinding {
+  listening: boolean;
+  loopbackOnly: boolean;
+  summary: ListenerSummary;
+}
+
+export interface AriaRefSummary {
+  refs: string[];
+  duplicateLabelRefs: string[];
+  listItemRefs: string[];
+  frameButtonRefs: string[];
+}
+
+export interface VmProbeChecks {
+  approval: ProbeCheckStatus;
+  chromeVersion: ProbeCheckStatus;
+  listenerSummary: ProbeCheckStatus;
+  debugLoopbackOnly: ProbeCheckStatus;
+  localPrincipalDenied: ProbeCheckStatus;
+  nonVmHostDenied: ProbeCheckStatus;
+  persistentContextConnected: ProbeCheckStatus;
+  peerPagesPreserved: ProbeCheckStatus;
+  ariaAiSnapshot: ProbeCheckStatus;
+  ariaRefLookup: ProbeCheckStatus;
+  safeDetach: ProbeCheckStatus;
+  reconnect: ProbeCheckStatus;
+  restartLoginRetention: ProbeCheckStatus;
+  vnc: ProbeCheckStatus;
+}
+
+export interface VmProbeEvidence {
+  pins: {
+    playwrightCore: string;
+    chromeVersion?: string;
+    chromeMajor?: number;
+    chrome136RequiresNonDefaultDataDir: true;
+  };
+  listenerSummary?: ListenerSummary;
+  debugBinding?: {
+    listening: boolean;
+    loopbackOnly: boolean;
+  };
+  connection?: {
+    contexts: number;
+    peerPagesBefore: number;
+    peerPagesAfter?: number;
+    probeTabClosed: boolean;
+    noDefaults: true;
+  };
+  aria?: {
+    yamlSnapshotHasRefs: boolean;
+    aiSnapshotRefs: number;
+    duplicateLabelRefs: number;
+    dynamicListRefs: number;
+    frameRefLookupCount: number;
+    refLookupCount: number;
+  };
+  manual?: {
+    restartLoginRetention: "operator-attested" | "not-run";
+    vnc: "operator-attested" | "not-run";
+  };
+}
+
+export interface VmProbeReport {
+  phase: 2;
+  mode: "probe";
+  generatedAt: string;
+  status: "passed" | "failed" | "blocked";
+  redacted: true;
+  missing: string[];
+  checks: VmProbeChecks;
+  evidence: VmProbeEvidence;
+  failures: string[];
+  limitations: string[];
+}
+
+interface CommandResult {
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  spawnError: boolean;
+  stdout: string;
+}
+
+interface RunOptions {
+  timeoutMs: number;
+  env: NodeJS.ProcessEnv;
+  capture: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function emptyChecks(): VmProbeChecks {
+  return {
+    approval: "not-run",
+    chromeVersion: "not-run",
+    listenerSummary: "not-run",
+    debugLoopbackOnly: "not-run",
+    localPrincipalDenied: "not-run",
+    nonVmHostDenied: "not-run",
+    persistentContextConnected: "not-run",
+    peerPagesPreserved: "not-run",
+    ariaAiSnapshot: "not-run",
+    ariaRefLookup: "not-run",
+    safeDetach: "not-run",
+    reconnect: "not-run",
+    restartLoginRetention: "not-run",
+    vnc: "not-run",
+  };
+}
+
+function minimalEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ["PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "TMPDIR", "LANG", "LC_ALL"]) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  env.LC_ALL = env.LC_ALL ?? "C";
+  return { ...env, ...extra };
+}
+
+function parseArgvJson(value: string): string[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null;
+  const argv: string[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "string" || item.length === 0 || /[\u0000-\u001f\u007f]/.test(item)) return null;
+    argv.push(item);
+  }
+  if (!argv[0] || argv[0].startsWith("-")) return null;
+  return argv;
+}
+
+/** Parse and validate operator prerequisites without echoing any supplied value. */
+export function parseProbeConfig(env: NodeJS.ProcessEnv): ProbeConfigParse {
+  const missing: string[] = [];
+  const add = (issue: string): void => {
+    if (!missing.includes(issue)) missing.push(issue);
+  };
+  if (env[VM_PROBE_ENV.approved] !== "1") {
+    add(`${VM_PROBE_ENV.approved}=1 (explicit approval for an isolated test profile on the approved VM)`);
+  }
+
+  const rawTarget = env[VM_PROBE_ENV.target];
+  const targetOk =
+    typeof rawTarget === "string" &&
+    rawTarget.length > 0 &&
+    rawTarget.length <= 255 &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(rawTarget);
+  if (!targetOk) {
+    add(`${VM_PROBE_ENV.target}=<user@approved-ssh-alias> (key-authenticated SSH destination; BatchMode=yes)`);
+  }
+
+  const rawPort = env[VM_PROBE_ENV.debugPort];
+  const port = rawPort === undefined ? NaN : Number(rawPort);
+  const portOk = Number.isInteger(port) && port >= 1 && port <= 65535;
+  if (!portOk) {
+    add(`${VM_PROBE_ENV.debugPort}=<1..65535> (VM loopback-only Chrome remote debugging port)`);
+  }
+
+  const rawMachine = env[VM_PROBE_ENV.machine];
+  const machineOk =
+    typeof rawMachine === "string" &&
+    rawMachine.length > 0 &&
+    rawMachine.length <= 128 &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawMachine);
+  if (!machineOk) {
+    add(`${VM_PROBE_ENV.machine}=<approved OrbStack machine> (read-only Chrome version and ss checks)`);
+  }
+
+  const rawLocalArgv = env[VM_PROBE_ENV.localPrincipalArgv];
+  const localPrincipalArgv = rawLocalArgv ? parseArgvJson(rawLocalArgv) : null;
+  if (!localPrincipalArgv) {
+    add(
+      `${VM_PROBE_ENV.localPrincipalArgv}=<JSON argv array> (approved separate-local-principal negative probe; exit 0 only when access is denied)`,
+    );
+  }
+
+  const rawRemoteArgv = env[VM_PROBE_ENV.nonVmHostArgv];
+  const nonVmHostArgv = rawRemoteArgv ? parseArgvJson(rawRemoteArgv) : null;
+  if (!nonVmHostArgv) {
+    add(
+      `${VM_PROBE_ENV.nonVmHostArgv}=<JSON argv array> (approved non-VM-host negative probe; exit 0 only when access is denied)`,
+    );
+  }
+
+  const rawConfirm = env[VM_PROBE_ENV.operatorConfirm];
+  const confirmations = rawConfirm ? rawConfirm.split(/[,\s]+/).filter(Boolean) : [];
+  for (const required of VM_PROBE_REQUIRED_CONFIRMATIONS) {
+    if (!confirmations.includes(required)) {
+      add(`${VM_PROBE_ENV.operatorConfirm} must include ${required} (operator-attested manual check)`);
+    }
+  }
+
+  if (missing.length > 0 || !targetOk || !portOk || !machineOk || !localPrincipalArgv || !nonVmHostArgv) {
+    return { config: null, missing };
+  }
+  try {
+    normalizeSshTunnelConfig({ target: rawTarget as string, remoteDebugPort: port });
+  } catch {
+    add(`${VM_PROBE_ENV.target}/${VM_PROBE_ENV.debugPort} (invalid tunnel configuration)`);
+    return { config: null, missing };
+  }
+  return {
+    config: {
+      tunnel: { target: rawTarget, remoteDebugPort: port },
+      machine: rawMachine,
+      localPrincipalArgv,
+      nonVmHostArgv,
+      confirmations,
+    },
+    missing: [],
+  };
+}
+
+function parseAddressPort(local: string): { host: string; port: number | null } {
+  let host: string;
+  let portText: string;
+  if (local.startsWith("[")) {
+    const close = local.indexOf("]");
+    if (close < 0) return { host: "", port: null };
+    host = local.slice(0, close + 1);
+    if (local[close + 1] !== ":") return { host, port: null };
+    portText = local.slice(close + 2);
+  } else {
+    const colon = local.lastIndexOf(":");
+    if (colon < 0) return { host: local, port: null };
+    host = local.slice(0, colon);
+    portText = local.slice(colon + 1);
+  }
+  const port = Number(portText);
+  return { host, port: Number.isInteger(port) && port >= 0 && port <= 65535 ? port : null };
+}
+
+type AddressClass = "loopback4" | "loopback6" | "wildcard4" | "wildcard6" | "lan" | "other";
+
+function classifyHost(host: string): AddressClass {
+  const lower = host.toLowerCase();
+  if (lower.startsWith("127.") || lower === "localhost") return "loopback4";
+  if (lower === "::1" || lower === "[::1]") return "loopback6";
+  if (lower === "0.0.0.0" || lower === "*") return "wildcard4";
+  if (lower === "::" || lower === "[::]") return "wildcard6";
+  if (/^10\./.test(lower) || /^192\.168\./.test(lower) || /^172\.(1[6-9]|2\d|3[01])\./.test(lower)) return "lan";
+  if (lower.includes(":")) return "other";
+  return "other";
+}
+
+function listenerRows(output: string): { host: string; port: number | null }[] {
+  const rows: { host: string; port: number | null }[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("LISTEN")) continue;
+    const match = /^LISTEN\s+\S+\s+\S+\s+(\S+)/.exec(line);
+    if (!match?.[1]) continue;
+    rows.push(parseAddressPort(match[1]));
+  }
+  return rows;
+}
+
+/** Redacted listener counts; no addresses or ports are returned. */
+export function summarizeListeners(output: string): ListenerSummary {
+  const summary: ListenerSummary = {
+    total: 0,
+    loopback4: 0,
+    loopback6: 0,
+    wildcard4: 0,
+    wildcard6: 0,
+    lan: 0,
+    other: 0,
+  };
+  for (const row of listenerRows(output)) {
+    summary.total += 1;
+    summary[classifyHost(row.host)] += 1;
+  }
+  return summary;
+}
+
+/** Check that the configured debugging port is listening on loopback only. */
+export function checkDebugPortBinding(output: string, debugPort: number): DebugPortBinding {
+  const summary = summarizeListeners(output);
+  const matches = listenerRows(output).filter((row) => row.port === debugPort);
+  const loopbackOnly =
+    matches.length > 0 && matches.every((row) => {
+      const kind = classifyHost(row.host);
+      return kind === "loopback4" || kind === "loopback6";
+    });
+  return { listening: matches.length > 0, loopbackOnly, summary };
+}
+
+/** Parse the Chrome version from `google-chrome --version` without retaining line noise. */
+export function parseChromeVersion(output: string): { version: string; major: number } | null {
+  const match = /Google Chrome\s+([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?(?:\.([0-9]+))?/.exec(output);
+  if (!match?.[1]) return null;
+  const major = Number(match[1]);
+  const version = [match[1], match[2], match[3], match[4]].filter((part) => part !== undefined).join(".");
+  return Number.isInteger(major) && major > 0 ? { version, major } : null;
+}
+
+/** Collect refs from `ariaSnapshotJSON({ mode: "ai" })` and the duplicate-label controls. */
+export function summarizeAriaRefs(node: unknown): AriaRefSummary {
+  const refs = new Set<string>();
+  const duplicateLabelRefs = new Set<string>();
+  const listItemRefs = new Set<string>();
+  const frameButtonRefs = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (!isRecord(value)) return;
+    const ref = value.ref;
+    if (typeof ref === "string" && ref.length > 0) {
+      refs.add(ref);
+      if (value.role === "button" && value.name === "Duplicate") duplicateLabelRefs.add(ref);
+      if (value.role === "button" && value.name === "Frame action") frameButtonRefs.add(ref);
+      if (value.role === "listitem") listItemRefs.add(ref);
+    }
+    if (value.children !== undefined) visit(value.children);
+  };
+  visit(node);
+  return {
+    refs: [...refs],
+    duplicateLabelRefs: [...duplicateLabelRefs],
+    listItemRefs: [...listItemRefs],
+    frameButtonRefs: [...frameButtonRefs],
+  };
+}
+
+function runCommand(argv: string[], options: RunOptions): Promise<CommandResult> {
+  return new Promise<CommandResult>((resolve) => {
+    const [command, ...args] = argv;
+    if (!command) {
+      resolve({ exitCode: null, signal: null, timedOut: false, spawnError: true, stdout: "" });
+      return;
+    }
+    let stdout = "";
+    let settled = false;
+    let timedOut = false;
+    let spawnError = false;
+    let child: ReturnType<typeof spawn>;
+    const finish = (exitCode: number | null, signal: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode, signal, timedOut, spawnError, stdout });
+    };
+    try {
+      child = spawn(command, args, {
+        env: options.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: false,
+      });
+    } catch {
+      resolve({ exitCode: null, signal: null, timedOut: false, spawnError: true, stdout: "" });
+      return;
+    }
+    const maxCapture = 262_144;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (!options.capture || stdout.length >= maxCapture) return;
+      stdout += chunk.toString("utf8").slice(0, maxCapture - stdout.length);
+    });
+    child.stderr?.on("data", () => {
+      // Output is discarded: it must not reach logs or reports.
+    });
+    child.on("error", () => {
+      spawnError = true;
+      finish(null, null);
+    });
+    child.on("close", (code, signal) => finish(code, signal));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      const killer = setTimeout(() => child.kill("SIGKILL"), 500);
+      killer.unref();
+    }, options.timeoutMs);
+    timer.unref();
+  });
+}
+
+function probeFailures(checks: VmProbeChecks): VmProbeReport["status"] {
+  if (Object.values(checks).some((status) => status === "failed" || status === "blocked")) return "failed";
+  return "passed";
+}
+
+function newReport(): VmProbeReport {
+  return {
+    phase: 2,
+    mode: "probe",
+    generatedAt: new Date().toISOString(),
+    status: "blocked",
+    redacted: true,
+    missing: [],
+    checks: emptyChecks(),
+    evidence: {
+      pins: {
+        playwrightCore: PLAYWRIGHT_CORE_PIN,
+        chrome136RequiresNonDefaultDataDir: true,
+      },
+    },
+    failures: [],
+    limitations: [
+      "Peer settings, downloads and permissions are not readable through public Playwright APIs; the probe uses noDefaults: true, never creates a context, and never closes peer pages.",
+      "Chrome restart/login retention and VNC takeover are operator-attested manual checks; the probe does not restart Chrome or touch a live profile.",
+    ],
+  };
+}
+
+async function runNegativeProbe(argv: string[], config: VmProbeConfig): Promise<boolean> {
+  const result = await runCommand(argv, {
+    timeoutMs: 10_000,
+    env: minimalEnv({
+      [VM_PROBE_ENV.debugPort]: String(config.tunnel.remoteDebugPort),
+      [VM_PROBE_ENV.target]: config.tunnel.target,
+    }),
+    capture: false,
+  });
+  return !result.spawnError && !result.timedOut && result.exitCode === 0;
+}
+
+async function verifyAria(page: import("playwright-core").Page): Promise<{
+  ok: boolean;
+  lookupOk: boolean;
+  yamlHasRefs: boolean;
+  refs: number;
+  duplicateRefs: number;
+  dynamicListRefs: number;
+  frameRefLookupCount: number;
+  lookupCount: number;
+}> {
+  let yamlHasRefs = false;
+  let refs = 0;
+  let duplicateRefs = 0;
+  let dynamicListRefs = 0;
+  let frameRefLookupCount = 0;
+  let lookupCount = 0;
+  let lookupOk = false;
+  try {
+    await page.setContent(SYNTHETIC_ARIA_HTML, { timeout: 5_000 });
+    const yaml = await page.ariaSnapshot({ mode: "ai", timeout: 5_000 });
+    const json = await page.ariaSnapshotJSON({ mode: "ai", timeout: 5_000 });
+    const summary = summarizeAriaRefs(json);
+    yamlHasRefs = /\[ref=[A-Za-z0-9_-]+\]/.test(yaml);
+    refs = summary.refs.length;
+    duplicateRefs = summary.duplicateLabelRefs.length;
+    const duplicates = summary.duplicateLabelRefs;
+    let duplicateLookupOk = duplicates.length === 2 && new Set(duplicates).size === 2;
+    if (duplicateLookupOk) {
+      let duplicateLookupCount = 0;
+      for (const ref of duplicates) {
+        const count = await page.getByRef(ref).count();
+        duplicateLookupCount += count;
+        if (count !== 1) duplicateLookupOk = false;
+      }
+      if (!duplicateLookupOk) duplicateLookupCount = 0;
+      lookupCount += duplicateLookupCount;
+    }
+    const frameRefs = summary.frameButtonRefs;
+    let frameLookupOk = false;
+    if (frameRefs.length === 1 && frameRefs[0]) {
+      frameRefLookupCount = await page.getByRef(frameRefs[0]).count();
+      frameLookupOk = frameRefLookupCount === 1;
+      lookupCount += frameRefLookupCount;
+    }
+
+    await page.evaluate(`(() => {
+      const item = document.createElement("li");
+      item.textContent = "Second item";
+      document.getElementById("probe-list")?.appendChild(item);
+    })()`);
+    const dynamicJson = await page.ariaSnapshotJSON({ mode: "ai", timeout: 5_000 });
+    const dynamicSummary = summarizeAriaRefs(dynamicJson);
+    dynamicListRefs = dynamicSummary.listItemRefs.length;
+    let dynamicListLookupOk =
+      dynamicListRefs === 2 && new Set(dynamicSummary.listItemRefs).size === 2;
+    if (dynamicListLookupOk) {
+      let dynamicListLookupCount = 0;
+      for (const ref of dynamicSummary.listItemRefs) {
+        const count = await page.getByRef(ref).count();
+        dynamicListLookupCount += count;
+        if (count !== 1) dynamicListLookupOk = false;
+      }
+      if (!dynamicListLookupOk) dynamicListLookupCount = 0;
+      lookupCount += dynamicListLookupCount;
+    }
+    lookupOk = duplicateLookupOk && frameLookupOk && dynamicListLookupOk && lookupCount === 5;
+    return {
+      ok: yamlHasRefs && refs >= 2 && dynamicListRefs === 2 && frameLookupOk,
+      lookupOk,
+      yamlHasRefs,
+      refs,
+      duplicateRefs,
+      dynamicListRefs,
+      frameRefLookupCount,
+      lookupCount,
+    };
+  } catch {
+    return {
+      ok: false,
+      lookupOk: false,
+      yamlHasRefs,
+      refs,
+      duplicateRefs,
+      dynamicListRefs,
+      frameRefLookupCount,
+      lookupCount,
+    };
+  }
+}
+
+/** Run the live probe; without complete operator prerequisites it stops before any external access. */
+export async function runVmProbe(env: NodeJS.ProcessEnv = process.env): Promise<VmProbeReport> {
+  const report = newReport();
+  const parsed = parseProbeConfig(env);
+  if (!parsed.config) {
+    report.status = "blocked";
+    report.missing = parsed.missing;
+    report.checks.approval = "blocked";
+    return report;
+  }
+  const config = parsed.config;
+  report.checks.approval = "passed";
+  report.checks.restartLoginRetention = "operator-attested";
+  report.checks.vnc = "operator-attested";
+  report.evidence.manual = { restartLoginRetention: "operator-attested", vnc: "operator-attested" };
+
+  const orbEnv = minimalEnv();
+  const versionRun = await runCommand(["orb", "-m", config.machine, "google-chrome", "--version"], {
+    timeoutMs: 15_000,
+    env: orbEnv,
+    capture: true,
+  });
+  const version = !versionRun.spawnError && !versionRun.timedOut && versionRun.exitCode === 0
+    ? parseChromeVersion(versionRun.stdout)
+    : null;
+  if (!version) {
+    report.checks.chromeVersion = "failed";
+    report.failures.push("chrome_version:read_failed");
+  } else {
+    report.evidence.pins.chromeVersion = version.version;
+    report.evidence.pins.chromeMajor = version.major;
+    if (version.major < MIN_CHROME_MAJOR) {
+      report.checks.chromeVersion = "failed";
+      report.failures.push("chrome_version:below_136");
+    } else {
+      report.checks.chromeVersion = "passed";
+    }
+  }
+
+  const ssRun = await runCommand(["orb", "-m", config.machine, "ss", "-lnt"], {
+    timeoutMs: 15_000,
+    env: orbEnv,
+    capture: true,
+  });
+  if (ssRun.spawnError || ssRun.timedOut || ssRun.exitCode !== 0) {
+    report.checks.listenerSummary = "failed";
+    report.checks.debugLoopbackOnly = "failed";
+    report.failures.push("listeners:read_failed");
+  } else {
+    const binding = checkDebugPortBinding(ssRun.stdout, config.tunnel.remoteDebugPort);
+    report.evidence.listenerSummary = binding.summary;
+    report.evidence.debugBinding = { listening: binding.listening, loopbackOnly: binding.loopbackOnly };
+    report.checks.listenerSummary = "passed";
+    if (!binding.listening) {
+      report.checks.debugLoopbackOnly = "failed";
+      report.failures.push("debug_binding:not_listening");
+    } else if (!binding.loopbackOnly) {
+      report.checks.debugLoopbackOnly = "failed";
+      report.failures.push("debug_binding:not_loopback_only");
+    } else {
+      report.checks.debugLoopbackOnly = "passed";
+    }
+  }
+
+  if (report.failures.length > 0) {
+    report.status = "failed";
+    return report;
+  }
+
+  const localDenied = await runNegativeProbe(config.localPrincipalArgv, config);
+  report.checks.localPrincipalDenied = localDenied ? "passed" : "failed";
+  if (!localDenied) report.failures.push("negative:local_principal_not_denied");
+
+  const remoteDenied = await runNegativeProbe(config.nonVmHostArgv, config);
+  report.checks.nonVmHostDenied = remoteDenied ? "passed" : "failed";
+  if (!remoteDenied) report.failures.push("negative:non_vm_host_not_denied");
+
+  if (report.failures.length > 0) {
+    report.status = "failed";
+    return report;
+  }
+
+  let connection: NativeBrowserConnection | undefined;
+  let reconnected: NativeBrowserConnection | undefined;
+  try {
+    connection = await connectNativeBrowser({ tunnel: config.tunnel });
+    report.checks.persistentContextConnected = "passed";
+    const contexts = connection.browser.contexts();
+    const context = contexts[0];
+    if (!context) {
+      throw new NativeConnectionError("connection_unavailable", "No existing persistent browser context is available");
+    }
+    const peerPages = context.pages();
+    report.evidence.connection = {
+      contexts: contexts.length,
+      peerPagesBefore: peerPages.length,
+      probeTabClosed: false,
+      noDefaults: true,
+    };
+
+    let probePage: import("playwright-core").Page | undefined;
+    try {
+      probePage = await context.newPage();
+      const aria = await verifyAria(probePage);
+      report.evidence.aria = {
+        yamlSnapshotHasRefs: aria.yamlHasRefs,
+        aiSnapshotRefs: aria.refs,
+        duplicateLabelRefs: aria.duplicateRefs,
+        dynamicListRefs: aria.dynamicListRefs,
+        frameRefLookupCount: aria.frameRefLookupCount,
+        refLookupCount: aria.lookupCount,
+      };
+      report.checks.ariaAiSnapshot = aria.ok ? "passed" : "failed";
+      report.checks.ariaRefLookup = aria.lookupOk ? "passed" : "failed";
+      if (!aria.ok) report.failures.push("aria:ai_snapshot_failed");
+      if (!aria.lookupOk) report.failures.push("aria:ref_lookup_failed");
+    } catch {
+      report.checks.ariaAiSnapshot = "failed";
+      report.checks.ariaRefLookup = "failed";
+      report.failures.push("aria:probe_page_failed");
+    } finally {
+      if (probePage) {
+        try {
+          await probePage.close({ runBeforeUnload: false });
+          report.evidence.connection.probeTabClosed = probePage.isClosed();
+        } catch {
+          report.evidence.connection.probeTabClosed = false;
+        }
+      }
+    }
+
+    const afterPages = context.pages();
+    const peerPreserved =
+      report.evidence.connection.probeTabClosed &&
+      afterPages.length === peerPages.length &&
+      peerPages.every((page) => !page.isClosed() && afterPages.includes(page)) &&
+      afterPages.every((page) => !page.isClosed());
+    report.checks.peerPagesPreserved = peerPreserved ? "passed" : "failed";
+    if (!peerPreserved) report.failures.push("peer:pages_changed");
+
+    try {
+      await connection.detach();
+      report.checks.safeDetach = connection.state === "detached" ? "passed" : "failed";
+    } catch (error) {
+      report.checks.safeDetach = "failed";
+      report.failures.push(`detach:${connectionErrorCode(error)}`);
+    }
+    if (report.checks.safeDetach !== "passed") {
+      report.status = "failed";
+      return report;
+    }
+
+    try {
+      reconnected = await connectNativeBrowser({ tunnel: config.tunnel });
+      const contexts2 = reconnected.browser.contexts();
+      const pages2 = contexts2[0]?.pages() ?? [];
+      report.evidence.connection.peerPagesAfter = pages2.length;
+      const reconnectOk =
+        contexts2.length === report.evidence.connection.contexts &&
+        pages2.length === peerPages.length &&
+        pages2.every((page) => !page.isClosed());
+      report.checks.reconnect = reconnectOk ? "passed" : "failed";
+      if (!reconnectOk) report.failures.push("reconnect:state_changed");
+    } catch (error) {
+      report.checks.reconnect = "failed";
+      report.failures.push(`reconnect:${connectionErrorCode(error)}`);
+    }
+  } catch (error) {
+    report.checks.persistentContextConnected = "failed";
+    report.failures.push(`connect:${connectionErrorCode(error)}`);
+  } finally {
+    if (reconnected && reconnected.state === "active") {
+      try {
+        await reconnected.detach();
+      } catch (error) {
+        report.failures.push(`detach:${connectionErrorCode(error)}`);
+      }
+    }
+    if (connection && connection.state === "active") {
+      try {
+        await connection.detach();
+      } catch (error) {
+        report.failures.push(`detach:${connectionErrorCode(error)}`);
+      }
+    }
+  }
+
+  report.status = probeFailures(report.checks);
+  if (report.failures.length > 0 && report.status === "passed") report.status = "failed";
+  return report;
+}
+
+export function parseVmProbeArgs(argv: string[]): VmProbeArgs {
+  const options: VmProbeArgs = { probe: false, json: false, help: false };
+  for (const arg of argv) {
+    if (arg === "--probe") options.probe = true;
+    else if (arg === "--json") options.json = true;
+    else if (arg === "--help" || arg === "-h") options.help = true;
+    else throw new Error(`unknown option: ${arg}`);
+  }
+  return options;
+}
+
+const HELP = `Phase 2 native VM feasibility probe (live, operator-approved only).
+
+  npm run test:vm -- --probe
+
+Required environment (all fail-closed; see docs/native-rollout.md):
+  ${VM_PROBE_ENV.approved}=1
+  ${VM_PROBE_ENV.target}=<user@approved-ssh-alias>
+  ${VM_PROBE_ENV.debugPort}=<1..65535>
+  ${VM_PROBE_ENV.machine}=<approved OrbStack machine>
+  ${VM_PROBE_ENV.localPrincipalArgv}=<JSON argv array>
+  ${VM_PROBE_ENV.nonVmHostArgv}=<JSON argv array>
+  ${VM_PROBE_ENV.operatorConfirm}=restart-login-retention,vnc
+
+Options
+  --probe    run the live probe only when every prerequisite is supplied
+  --json     print the redacted report as JSON
+  --help     show this help
+
+The report never includes endpoints, targets, profile paths, page content or command output.
+Pinned runtime: playwright-core ${PLAYWRIGHT_CORE_PIN}`;
+
+export function formatVmProbeReport(report: VmProbeReport): string {
+  const lines = [
+    `Phase 2 native VM probe: status=${report.status} (redacted evidence)`,
+    `pins: playwright-core=${report.evidence.pins.playwrightCore} chrome=${report.evidence.pins.chromeVersion ?? "not-checked"}`,
+  ];
+  if (report.missing.length > 0) {
+    lines.push("missing operator prerequisites:");
+    for (const item of report.missing) lines.push(`- ${item}`);
+    lines.push("No external command, SSH tunnel, or browser connection was attempted.");
+    return lines.join("\n");
+  }
+  if (report.evidence.listenerSummary) {
+    const summary = report.evidence.listenerSummary;
+    lines.push(
+      `listeners: total=${summary.total} loopback4=${summary.loopback4} loopback6=${summary.loopback6} wildcard4=${summary.wildcard4} wildcard6=${summary.wildcard6} lan=${summary.lan} other=${summary.other}`,
+    );
+  }
+  if (report.evidence.debugBinding) {
+    lines.push(
+      `debug-binding: listening=${report.evidence.debugBinding.listening} loopbackOnly=${report.evidence.debugBinding.loopbackOnly}`,
+    );
+  }
+  if (report.evidence.connection) {
+    const c = report.evidence.connection;
+    lines.push(
+      `connection: contexts=${c.contexts} peerPagesBefore=${c.peerPagesBefore} peerPagesAfter=${c.peerPagesAfter ?? "not-run"} probeTabClosed=${c.probeTabClosed} noDefaults=${c.noDefaults}`,
+    );
+  }
+  if (report.evidence.aria) {
+    const a = report.evidence.aria;
+    lines.push(
+      `aria: yamlRefs=${a.yamlSnapshotHasRefs} refs=${a.aiSnapshotRefs} duplicateLabelRefs=${a.duplicateLabelRefs} dynamicListRefs=${a.dynamicListRefs} frameRefLookupCount=${a.frameRefLookupCount} lookupCount=${a.refLookupCount}`,
+    );
+  }
+  lines.push("checks:");
+  for (const [name, status] of Object.entries(report.checks)) lines.push(`- ${name}: ${status}`);
+  if (report.failures.length > 0) {
+    lines.push("failures:");
+    for (const failure of report.failures) lines.push(`- ${failure}`);
+  }
+  if (report.limitations.length > 0) {
+    lines.push("limitations:");
+    for (const limitation of report.limitations) lines.push(`- ${limitation}`);
+  }
+  return lines.join("\n");
+}
+
+async function main(argv: string[]): Promise<number> {
+  const options = parseVmProbeArgs(argv);
+  if (options.help) {
+    process.stdout.write(`${HELP}\n`);
+    return 0;
+  }
+  if (!options.probe) {
+    process.stderr.write(`${HELP}\n`);
+    return 2;
+  }
+  const report = await runVmProbe(process.env);
+  process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatVmProbeReport(report)}\n`);
+  if (report.status === "passed") return 0;
+  return report.status === "blocked" ? 2 : 1;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = await main(process.argv.slice(2));
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 2;
+  }
+}

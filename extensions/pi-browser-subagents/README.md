@@ -371,6 +371,30 @@ node bench/context.ts --save before.json
 node bench/context.ts --baseline before.json
 ```
 
+## Native connection feasibility (Phase 2)
+
+Phase 2 pins `playwright-core` `1.66.0-alpha-2026-11-18` as a runtime
+`dependencies` entry and adds `src/native/connection.ts` plus `bench/vm.ts`.
+The connection uses Playwright's public `ConnectOverCDPTransport` overload of
+`chromium.connectOverCDP()` over one authenticated SSH session with an
+ephemeral remote loopback WebSocket bridge: no local TCP listener, no general
+port forwarder, no Chrome launch and no disposable-context fallback. It forces
+`noDefaults: true` so attaching does not change the existing default context,
+and detach closes only the owned tunnel (never terminates Chrome).
+
+Live checks on the authorized isolated test Chrome instance verified loopback
+binding, non-VM-host shared-loopback denial, attach/detach/reconnect, peer-page
+preservation, public AI ARIA refs (duplicate labels, dynamic lists, frames),
+observable permission/default-download behavior, and synthetic persistent-cookie
+login retention across restart with corrected first-party HTTP test design (two
+clean restart cycles, returning cookie verified server-side; no launcher/keyring
+or shared-config change). The separate-local-principal negative probe is not
+authorized and VNC takeover is not attested, so the Phase 2 gate is **not
+passed**. `npm run test:vm -- --probe` fails closed until every operator
+prerequisite in [`docs/native-rollout.md`](docs/native-rollout.md) is supplied;
+no activation or shared-profile change was made. See the rollout doc for
+redacted evidence and exact blockers.
+
 ## Bench: browser baseline (Phase 1)
 
 `bench/browser.ts` runs the frozen synthetic MCP baseline without launching

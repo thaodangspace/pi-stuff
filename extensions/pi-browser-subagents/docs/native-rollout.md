@@ -1,10 +1,18 @@
-# Native browser agents rollout — Phase 1 baseline
+# Native browser agents rollout — Phase 1 baseline and Phase 2 feasibility
 
 Status: Phase 1 complete (inventory, frozen synthetic fixtures, exact-token
-MCP baseline). No runtime, setup, agent-definition, installed-definition,
-profile, or later-phase change was made. Phase 1 never launched Chrome,
-attached over CDP, adopted tabs, touched VM/human tabs, or read a token,
-profile, or page body.
+MCP baseline). Phase 2 connection prototype and fail-closed probe are
+implemented; live checks were run with the user-authorized dedicated Chrome
+test instance on the approved `browser` VM. Isolation, tunnel, attach/detach,
+reconnect, ARIA, observable peer-page/permission/download checks and synthetic
+persistent-cookie login retention across restart passed on the dedicated test
+instance after correcting the test design (first-party HTTP response from an
+isolated loopback server). The separate-local-principal negative probe is not
+authorized and VNC takeover is not manually attested; the Phase 2 gate is
+**not passed** (see the Phase 2 section at the end). No external
+launcher/security setting, shared default-profile Chrome, agent, setup or
+later-phase change was made. No tokens, credentials, page bodies, endpoints or
+profile file contents are recorded here.
 
 ## Pins and measurement contract
 
@@ -16,7 +24,7 @@ profile, or page body.
 | Node / TypeScript | `>=22` (checks ran on `v26.12.1`) / `5.9.3` |
 | Pi package | `pi-browser-subagents@0.1.0`, pi docs read from `1.10.0` |
 | MCP server | `@playwright/mcp@0.0.86`; dependency `playwright-core@1.66.0-alpha-2026-11-18` |
-| VM Chrome | documented in `ansible/browser` README as stable `158.x`; **not verified in Phase 1** |
+| VM Chrome | documented in `ansible/browser` README as stable `158.x`; live Phase 2 test instance verified `158.0.8127.107` (VM Node `v22.23.5`; Mac Node `v26.12.1`) |
 | Permissions | synthetic origins `https://*.fixture.invalid` only; no network, browser, profile, token, or host writes |
 | Schema source | real `@playwright/mcp@0.0.86` MCP `initialize` + `tools/list` over stdio, no `tools/call`, captured as 25 MCP tools and mapped to pi's `{name,description,parameters}` declarations |
 
@@ -266,3 +274,301 @@ parse/summary/projection counts, and `exact=null` when exact data is incomplete.
   frozen synthetic baseline, not live-browser evidence.
 - Keep Phase 1 fixture/tokenizer pin integrity checks in any later paired
   benchmark; do not silently replace unsupported workflows with estimates.
+
+## Phase 2: VM feasibility (live checks run; gate NOT passed)
+
+Status: connection prototype, fail-closed probe and live verification against
+the authorized **dedicated test Chrome instance** on the approved `browser` VM
+are recorded below. The test instance is separate from the shared default
+profile Chrome service, which was never stopped, restarted or inspected.
+Passed: launcher profile flags and loopback binding, non-VM-host shared-loopback
+denial, pinned `playwright-core` attach over the authenticated per-session SSH
+tunnel (no local forwarding listener), persistent-context `connectOverCDP` with
+`noDefaults: true`, safe detach/reconnect, peer-page preservation, public AI
+ARIA refs (duplicate labels, dynamic list, iframe), observable permission and
+default-download behavior, and synthetic **cookie** login retention across
+restart on the dedicated test instance with corrected first-party HTTP test
+design (two clean restart cycles). Blocked: the separate-local-principal
+negative probe was not run because no separate principal is authorized; VNC
+takeover/handback was not performed or attested; `npm run test:vm -- --probe`
+still fails closed without all real prerequisites. No activation, agent, setup,
+launcher or security-setting change was made. Synthetic test markers and
+download files were removed and only the pre-existing peer page remained (count
+`1`) after every attach/detach cycle.
+
+### Pins and transport contract
+
+| Item | Pin / default |
+|---|---|
+| Runtime dependency | `playwright-core` `1.66.0-alpha-2026-11-18` (exact, `dependencies` in `package.json`; loaded in live checks) |
+| Node / TypeScript | `>=22` (Mac checks on `v26.12.1`; VM remote Node `v22.23.5`) / `5.9.3` |
+| Chrome compatibility gate | Chrome major >= `136`; remote debugging requires a non-default data directory (live: `158.0.8127.107`) |
+| SSH transport defaults | `sshCommand: "ssh"`, `remoteNodePath: "node"`, `connectTimeoutMs: 5000`, `readyTimeoutMs: 10000`, `closeTimeoutMs: 2000`, `maxFrameBytes: 33554432` |
+| Native connect defaults | `connectTimeoutMs: 15000`, `slowMo: 0`, `detachTimeoutMs: 5000`, forced `noDefaults: true` |
+
+`src/native/connection.ts` uses Playwright's public
+`ConnectOverCDPTransport` overload of `chromium.connectOverCDP(transport, { noDefaults: true })`.
+Each connection opens one authenticated SSH session to an ephemeral remote
+Node bridge; the bridge discovers the loopback Chrome endpoint at
+`/json/version`, validates that the WebSocket URL is loopback with the configured
+port and an exact `/devtools/browser/<id>` path (no credentials/query/hash), and
+carries newline-delimited CDP JSON over SSH stdio. There is **no local TCP
+listener and no general port-forwarding listener**: SSH is invoked with
+`BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`,
+agent/X11 forwarding disabled, and no `-L`/`-R`/`-D`/`-W`. No Chrome launch, no
+new context and no disposable-profile fallback exists; a missing existing
+context or failed bridge is a typed `NativeConnectionError`. Frame buffering
+bounds incomplete lines only; multi-line bursts are validated line by line.
+
+Public exports:
+
+- `PLAYWRIGHT_CORE_PIN`, `SSH_TUNNEL_DEFAULTS`, `NATIVE_CONNECT_DEFAULTS`.
+- `NativeConnectionError` with codes `invalid_configuration`,
+  `connection_unavailable`, `handshake_timeout`, `tunnel_failed`,
+  `tunnel_closed`, `frame_too_large`, `protocol_error`; `connectionErrorCode()`.
+- `normalizeSshTunnelConfig()` / `SshTunnelConfig`: required `target`,
+  `remoteDebugPort` (1..65535); optional `sshCommand`, `remoteNodePath`,
+  `connectTimeoutMs`, `readyTimeoutMs`, `closeTimeoutMs`, `maxFrameBytes`.
+- `buildSshTunnelArgs()`, `openSshTunnelTransport()` returning
+  `SshTunnelTransport` (`opaqueSessionId`, `state`, `onmessage`, `onclose`,
+  `open`, `send`, `close`, `terminate`, `waitClosed`).
+- `connectNativeBrowser({ tunnel, connectTimeoutMs?, slowMo? })` returning a
+  `NativeBrowserConnection` (`opaqueSessionId`, `browser`, `transport`, `state`,
+  `detach({ timeoutMs? })`). Detach calls Playwright `browser.close()` on the
+  transport only (no `Browser.close`, no Chrome termination) and waits for the
+  owned SSH child to exit.
+
+`bench/vm.ts` (script `npm run test:vm -- --probe`) exports
+`parseProbeConfig`, `summarizeListeners`, `checkDebugPortBinding`,
+`parseChromeVersion`, `summarizeAriaRefs`, `runVmProbe`, `parseVmProbeArgs` and
+`formatVmProbeReport`. `summarizeAriaRefs()` returns `refs`,
+`duplicateLabelRefs`, `listItemRefs` and `frameButtonRefs`. The ARIA probe now
+verifies the AI YAML snapshot has refs, two duplicate-label button lookups,
+a frame button ref lookup and a dynamic list refresh with two distinct item
+lookups; evidence reports `yamlSnapshotHasRefs`, `aiSnapshotRefs`,
+`duplicateLabelRefs`, `dynamicListRefs`, `frameRefLookupCount` and
+`refLookupCount`. Peer-page preservation checks page identity, not just counts.
+
+The probe fails closed before any external command unless every environment
+input below is present:
+
+- `PI_VM_PROBE_APPROVED=1` (explicit approval for an isolated test profile on
+  the approved VM/test target)
+- `PI_VM_PROBE_TARGET=<user@approved-ssh-alias>` (key-authenticated; known host
+  key; `BatchMode=yes`)
+- `PI_VM_PROBE_DEBUG_PORT=<1..65535>` (VM loopback-only Chrome debugging port)
+- `PI_VM_PROBE_MACHINE=<approved OrbStack machine>` (read-only version/`ss`)
+- `PI_VM_PROBE_LOCAL_PRINCIPAL_ARGV=<JSON argv array>` (approved
+  separate-local-principal negative probe; exits 0 only when access is denied)
+- `PI_VM_PROBE_NON_VM_HOST_ARGV=<JSON argv array>` (approved non-VM-host
+  negative probe; exits 0 only when access is denied)
+- `PI_VM_PROBE_OPERATOR_CONFIRM=restart-login-retention,vnc` (operator-attested
+  manual checks; the probe never restarts Chrome or touches a live profile)
+
+When configured, the probe runs read-only Chrome version and listener checks,
+requires the debugging port to listen on loopback only, runs both negative
+probes before any connection, connects over the tunnel, checks existing
+persistent context/peer page counts, exercises public `ariaSnapshot({ mode: "ai" })`,
+`ariaSnapshotJSON({ mode: "ai" })` and `getByRef()` on a synthetic page created
+inside that context and closed afterwards, detaches, reconnects and verifies
+peer pages remain. Reports are redacted: only counts, booleans, pinned versions,
+safe error codes and check statuses are emitted; endpoints, target names,
+profile paths, page URLs/content, command output and raw protocol data never
+are. Peer settings/downloads/permissions cannot be read before attach through
+public Playwright APIs; the probe enforces `noDefaults: true`, never creates a
+context and never closes peer pages, and records that limitation instead of
+claiming a false measurement. The transport overload makes Playwright treat the
+connection as local internally; file upload/download path behavior across Mac
+and VM must be revalidated in later phases.
+
+### Live feasibility evidence (redacted)
+
+Environment: authorized dedicated test Chrome on the `browser` VM; user
+authorized restarting only that dedicated instance and running normal project
+commands from the Mac. The shared default-profile Chrome service and other
+tasks' tabs were not touched. Dedicated instance identity was verified before
+each restart: non-default data directory mode `0700`, owned by the VM user,
+`DevToolsActivePort` present and matching the running process, loopback-only
+debug address, ephemeral debug port `0` in argv unless normalized port from
+`DevToolsActivePort`, no shared/default-profile `--user-data-dir`.
+
+Launcher/process flags observed on the dedicated instance (values redacted):
+`--user-data-dir=<dedicated-test-dir>`, `--remote-debugging-address=127.0.0.1`,
+`--remote-debugging-port=0`, `--no-first-run`, `--no-default-browser-check`,
+`--disable-sync`, `--disable-background-networking`, `about:blank`. The
+pre-existing shared Chrome was launched without debugging flags in the default
+profile and was left running throughout. No external launcher file or security
+setting was modified.
+
+```bash
+orb -m browser google-chrome --version
+# Google Chrome 158.0.8127.107
+orb -m browser ss -lnt
+# redacted summary: total=11 loopback4=3 loopback6=2 wildcard4=0 wildcard6=0 lan=0 other=6
+# test debug port binding: listening=true loopbackOnly=true (one IPv4 loopback match)
+```
+
+Before any attachment, the Mac (non-VM host) checked only this test listener
+through OrbStack shared loopback: both `127.0.0.1` and `::1` to the test port
+returned `ECONNREFUSED` (access denied), before and after restart. VM loopback
+`curl` to the test endpoint returned HTTP `200`, and IPv6 loopback was denied.
+No scanning or inspection of other services was performed. The separate
+local-principal negative probe was **not run** because no separate principal is
+authorized; do not infer Mac sudo/other-account authorization from VM approval.
+The full probe remains fail-closed on that prerequisite.
+
+Live tunnel/connection checks (inline Node probes using `src/native/connection.ts`;
+no secrets or endpoints logged):
+
+- Pinned `playwright-core` `1.66.0-alpha-2026-11-18` loaded; `buildSshTunnelArgs()`
+  had `0` forwarding flags (`-L`/`-R`/`-D`/`-W`); before/while connected,
+  `lsof` on the Mac Node process showed `0` local TCP listeners; one SSH child
+  per connection, no forwarding flags; remote bridge Node process count was
+  `1` while connected and `0` after detach.
+- `chromium.connectOverCDP(transport, { noDefaults: true })` returned `1`
+  persistent context and the pre-existing peer page count `1`; no new context
+  was created and no peer page was closed or navigated by the probe.
+- ARIA on a synthetic owned page: AI YAML snapshot contained refs; duplicate
+  `button "Duplicate"` refs = `2` unique, each `getByRef(ref).count()` = `1`;
+  iframe `button "Frame action"` frame ref lookup count = `1`; after appending
+  a list item, fresh AI JSON had `2` distinct listitem refs, each lookup count
+  = `1`; total lookups `5`.
+- Safe detach: `state=detached`, `transport=closed`, SSH child exited, Chrome
+  process remained alive, shared Chrome service remained active; reconnect
+  returned `1` context and preserved peer page count/alive status; second
+  detach left Chrome alive. Probe tabs were closed on each connection.
+- Observable peer/default behavior: `navigator.permissions.query` geolocation
+  state was the same before detach and after reconnect (`denied`, read-only
+  query, not changed); a synthetic link download with `noDefaults: true` saved
+  to the VM's default Downloads location (not a Playwright artifacts temp dir)
+  both before detach and after reconnect, with the synthetic files removed
+  afterwards (`Downloads` synthetic file count `0`). This does not read or
+  attest all peer settings; the public-API limitation above remains.
+
+Synthetic restart/login retention check (dedicated profile only) — corrected
+test design, re-run on 2026-12-18:
+
+- The earlier synthetic check used a route-served page and was replaced because
+  it did not prove a real first-party HTTP `Set-Cookie`/persistence path. The
+  corrected check used a temporary VM loopback HTTP server on a fixed synthetic
+  loopback origin (same origin before and after restart, no real hosts/network,
+  no shared browser): a first-party `GET` response set an `HttpOnly`,
+  `SameSite=Lax`, host-only persistent cookie with future `Max-Age=3600`; a
+  subsequent real `GET` from the browser to the same origin confirmed the
+  returning cookie **server-side** (`cookie_present=true`, `cookie_returning=true`,
+  plus context cookie metadata).
+- Persistence was allowed to flush (5 s) before a graceful shutdown: identity was
+  verified first (profile directory mode `0700`, owned by the VM user,
+  profile-matched main/process list, loopback-only debug listener, no shared/
+  default-profile flag, shared Chrome process distinct and alive). Only the
+  dedicated profile-matched main process received `SIGTERM`; the run waited for
+  the main process to exit and all profile-matched processes to disappear,
+  confirmed the transient `pi-browser-test-chrome.scope` inactive and the shared
+  Chrome process/service remained active.
+- The dedicated test instance was relaunched with the **same flags, same user,
+  home/environment, display `:99`, profile directory and transient scope** (no
+  profile copy). New identity/ready checks passed: new process, profile mode
+  `0700`, loopback-only binding, HTTP `200` on the refreshed ephemeral port.
+  After restart the real returning `GET` confirmed the cookie **server-side**
+  (`cookie_present=true`, `cookie_returning=true`) and in context metadata
+  (future expiry, `HttpOnly`, `SameSite=Lax`). A second full set/flush/stop/
+  relaunch cycle produced the same result (`2/2` cycles retained); synthetic
+  `localStorage` is not part of the corrected cookie gate.
+- Cleanup: the synthetic cookie was deleted with `Max-Age=0` and confirmed
+  absent server-side and in context; temporary loopback server killed and
+  temporary files removed; the dedicated test instance was left running with
+  the pre-existing peer page count `1`; shared Chrome was never stopped,
+  restarted, inspected or modified. No launcher flag, password-store/keyring
+  setting, new system service, weaker password storage or shared configuration
+  was changed. No secure OS keyring package exists on the VM and none was
+  added; the corrected retention result was obtained with the existing
+  dedicated launcher unchanged, with no password-store flag, keyring service,
+  shared-config change or weaker-storage option introduced.
+
+VNC/takeover: VM services for the display were observed running (`Xvfb :99`,
+`x11vnc` on display `:99`, loopback `websockify` noVNC front). No VNC client
+connect, screen observation, takeover/handback, or operator attestation was
+performed; VNC check is **not-run/blocked** by manual human verification, not
+passed. Do not substitute the service/listener observation for that check.
+
+### Stopped-profile backup, restore and re-login (operator-owned; not run)
+
+1. In an approved maintenance window, stop the Chrome service while no browser
+   agent is running. Never copy a live profile. Record only a redacted summary
+   (service state, timestamp, no paths/secrets in logs).
+2. Back up the stopped profile directory to a private, owner-only location
+   outside the repository and logs (`0700`/`0600` equivalent, same owner).
+   Never put cookies, tokens, localStorage or profile files in the repo or in
+   evidence files. A checksum of the stopped backup is optional internal
+   verification; do not publish profile content.
+3. For a test run, create a dedicated non-default data directory and a separate
+   systemd service/unit override (operator-owned external VM change) with
+   `--user-data-dir=<dedicated-test-dir>`, `--remote-debugging-address=127.0.0.1`
+   and the approved loopback `--remote-debugging-port`. Chrome 136+ will not
+   permit remote debugging against the default data directory. Installing the
+   Playwright MCP Bridge extension or logging in under a fresh profile may
+   require hand operation over VNC; never automate authentication challenges.
+4. Dedicated test-instance recovery (used/verified only for the isolated test
+   instance in this phase): verify identity first (non-default profile argument,
+   mode `0700`, `DevToolsActivePort`, loopback-only debug address, profile-matched
+   process list, distinct from the shared service); stop only profile-matched
+   main/children and wait for exit; relaunch with the same flags under a
+   transient user scope with display `:99`; wait for a new process, refreshed
+   `DevToolsActivePort`/HTTP `200` on loopback, and recheck non-VM-host denial.
+   Never stop `browser-chrome.service`/the shared default-profile Chrome. Do not
+   delete or copy live profiles; synthetic test markers only may be cleaned.
+5. To restore the shared profile, stop the service, move the test/current
+   directory aside, restore the stopped backup to its original path with
+   original ownership/permissions, then start the service and verify the screen
+   over VNC. If the restored copy was made after a partial write or its
+   extension/token/session state is stale, expect to re-login over VNC and
+   re-create the extension token (`browser.sh token`) manually. Re-login and
+   login-retention checks record only a boolean/operator confirmation, never
+   credentials, cookies, tokens or page content. Delete the test profile after
+   the approved run.
+6. VNC takeover check is a manual operator action: pause automation, observe the
+   screen over VNC, hand back explicitly, and record only operator confirmation.
+
+### Phase 2 verification and remaining blockers
+
+```bash
+cd extensions/pi-browser-subagents
+npm run typecheck
+# pass (tsc --noEmit)
+npm test
+# pass: 62 tests, 0 failures
+npm run test:vm -- --probe
+# exit 2: status=blocked; listed the exact missing PI_VM_PROBE_* inputs above;
+# printed "No external command, SSH tunnel, or browser connection was attempted."
+cd ../.. && git diff --check
+# pass
+```
+
+Synthetic restart/login retention check (dedicated test instance, redacted
+summary): two full first-party HTTP cookie set/flush/graceful-stop/relaunch
+cycles passed (`2/2` retained; returning cookie verified server-side after each
+restart; synthetic cookie cleared; peer page preserved; shared Chrome alive).
+
+Phase 2 gate remains **blocked** on:
+
+1. Separate-local-principal negative access probe is not authorized/run; only
+   the permitted Mac non-VM-host shared-loopback check was performed (denied).
+2. VNC takeover/pause/handback and operator attestation are not performed;
+   service presence is not a substitute for the manual check.
+3. `npm run test:vm -- --probe` still fails closed until all real prerequisites
+   above are supplied; no live probe result is claimed when blocked.
+4. Peer settings/downloads/permissions cannot be fully read before attach via
+   public Playwright APIs; `noDefaults: true`, page identity, read-only
+   permission state and default download behavior were checked within that
+   limitation. Later phases must revalidate file-transfer path behavior and
+   full shared-profile concurrency.
+
+Phase 3/4 depend on these measurements; no activation or agent change belongs
+to this phase. Handoff facts for later phases: dedicated test profile is
+isolated and loopback-only; tunnel and detach mechanics work; ARIA
+duplicate/list/frame lookups work on pinned Playwright; dedicated test
+profile persistent-cookie retention across graceful restart is verified with
+first-party HTTP test design; separate-local-principal probe and VNC gates
+remain unproven; shared-profile login retention is not claimed by this narrow
+remediation. Do not expand permissions or switch any agent default before
+Phase 6.

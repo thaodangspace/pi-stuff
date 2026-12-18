@@ -21,7 +21,11 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "bench:context": "node bench/context.ts",
-    "bench:browser": "node bench/browser.ts"
+    "bench:browser": "node bench/browser.ts",
+    "test:vm": "node bench/vm.ts"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0-alpha-2026-11-18"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.5.0",
