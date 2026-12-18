@@ -1,14 +1,17 @@
 /**
- * Phase 2 VM feasibility probe, Phase 3 security gate, Phase 4 tools gate and
- * Phase 5 child lifecycle gate (live, operator-approved only).
+ * Phase 2 VM feasibility probe, Phase 3 security gate, Phase 4 tools gate,
+ * Phase 5 child lifecycle gate and Phase 7 rollback rehearsal gate (live,
+ * operator-approved only).
  *
- * `npm run test:vm -- --probe`, `--security`, `--tools` and `--child` fail
- * closed before touching the VM, SSH, browser, MCP bridge or token unless
- * every operator prerequisite below is explicitly supplied. `--security`,
- * `--tools` and `--child` additionally keep all live evidence pending in this
- * local-only phase: local synthetic fixtures are not browser evidence and
- * never turn a live gate into a pass. `--child` additionally keeps native
- * runtime registration/connection blocked.
+ * `npm run test:vm -- --probe`, `--security`, `--tools`, `--child` and
+ * `--rollback` fail closed before touching the VM, SSH, browser, MCP bridge or
+ * token unless every operator prerequisite below is explicitly supplied.
+ * `--security`, `--tools`, `--child` and `--rollback` additionally keep all
+ * live evidence pending in this local-only phase: local synthetic fixtures are
+ * not browser evidence and never turn a live gate into a pass. `--child`
+ * additionally keeps native runtime registration/connection blocked, and
+ * `--rollback` runs a synthetic offline rehearsal while live rollback
+ * qualification remains blocked (exit 2) and no default switch is authorized.
  * The report is redacted: it never contains endpoints, target names, profile
  * paths, page URLs/content, command output, secrets, or raw protocol data.
  */
@@ -16,6 +19,16 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  BLOCKED_NATIVE_CHILD_DEPENDENCIES,
+  createNativeChildLifecycle,
+} from "../index.ts";
+import {
+  NATIVE_BACKEND_BLOCKED_REASON,
+  resolveBrowserBackend,
+  type BrowserConfig,
+  type LoadedAgent,
+} from "../src/config.ts";
 import {
   PLAYWRIGHT_CORE_PIN,
   NativeConnectionError,
@@ -64,6 +77,7 @@ export interface VmProbeArgs {
   security: boolean;
   tools: boolean;
   child: boolean;
+  rollback: boolean;
   json: boolean;
   help: boolean;
 }
@@ -1197,13 +1211,365 @@ export function formatVmChildReport(report: VmChildReport): string {
   return lines.join("\n");
 }
 
+export interface VmRollbackRehearsal {
+  omittedBackendIsMcp: boolean;
+  explicitRollbackIsMcp: boolean;
+  nativeRuntimeBlocked: boolean;
+  inFlightNativeActivated: boolean;
+  inFlightNativeDrainedOnce: boolean;
+  ownedTabsClosedOnDrain: boolean;
+  noReplayAfterRollback: boolean;
+  humanTabsUntouched: boolean;
+}
+
+export interface VmRollbackChecks {
+  approval: ProbeCheckStatus;
+  livePrerequisites: ProbeCheckStatus;
+  offlineRehearsal: "passed" | "failed" | "not-run";
+  offlineOmissionMcp: "passed" | "failed" | "not-run";
+  offlineExplicitRollbackMcp: "passed" | "failed" | "not-run";
+  offlineNativeRuntimeBlocked: "passed" | "failed" | "not-run";
+  offlineInFlightDrainOnce: "passed" | "failed" | "not-run";
+  offlineNoReplay: "passed" | "failed" | "not-run";
+  offlineHumanTabsUntouched: "passed" | "failed" | "not-run";
+  liveNewSessionsUseMcp: "pending" | "failed";
+  liveInFlightNativeDrain: "pending" | "failed";
+  liveNativeNoReplay: "pending" | "failed";
+  liveHumanTabsUntouched: "pending" | "failed";
+}
+
+export interface VmRollbackReport {
+  phase: 7;
+  mode: "rollback";
+  generatedAt: string;
+  status: "passed" | "failed" | "blocked";
+  redacted: true;
+  missing: string[];
+  pending: string[];
+  checks: VmRollbackChecks;
+  evidence: {
+    pins: {
+      playwrightCore: string;
+    };
+    offline: {
+      status: "passed" | "failed";
+      syntheticOnly: true;
+      provesBrowserBehavior: false;
+      realCredentialsUsed: false;
+      externalAccessAttempted: false;
+      rehearsal: VmRollbackRehearsal;
+    };
+    local: {
+      runner: string;
+      kind: "synthetic-fixtures-only";
+      provesBrowserBehavior: false;
+    };
+    nativeRuntime: {
+      status: "blocked";
+      registrationAttempted: false;
+      connectionAttempted: false;
+      overrideAvailable: false;
+    };
+    qualification: {
+      qualifiedAgents: 0;
+      totalAgents: 6;
+      defaultSwitchAuthorized: false;
+    };
+    live: {
+      status: "pending";
+      externalAccessAttempted: false;
+    };
+  };
+  failures: string[];
+  limitations: string[];
+}
+
+export const VM_ROLLBACK_PENDING = Object.freeze([
+  "live new child sessions selecting MCP by omission and explicit rollback with real agent definitions",
+  "live in-flight native sessions draining once on shutdown without replaying uncertain actions",
+  "live human and peer tabs unchanged across rollback drain",
+  "live verification that no new native registration or connection occurs after rollback",
+]);
+
+function syntheticRollbackBrowserConfig(backend?: "mcp" | "native" | null): BrowserConfig {
+  const config: BrowserConfig = {
+    serverName: "browser",
+    command: "npx",
+    args: [],
+    token: null,
+    error: null,
+    profileDirName: null,
+    chromeUserDataDir: null,
+    sessionName: "pi-ia-synthetic-rollback",
+    sessionColor: null,
+    background: true,
+    resumeSession: false,
+    allowedOrigins: [],
+    blockedOrigins: [],
+    outputDir: null,
+    closeOnSettle: false,
+    controlDir: null,
+    timeoutSeconds: 120,
+  };
+  if (backend !== undefined) config.backend = backend;
+  return config;
+}
+
+async function rehearseRollback(): Promise<{ rehearsal: VmRollbackRehearsal; failures: string[] }> {
+  const syntheticAgent = { agentName: "synthetic-rollback" } as unknown as LoadedAgent;
+  const omittedBackend = resolveBrowserBackend(syntheticRollbackBrowserConfig());
+  const explicitRollback = resolveBrowserBackend(syntheticRollbackBrowserConfig("mcp"));
+
+  const blockedLifecycle = createNativeChildLifecycle(BLOCKED_NATIVE_CHILD_DEPENDENCIES);
+  const blockedActivation = await blockedLifecycle.activate(syntheticAgent);
+  const nativeRuntimeBlocked =
+    blockedActivation.status === "blocked" &&
+    blockedActivation.error === NATIVE_BACKEND_BLOCKED_REASON &&
+    !blockedLifecycle.active;
+  await blockedLifecycle.shutdown("rollback-rehearsal");
+
+  type SyntheticTab = { id: string; kind: "owned" | "human"; closed: boolean };
+  const tabs: SyntheticTab[] = [
+    { id: "synthetic-owned-tab", kind: "owned", closed: false },
+    { id: "synthetic-human-tab-1", kind: "human", closed: false },
+    { id: "synthetic-human-tab-2", kind: "human", closed: false },
+  ];
+  const nativeOperations: string[] = [];
+  const shutdownReasons: string[] = [];
+  let activations = 0;
+  const lifecycle = createNativeChildLifecycle({
+    activate() {
+      activations += 1;
+      nativeOperations.push("initial-operation");
+      return {
+        status: "active",
+        session: {
+          shutdown(reason: string) {
+            shutdownReasons.push(reason);
+            for (const tab of tabs) {
+              if (tab.kind === "owned" && !tab.closed) tab.closed = true;
+            }
+          },
+        },
+      };
+    },
+  });
+
+  const activation = await lifecycle.activate(syntheticAgent);
+  const inFlightNativeActivated = activation.status === "active" && lifecycle.active && activations === 1;
+  await lifecycle.shutdown("rollback-drain");
+  const inFlightNativeDrainedOnce =
+    !lifecycle.active &&
+    shutdownReasons.length === 1 &&
+    shutdownReasons[0] === "rollback-drain" &&
+    activations === 1;
+  await lifecycle.shutdown("rollback-second-shutdown");
+  const afterRollbackActivation = await lifecycle.activate(syntheticAgent);
+  const ownedClosed = tabs
+    .filter((tab) => tab.kind === "owned")
+    .every((tab) => tab.closed);
+  const humanUntouched = tabs
+    .filter((tab) => tab.kind === "human")
+    .every((tab) => !tab.closed);
+  const noReplayAfterRollback =
+    shutdownReasons.length === 1 &&
+    activations === 1 &&
+    nativeOperations.length === 1 &&
+    afterRollbackActivation.status === "blocked";
+
+  const rehearsal: VmRollbackRehearsal = {
+    omittedBackendIsMcp: omittedBackend === "mcp",
+    explicitRollbackIsMcp: explicitRollback === "mcp",
+    nativeRuntimeBlocked,
+    inFlightNativeActivated,
+    inFlightNativeDrainedOnce,
+    ownedTabsClosedOnDrain: ownedClosed,
+    noReplayAfterRollback,
+    humanTabsUntouched: humanUntouched,
+  };
+  const failures: string[] = [];
+  for (const [name, passed] of Object.entries(rehearsal)) {
+    if (!passed) failures.push(`rollback-rehearsal:${name}`);
+  }
+  return { rehearsal, failures };
+}
+
+/** Fail-closed Phase 7 rollback gate; runs synthetic offline rehearsal and keeps live qualification blocked. */
+export async function runVmRollback(env: NodeJS.ProcessEnv = process.env): Promise<VmRollbackReport> {
+  const report: VmRollbackReport = {
+    phase: 7,
+    mode: "rollback",
+    generatedAt: new Date().toISOString(),
+    status: "blocked",
+    redacted: true,
+    missing: [],
+    pending: [...VM_ROLLBACK_PENDING],
+    checks: {
+      approval: "not-run",
+      livePrerequisites: "not-run",
+      offlineRehearsal: "not-run",
+      offlineOmissionMcp: "not-run",
+      offlineExplicitRollbackMcp: "not-run",
+      offlineNativeRuntimeBlocked: "not-run",
+      offlineInFlightDrainOnce: "not-run",
+      offlineNoReplay: "not-run",
+      offlineHumanTabsUntouched: "not-run",
+      liveNewSessionsUseMcp: "pending",
+      liveInFlightNativeDrain: "pending",
+      liveNativeNoReplay: "pending",
+      liveHumanTabsUntouched: "pending",
+    },
+    evidence: {
+      pins: {
+        playwrightCore: PLAYWRIGHT_CORE_PIN,
+      },
+      offline: {
+        status: "failed",
+        syntheticOnly: true,
+        provesBrowserBehavior: false,
+        realCredentialsUsed: false,
+        externalAccessAttempted: false,
+        rehearsal: {
+          omittedBackendIsMcp: false,
+          explicitRollbackIsMcp: false,
+          nativeRuntimeBlocked: false,
+          inFlightNativeActivated: false,
+          inFlightNativeDrainedOnce: false,
+          ownedTabsClosedOnDrain: false,
+          noReplayAfterRollback: false,
+          humanTabsUntouched: false,
+        },
+      },
+      local: {
+        runner: "node --test test/config.test.ts",
+        kind: "synthetic-fixtures-only",
+        provesBrowserBehavior: false,
+      },
+      nativeRuntime: {
+        status: "blocked",
+        registrationAttempted: false,
+        connectionAttempted: false,
+        overrideAvailable: false,
+      },
+      qualification: {
+        qualifiedAgents: 0,
+        totalAgents: 6,
+        defaultSwitchAuthorized: false,
+      },
+      live: {
+        status: "pending",
+        externalAccessAttempted: false,
+      },
+    },
+    failures: [],
+    limitations: [
+      "Offline rollback rehearsal uses synthetic in-memory config and lifecycle fixtures only; passing it does not prove live browser, child, tab or agent behavior and certifies no agent.",
+      "All agents remain unqualified (0/6); default switching is not authorized and native runtime registration/connection remain blocked in this local-only phase.",
+      "Live Phase 7 rollback evidence is pending: this gate refuses external access even when prerequisites are present and never reports a live pass or fake success.",
+      "Separate macOS principal negative probe and manual VNC takeover/handback remain NOT RUN / UNVERIFIED from earlier phases.",
+    ],
+  };
+
+  try {
+    const { rehearsal, failures } = await rehearseRollback();
+    report.evidence.offline.rehearsal = rehearsal;
+    report.evidence.offline.status = failures.length === 0 ? "passed" : "failed";
+    report.failures.push(...failures);
+    report.checks.offlineRehearsal = failures.length === 0 ? "passed" : "failed";
+    report.checks.offlineOmissionMcp = rehearsal.omittedBackendIsMcp ? "passed" : "failed";
+    report.checks.offlineExplicitRollbackMcp = rehearsal.explicitRollbackIsMcp ? "passed" : "failed";
+    report.checks.offlineNativeRuntimeBlocked = rehearsal.nativeRuntimeBlocked ? "passed" : "failed";
+    report.checks.offlineInFlightDrainOnce =
+      rehearsal.inFlightNativeActivated && rehearsal.inFlightNativeDrainedOnce && rehearsal.ownedTabsClosedOnDrain
+        ? "passed"
+        : "failed";
+    report.checks.offlineNoReplay = rehearsal.noReplayAfterRollback ? "passed" : "failed";
+    report.checks.offlineHumanTabsUntouched = rehearsal.humanTabsUntouched ? "passed" : "failed";
+  } catch {
+    report.checks.offlineRehearsal = "failed";
+    report.failures.push("rollback-rehearsal:unexpected_error");
+  }
+
+  const parsed = parseProbeConfig(env);
+  if (!parsed.config) {
+    report.missing = parsed.missing;
+    report.checks.approval = "blocked";
+    report.checks.livePrerequisites = "blocked";
+  } else {
+    report.checks.approval = "passed";
+    report.checks.livePrerequisites = "passed";
+  }
+
+  // Offline rehearsal can pass, but live rollback qualification is not
+  // available in this local-only phase: the gate never reports passed and no
+  // default switch is authorized.
+  report.status = report.failures.length > 0 ? "failed" : "blocked";
+  return report;
+}
+
+export function formatVmRollbackReport(report: VmRollbackReport): string {
+  const lines = [
+    `Phase 7 native rollback rehearsal gate: status=${report.status} (redacted evidence)`,
+    `pins: playwright-core=${report.evidence.pins.playwrightCore}`,
+  ];
+  if (report.missing.length > 0) {
+    lines.push("missing operator prerequisites:");
+    for (const item of report.missing) lines.push(`- ${item}`);
+  }
+  lines.push(
+    `native runtime: status=${report.evidence.nativeRuntime.status} registrationAttempted=${report.evidence.nativeRuntime.registrationAttempted} connectionAttempted=${report.evidence.nativeRuntime.connectionAttempted} overrideAvailable=${report.evidence.nativeRuntime.overrideAvailable}`,
+  );
+  lines.push(
+    `qualification: qualifiedAgents=${report.evidence.qualification.qualifiedAgents}/${report.evidence.qualification.totalAgents} defaultSwitchAuthorized=${report.evidence.qualification.defaultSwitchAuthorized}`,
+  );
+  const r = report.evidence.offline.rehearsal;
+  lines.push(
+    `offline rehearsal (synthetic only, provesBrowserBehavior=${report.evidence.offline.provesBrowserBehavior}, realCredentialsUsed=${report.evidence.offline.realCredentialsUsed}): status=${report.evidence.offline.status} omittedMcp=${r.omittedBackendIsMcp} explicitRollbackMcp=${r.explicitRollbackIsMcp} nativeBlocked=${r.nativeRuntimeBlocked} inFlightActivated=${r.inFlightNativeActivated} drainedOnce=${r.inFlightNativeDrainedOnce} ownedClosed=${r.ownedTabsClosedOnDrain} noReplay=${r.noReplayAfterRollback} humanTabsUntouched=${r.humanTabsUntouched}`,
+  );
+  lines.push("check status:");
+  for (const [name, status] of Object.entries(report.checks)) lines.push(`- ${name}: ${status}`);
+  lines.push("live rollback evidence pending (not passed):");
+  for (const item of report.pending) lines.push(`- ${item}`);
+  lines.push(
+    "local synthetic fixtures are verified separately with:",
+    `- ${report.evidence.local.runner} (synthetic only; does not prove browser behavior)`,
+  );
+  if (report.missing.length > 0) {
+    lines.push(
+      "No external command, SSH tunnel, browser connection, MCP bridge, token read, or live rollback check was attempted.",
+    );
+  } else {
+    lines.push(
+      "No external command, SSH tunnel, browser connection, MCP bridge, token read, or live rollback check was attempted; live rollback evidence remains pending and default switching stays unauthorized.",
+    );
+  }
+  if (report.failures.length > 0) {
+    lines.push("failures:");
+    for (const failure of report.failures) lines.push(`- ${failure}`);
+  }
+  if (report.limitations.length > 0) {
+    lines.push("limitations:");
+    for (const limitation of report.limitations) lines.push(`- ${limitation}`);
+  }
+  return lines.join("\n");
+}
+
 export function parseVmProbeArgs(argv: string[]): VmProbeArgs {
-  const options: VmProbeArgs = { probe: false, security: false, tools: false, child: false, json: false, help: false };
+  const options: VmProbeArgs = {
+    probe: false,
+    security: false,
+    tools: false,
+    child: false,
+    rollback: false,
+    json: false,
+    help: false,
+  };
   for (const arg of argv) {
     if (arg === "--probe") options.probe = true;
     else if (arg === "--security") options.security = true;
     else if (arg === "--tools") options.tools = true;
     else if (arg === "--child") options.child = true;
+    else if (arg === "--rollback") options.rollback = true;
     else if (arg === "--json") options.json = true;
     else if (arg === "--help" || arg === "-h") options.help = true;
     else throw new Error(`unknown option: ${arg}`);
@@ -1213,16 +1579,18 @@ export function parseVmProbeArgs(argv: string[]): VmProbeArgs {
   if (options.security) selected.push("--security");
   if (options.tools) selected.push("--tools");
   if (options.child) selected.push("--child");
+  if (options.rollback) selected.push("--rollback");
   if (selected.length > 1) throw new Error(`${selected.join(" and ")} are mutually exclusive`);
   return options;
 }
 
-const HELP = `Phase 2 native VM feasibility probe, Phase 3 security gate, Phase 4 tools gate and Phase 5 child lifecycle gate (live, operator-approved only).
+const HELP = `Phase 2 native VM feasibility probe, Phase 3 security gate, Phase 4 tools gate, Phase 5 child lifecycle gate and Phase 7 rollback rehearsal gate (live, operator-approved only).
 
   npm run test:vm -- --probe
   npm run test:vm -- --security
   npm run test:vm -- --tools
   npm run test:vm -- --child
+  npm run test:vm -- --rollback
 
 Required environment (all fail-closed; see docs/native-rollout.md):
   ${VM_PROBE_ENV.approved}=1
@@ -1238,6 +1606,7 @@ Options
   --security  fail-closed Phase 3 live security gate (local-only phase keeps live evidence pending)
   --tools     fail-closed Phase 4 native tools gate (local-only phase keeps live evidence pending)
   --child     fail-closed Phase 5 child lifecycle gate (local-only phase keeps native runtime blocked)
+  --rollback  fail-closed Phase 7 rollback gate (runs synthetic offline rehearsal; live qualification stays blocked)
   --json      print the redacted report as JSON
   --help      show this help
 
@@ -1297,13 +1666,18 @@ async function main(argv: string[]): Promise<number> {
     process.stdout.write(`${HELP}\n`);
     return 0;
   }
-  if (!options.probe && !options.security && !options.tools && !options.child) {
+  if (!options.probe && !options.security && !options.tools && !options.child && !options.rollback) {
     process.stderr.write(`${HELP}\n`);
     return 2;
   }
   if (options.child) {
     const report = await runVmChild(process.env);
     process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatVmChildReport(report)}\n`);
+    return report.status === "passed" ? 0 : report.status === "blocked" ? 2 : 1;
+  }
+  if (options.rollback) {
+    const report = await runVmRollback(process.env);
+    process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatVmRollbackReport(report)}\n`);
     return report.status === "passed" ? 0 : report.status === "blocked" ? 2 : 1;
   }
   if (options.tools) {

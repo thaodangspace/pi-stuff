@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { loadAgentConfig } from "../src/config.ts";
+import { createNativeChildLifecycle } from "../index.ts";
+import {
+  NATIVE_BACKEND_BLOCKED_REASON,
+  loadAgentConfig,
+  resolveBrowserBackend,
+  type LoadedAgent,
+} from "../src/config.ts";
 
 const CHILD_ID = "11111111-2222-4333-8444-555555555555";
 
@@ -299,4 +305,149 @@ test("memory.dir cannot escape the agent directory", async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("isolated fixture definitions select MCP by omission and explicit rollback", async () => {
+  const cases = [
+    { label: "omitted", content: BROWSER_AGENT },
+    { label: "explicit-rollback", content: BROWSER_AGENT.replace("browser:\n", "browser:\n  backend: mcp\n") },
+  ];
+  for (const entry of cases) {
+    const root = await scratch();
+    try {
+      const { agentFile, agentDir } = await writeAgent(root, entry.content);
+      await writeFile(path.join(agentDir, "token.txt"), "synthetic-token-value\n", { mode: 0o600 });
+      const loaded = loadAgentConfig({ env: envFor(agentFile) });
+      assert.ok(loaded?.browser, entry.label);
+      assert.equal(loaded.browser.backend, "mcp", entry.label);
+      assert.equal(resolveBrowserBackend(loaded.browser), "mcp", entry.label);
+      assert.equal(loaded.browser.error, null, entry.label);
+      assert.equal(loaded.browser.token, "synthetic-token-value", entry.label);
+      assert.equal(loaded.browser.closeOnSettle, true, entry.label);
+      assert.equal(
+        loaded.browser.controlDir,
+        "/tmp/ia-runs/20261204T000000Z-abcdef/browser-control",
+        entry.label,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("rollback selects MCP for new sessions while an in-flight synthetic native lifecycle drains once", async () => {
+  const root = await scratch();
+  try {
+    const tabs: { id: string; kind: "owned" | "human"; closed: boolean }[] = [
+      { id: "synthetic-native-owned-tab", kind: "owned", closed: false },
+      { id: "synthetic-human-tab-1", kind: "human", closed: false },
+      { id: "synthetic-human-tab-2", kind: "human", closed: false },
+    ];
+    const nativeOperations: string[] = [];
+    const shutdownReasons: string[] = [];
+    let activations = 0;
+    const lifecycle = createNativeChildLifecycle({
+      activate() {
+        activations += 1;
+        nativeOperations.push("initial-operation");
+        return {
+          status: "active",
+          session: {
+            shutdown(reason: string) {
+              shutdownReasons.push(reason);
+              for (const tab of tabs) {
+                if (tab.kind === "owned" && !tab.closed) tab.closed = true;
+              }
+            },
+          },
+        };
+      },
+    });
+    const syntheticAgent = { agentName: "synthetic-native-inflight" } as unknown as LoadedAgent;
+
+    assert.equal(lifecycle.active, false);
+    const activation = await lifecycle.activate(syntheticAgent);
+    assert.equal(activation.status, "active");
+    assert.equal(lifecycle.active, true);
+    assert.equal(activations, 1);
+
+    const newSessionFixtures = [
+      { label: "omitted", content: BROWSER_AGENT },
+      { label: "explicit-rollback", content: BROWSER_AGENT.replace("browser:\n", "browser:\n  backend: mcp\n") },
+    ];
+    for (const entry of newSessionFixtures) {
+      const { agentFile, agentDir } = await writeAgent(path.join(root, entry.label), entry.content);
+      await writeFile(path.join(agentDir, "token.txt"), "synthetic-token-value\n", { mode: 0o600 });
+      const loaded = loadAgentConfig({ env: envFor(agentFile) });
+      assert.ok(loaded?.browser, entry.label);
+      assert.equal(loaded.browser.backend, "mcp", entry.label);
+      assert.equal(resolveBrowserBackend(loaded.browser), "mcp", entry.label);
+      assert.equal(loaded.browser.error, null, entry.label);
+      assert.equal(loaded.browser.closeOnSettle, true, entry.label);
+    }
+
+    assert.equal(lifecycle.active, true, "starting new MCP sessions leaves the in-flight native session to drain");
+    assert.deepEqual(nativeOperations, ["initial-operation"], "new MCP sessions do not replay native work");
+
+    await lifecycle.shutdown("rollback-drain");
+    assert.deepEqual(shutdownReasons, ["rollback-drain"]);
+    assert.equal(lifecycle.active, false);
+    assert.deepEqual(
+      tabs.map((tab) => [tab.id, tab.closed]),
+      [
+        ["synthetic-native-owned-tab", true],
+        ["synthetic-human-tab-1", false],
+        ["synthetic-human-tab-2", false],
+      ],
+      "drain closes only the owned native tab and leaves human tabs untouched",
+    );
+    assert.deepEqual(nativeOperations, ["initial-operation"], "drain does not replay actions");
+
+    await lifecycle.shutdown("rollback-reload");
+    assert.deepEqual(shutdownReasons, ["rollback-drain"], "shutdown drains once and is idempotent");
+    const afterClose = await lifecycle.activate(syntheticAgent);
+    assert.equal(afterClose.status, "blocked");
+    assert.equal(afterClose.status === "blocked" ? afterClose.error : null, NATIVE_BACKEND_BLOCKED_REASON);
+    assert.equal(activations, 1);
+    assert.deepEqual(nativeOperations, ["initial-operation"], "post-rollback activation never replays");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("rollback gate keeps live qualification blocked while exercising offline rehearsal", async () => {
+  const { parseVmProbeArgs, runVmRollback, VM_ROLLBACK_PENDING } = await import("../bench/vm.ts");
+  const options = parseVmProbeArgs(["--rollback"]);
+  assert.equal(options.rollback, true);
+  assert.throws(() => parseVmProbeArgs(["--rollback", "--child"]), /mutually exclusive/);
+
+  const blockedByMissing = await runVmRollback({});
+  assert.equal(blockedByMissing.status, "blocked");
+  assert.equal(blockedByMissing.checks.approval, "blocked");
+  assert.equal(blockedByMissing.checks.livePrerequisites, "blocked");
+  assert.equal(blockedByMissing.checks.offlineRehearsal, "passed");
+  assert.equal(blockedByMissing.evidence.offline.syntheticOnly, true);
+  assert.equal(blockedByMissing.evidence.offline.provesBrowserBehavior, false);
+  assert.equal(blockedByMissing.evidence.offline.realCredentialsUsed, false);
+  assert.equal(blockedByMissing.evidence.live.externalAccessAttempted, false);
+  assert.equal(blockedByMissing.evidence.qualification.defaultSwitchAuthorized, false);
+  assert.ok(blockedByMissing.missing.length > 0);
+  assert.deepEqual(blockedByMissing.pending, [...VM_ROLLBACK_PENDING]);
+
+  const complete = await runVmRollback({
+    PI_VM_PROBE_APPROVED: "1",
+    PI_VM_PROBE_TARGET: "user@approved-host",
+    PI_VM_PROBE_DEBUG_PORT: "9222",
+    PI_VM_PROBE_MACHINE: "browser",
+    PI_VM_PROBE_LOCAL_PRINCIPAL_ARGV: JSON.stringify(["probe", "local"]),
+    PI_VM_PROBE_NON_VM_HOST_ARGV: JSON.stringify(["probe", "remote"]),
+    PI_VM_PROBE_OPERATOR_CONFIRM: "restart-login-retention,vnc",
+  });
+  assert.equal(complete.status, "blocked");
+  assert.equal(complete.checks.approval, "passed");
+  assert.equal(complete.checks.livePrerequisites, "passed");
+  assert.equal(complete.checks.offlineRehearsal, "passed");
+  assert.equal(complete.evidence.live.externalAccessAttempted, false);
+  assert.equal(complete.evidence.nativeRuntime.status, "blocked");
+  assert.equal(complete.evidence.nativeRuntime.overrideAvailable, false);
 });

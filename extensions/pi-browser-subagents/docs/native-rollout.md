@@ -29,9 +29,15 @@ per-agent descriptors (`bench/browser.ts`, `test/browser-bench.test.ts`,
 `bench/fixtures/agents/`); every agent remains **unqualified pending actual
 live evidence**, live drivers are unavailable, and `--paired --trials 10`
 explicitly refuses live qualification with exit 2 (see the Phase 6 section at
-the end). No external
-launcher/security setting, shared default-profile Chrome, agent, setup,
-registration, connection, deployment or later-phase change was made. No
+the end). Phase 7 adds local rollback preparation only (`test/config.test.ts`,
+`bench/vm.ts`, `README.md`, this doc): isolated temp-fixture config/lifecycle
+tests, the exact current state and future rollback sequence below, and a
+fail-closed `test:vm -- --rollback` gate that exercises synthetic offline
+rehearsal while live qualification stays blocked (exit 2). No default was
+switched: all agents remain unqualified (0/6), native runtime remains blocked,
+and no agent, setup, skill, runtime, launcher/security setting, shared
+default-profile Chrome, registration, connection, deployment or push change was
+made (see the Phase 7 section at the end). No
 tokens, credentials, page bodies, endpoints or profile file contents are
 recorded here.
 
@@ -1370,3 +1376,182 @@ Still required before any agent can be qualified (all pending, not passed):
    recorded may Phase 7 consider switching any default. This local phase makes
    no agent, setup, default, registration or deployment change; `agents/slack`
    remains as found.
+
+## Phase 7: Default switch and rollback preparation (local only; switch NOT authorized)
+
+Status: local rollback preparation only. Allowed files changed:
+`test/config.test.ts`, `bench/vm.ts`, `README.md`, this doc. No agent
+definition, `index.ts`, `src/*`, `setup.sh`, `skills/browser/SKILL.md`,
+installed definition, permission, registration, connection, activation,
+deployment or push was changed. No live browser, VM, SSH, network, account,
+permission, profile, real credential or schedule access was attempted; tests
+and offline rehearsal use isolated temp/in-memory synthetic fixtures only.
+`agents/slack/index.md` remains untouched as found. **Current state: all six
+browser agents are unqualified (0/6) pending actual live paired evidence; no
+default switch is authorized or made; native runtime registration/connection
+remain blocked with no override.** Live Phase 2-5 gates remain **blocked**,
+live Phase 6 qualification remains **blocked**, and the separate macOS
+principal negative probe and manual VNC takeover/handback remain **NOT RUN /
+UNVERIFIED**.
+
+### Exact current state
+
+- `browser.backend` semantics are unchanged from Phase 5: omission resolves to
+  `mcp`; explicit `mcp` is identical to omission; `native` is selectable in
+  config but returns the redacted blocked reason before any token read,
+  registration, native connection or legacy cleanup hook; invalid values are
+  rejected before token reads with no fallback. Native selection never reads a
+  token or requires the MCP bridge/server.
+- Defaults are **not** switched. Repository definitions
+  `agents/{browser-vm,reddit,threads,slack,appstoreconnect,engineering}/index.md`
+  and installed definitions were not edited; the unknown/dangling
+  installed-only `x` remains unknown and omission stays MCP. No `setup.sh`,
+  dependency instruction, skill or deployment changed. Phase 6 reports remain
+  `UNQUALIFIED` for every agent and `0/6` qualified; synthetic descriptor
+  metadata cannot certify an agent.
+- Legacy MCP launch path, token handling, proxy, `closeOnSettle` control-file
+  cleanup and stopped-profile backup/restore/re-login instructions remain
+  intact for rollback and must remain until a separate Phase 8 removal review.
+  No native tools are registered and no native connection is attempted.
+- `test/config.test.ts` adds isolated temp fixture definitions with synthetic
+  `0600` token files (no real credentials) to verify real `loadAgentConfig`
+  selection for omission and explicit `backend: mcp`, and uses the real
+  `createNativeChildLifecycle` helper with a synthetic session handle to verify
+  an in-flight native session drains exactly once on shutdown without action
+  replay while only its owned tab closes and human tabs remain untouched.
+  These are synthetic tests, not browser behavior or certification.
+- `bench/vm.ts --rollback` runs an offline synthetic rehearsal using the real
+  `resolveBrowserBackend` and `createNativeChildLifecycle` helpers with
+  in-memory synthetic config/session fixtures (no files, tokens, browser, VM,
+  SSH or network), then keeps all live rollback checks `pending` and the report
+  `status=blocked` (exit `2`), even when all operator prerequisites are
+  present. Offline rehearsal passing never marks the gate passed and never
+  authorizes a default switch.
+
+### Phase 7 public API, defaults and contract
+
+- `bench/vm.ts`
+  - `parseVmProbeArgs` adds `rollback` (`--rollback`, mutually exclusive with
+    `--probe`/`--security`/`--tools`/`--child`); `main` dispatches it with the
+    same exit mapping (`passed` 0, `blocked` 2, `failed` 1) while runtime status
+    can never be `passed` in this local-only phase.
+  - New exports: `VmRollbackRehearsal`, `VmRollbackChecks`,
+    `VmRollbackReport`, `VM_ROLLBACK_PENDING`, `runVmRollback(env?)`,
+    `formatVmRollbackReport(report)`. `runVmRollback` reuses the existing
+    fail-closed `parseProbeConfig` prerequisites and performs no external
+    command, SSH tunnel, browser connection, MCP bridge, token read or live
+    check. Missing prerequisites are listed and mark `approval` and
+    `livePrerequisites` `blocked`; complete prerequisites mark them `passed`
+    but the report still stays `status=blocked`.
+  - Report defaults: `phase: 7`, `mode: "rollback"`, `redacted: true`,
+    `status: "blocked"` unless the synthetic offline rehearsal itself fails
+    (then `"failed"`; never `"passed"`), `evidence.offline` =
+    `{ syntheticOnly: true, provesBrowserBehavior: false,
+    realCredentialsUsed: false, externalAccessAttempted: false }`,
+    `evidence.nativeRuntime.status = "blocked"`
+    (`registrationAttempted: false`, `connectionAttempted: false`,
+    `overrideAvailable: false`), `evidence.qualification = {
+    qualifiedAgents: 0, totalAgents: 6, defaultSwitchAuthorized: false }`,
+    and `evidence.live = { status: "pending",
+    externalAccessAttempted: false }`. Offline check fields cover omission/
+    explicit rollback selecting MCP, native runtime blocked, in-flight
+    activation, single drain, owned-tab close, no replay and human tabs
+    untouched; live fields stay `pending` (`liveNewSessionsUseMcp`,
+    `liveInFlightNativeDrain`, `liveNativeNoReplay`,
+    `liveHumanTabsUntouched`). The local synthetic runner is named as
+    `node --test test/config.test.ts` and is synthetic-only.
+- `test/config.test.ts` adds three Phase 7 tests: isolated fixture selection
+  for omission and explicit rollback; new MCP sessions while an in-flight
+  synthetic native lifecycle drains once without replay or human-tab closure;
+  and the `--rollback` gate/offline rehearsal keeping live qualification
+  blocked with no fake success (including full-prerequisite blocked behavior).
+
+### Future rollback sequence (operator-owned; NOT run here)
+
+Use this sequence only if a later authorized rollout has switched defaults and
+must be reverted. Never waive a safety gate, replay an uncertain action, or
+silently switch backends.
+
+1. Confirm authorization and evidence: only qualified workflows may have been
+   switched, all safety gates must hold and any performance exception must have
+   explicit review without waiving safety. Today 0/6 are qualified, so no
+   default switch or rollback of a live default is authorized.
+2. Select MCP for new sessions: explicitly set `browser.backend: mcp` (or use
+   omission, which already resolves to `mcp`) in the affected agent
+   definitions/configuration. Keep unknown and installed-only definitions on
+   omission/MCP. Do not edit or force-switch already running native child
+   sessions, and do not add automatic or silent fallback. Update setup/
+   dependency/browser-skill instructions only in the future authorized
+   rollout, not in this local phase.
+3. Drain in-flight native sessions: stop assigning new work to native children;
+   let each finish its current bounded operation or shut down through its
+   lifecycle/`session_shutdown`, calling shutdown once. Close only verified
+   owned native tabs, never use a browser-wide close or terminate shared
+   Chrome, never replay an uncertain or completed action, and if ownership is
+   lost leave the tab untouched and report unconfirmed cleanup. Human and peer
+   tabs must remain untouched.
+4. Verify new child sessions select MCP before any token read, registration or
+   native connection; confirm only the legacy MCP server/proxy/closeOnSettle
+   path and memory/prompt behavior are active for new sessions, with no native
+   hooks or registration. Keep blocked reporting for any agent still unable to
+   run its workflow on MCP.
+5. Preserve the legacy MCP launch path, token handling and stopped-profile
+   backup/restore/re-login instructions until a separate Phase 8 removal
+   decision; this plan deletes nothing.
+6. Record redacted evidence (backend, opaque session/tab IDs, operation,
+   timing, size, truncation, error code, cleanup counts only; no endpoints,
+   secrets, page content or raw protocol data). Run the live rollback gate
+   `npm run test:vm -- --rollback` only when real prerequisites/adapters and
+   authorization exist; today it intentionally exits `2` (`status=blocked`)
+   and the offline rehearsal must not be presented as live qualification.
+
+### Phase 7 verification (local synthetic only; not live qualification)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck && npm test
+# pass (tsc --noEmit); 138 tests, 0 failures
+node --test test/config.test.ts
+# pass: 17 tests, 0 failures (14 prior + 3 Phase 7)
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --child
+# exit 2: status=blocked; Phase 5 gate preserved; missing prerequisites listed;
+# native runtime blocked; live child evidence pending; no external access
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --rollback
+# exit 2: status=blocked; missing prerequisites listed; offline synthetic
+# rehearsal passed (omittedMcp=true explicitRollbackMcp=true nativeBlocked=true
+# inFlightActivated=true drainedOnce=true ownedClosed=true noReplay=true
+# humanTabsUntouched=true); qualification 0/6 defaultSwitchAuthorized=false;
+# live rollback checks pending; no external command/browser/MCP/token read
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --probe
+# exit 2: Phase 2 gate preserved; no external access
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --security
+# exit 2: Phase 3 gate preserved; no external access
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --tools
+# exit 2: Phase 4 gate preserved; no external access
+cd ../.. && git diff --check
+# pass
+```
+
+### Remaining blockers before any future Phase 7 switch/rollback evidence
+
+1. Phase 6 live paired qualification remains blocked: real MCP and native
+   adapters on identical synthetic sites, >=10 independent pairs per workflow,
+   safety parity, >=40% schema/snapshot token reductions (or explicit reviewed
+   performance exception without safety waiver), full-task tokens and latency
+   distributions, prompt/allowlist canaries, and resolution of
+   `evaluate`/`upload`/`hover`/`dialog` gaps. Every agent is still unqualified
+   (0/6); no default may be switched.
+2. Live expected evidence for `--rollback` remains pending: real new-session
+   MCP selection by omission and explicit rollback, in-flight native drain
+   once without replay, unchanged human/peer tabs across drain, and no new
+   native registration/connection after rollback. Local temp-fixture tests and
+   offline rehearsal do not substitute for that evidence.
+3. Phase 2-5 live gates (VM transport/isolation, security/ownership,
+   tools/takeover, child lifecycle) and the separate macOS-principal negative
+   probe plus manual VNC takeover/handback remain blocked or NOT RUN /
+   UNVERIFIED; they must be authorized and completed before live rollback
+   verification.
+4. Do not change agent definitions, setup, skills, permissions, runtime
+   registration, activation, deployment or push in this local-only phase.

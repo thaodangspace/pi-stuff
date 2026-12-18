@@ -215,7 +215,7 @@ needs `mcp__foo__*` in its `tools` list. The default `browser` avoids the common
 The extension always adds `--extension` and the token env. The token is never
 placed in argv, run metadata, the system prompt, or tool results.
 
-## Native backend selection (Phase 5 local only)
+## Native backend selection and rollback (Phases 5 and 7 local only)
 
 `browser.backend` is validated before any token read, MCP registration or
 browser connection. Omission resolves to `mcp`; explicit `mcp` behaves exactly
@@ -244,6 +244,34 @@ parent/memory/MCP exclusivity and child shutdown) remain unpassed; separate
 macOS-principal and manual VNC takeover/handback remain NOT RUN / UNVERIFIED.
 See [`docs/native-rollout.md`](docs/native-rollout.md) for the redacted Phase 5
 record.
+
+### Rollback preparation (Phase 7 local only)
+
+Current state (2026-12-18): all six browser agents remain **unqualified**
+(0/6) pending actual live paired evidence. No default was switched, and no
+agent definition, setup script or browser skill was changed; native runtime
+registration and connection stay blocked with no override. For a future
+rollback, `browser.backend: mcp` (or omission) selects MCP for new child
+sessions while an already in-flight native session drains once on shutdown
+without replaying actions or closing human tabs. Keep the legacy MCP launch
+path and profile recovery instructions until a separate removal review.
+
+`test/config.test.ts` verifies backend selection with isolated temp fixture
+definitions and synthetic `0600` token files (no real credentials), and
+exercises the real `createNativeChildLifecycle` helper to check the single
+drain, no-replay and human-tab-untouched behavior. These are synthetic tests,
+not live evidence or certification. The fail-closed Phase 7 gate is:
+
+```bash
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --rollback
+```
+
+It runs an offline synthetic rehearsal (omission and explicit rollback select
+MCP, native runtime blocked, in-flight native drain once, no replay, human tabs
+untouched) and still exits `2` with `status=blocked`; live rollback evidence is
+pending and no default switch is authorized. See
+[`docs/native-rollout.md`](docs/native-rollout.md) for the exact current state
+and operator rollback sequence.
 
 ## Closing tabs
 
