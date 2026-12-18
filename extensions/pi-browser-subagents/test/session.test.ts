@@ -24,6 +24,11 @@ import type {
 } from "../src/native/policy.ts";
 import { normalizeNativePolicy } from "../src/native/policy.ts";
 import type { CleanupReport, NativePageHandle, OwnedTabInfo } from "../src/native/ownership.ts";
+import type {
+  SnapshotAriaOptions,
+  SnapshotLocator,
+  SnapshotPage,
+} from "../src/native/snapshot.ts";
 
 const ALL_ENFORCEMENT: EnforcementSupport = Object.freeze({
   preRequestNavigation: true,
@@ -1017,4 +1022,168 @@ test("audit records stay opaque and redacted across success, denial and cleanup"
   await expectCode(funkySession.navigate(funkyTab.id, "javascript:alert('SECRET')"), "policy_denied");
   assert.equal(JSON.stringify(funkyRecords).includes("SECRET"), false);
   assert.equal(sessionErrorCode(new Error("SECRET")), "unexpected_error");
+});
+
+class SessionSnapshotLocator implements SnapshotLocator {
+  readonly page: SessionSnapshotPage;
+  readonly rawRef: string;
+
+  constructor(page: SessionSnapshotPage, rawRef: string) {
+    this.page = page;
+    this.rawRef = rawRef;
+  }
+
+  async ariaSnapshotJSON(_options?: SnapshotAriaOptions): Promise<unknown> {
+    return { role: "button", name: "One", ref: this.rawRef };
+  }
+
+  async count(): Promise<number> {
+    if (this.page.closed) return 0;
+    return this.page.rawRefs.has(this.rawRef) ? 1 : 0;
+  }
+
+  async click(options: { timeout?: number; signal?: AbortSignal }): Promise<void> {
+    this.page.clickCalls += 1;
+    this.page.clickedRefs.push(this.rawRef);
+    this.page.lastClickOptions = options;
+  }
+}
+
+class SessionSnapshotPage extends FakePage implements SnapshotPage<SessionSnapshotLocator> {
+  readonly rawRefs = new Set<string>(["e1", "e2"]);
+  clickCalls = 0;
+  readonly clickedRefs: string[] = [];
+  lastClickOptions: { timeout?: number; signal?: AbortSignal } | null = null;
+
+  constructor(identity: string) {
+    super(identity, "about:blank");
+  }
+
+  async ariaSnapshotJSON(_options?: SnapshotAriaOptions): Promise<unknown> {
+    return [
+      {
+        role: "main",
+        children: [
+          { role: "button", name: "One", ref: "e1" },
+          { role: "button", name: "Two", ref: "e2" },
+        ],
+      },
+    ];
+  }
+
+  getByRef(ref: string): SessionSnapshotLocator {
+    return new SessionSnapshotLocator(this, ref);
+  }
+}
+
+class SessionSnapshotDriver extends FakeDriver {
+  readonly snapshotPages: SessionSnapshotPage[] = [];
+
+  override async createFreshPage(): Promise<{ page: NativePageHandle; identity: string }> {
+    const identity = this.nextIdentity();
+    const page = new SessionSnapshotPage(identity);
+    this.identities.set(page, identity);
+    this.pages.push(page);
+    this.snapshotPages.push(page);
+    return { page, identity };
+  }
+
+  getSnapshotSource(page: NativePageHandle): SnapshotPage | null {
+    return page instanceof SessionSnapshotPage ? page : null;
+  }
+}
+
+function snapshotRefFor(text: string, name: string): string {
+  const line = text.split("\n").find((entry) => entry.includes(`button "${name}"`));
+  assert.ok(line, `expected ${name} in snapshot`);
+  const match = /\[ref=(r[0-9]+)\]/.exec(line);
+  assert.ok(match?.[1], `expected ref in line: ${line}`);
+  return match[1];
+}
+
+test("session invalidates snapshots per tab on mutation/navigation and session-wide on switch/close", async () => {
+  const driver = new SessionSnapshotDriver();
+  const engine = makeEngine(driver);
+  const session = await engine.createSession({
+    policy: makePolicy({ capabilities: ["navigate", "snapshot", "click", "tabs", "close"] }),
+  });
+  const page = driver.snapshotPages[0];
+  assert.ok(page);
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+  assert.ok(session.snapshots);
+
+  const first = await session.snapshot({ maxBytes: 16_384 });
+  const firstRef = snapshotRefFor(first.text, "One");
+  const clicked = await session.click({ ref: firstRef });
+  assert.equal(clicked.tabId, tab.id);
+  assert.equal(page.clickCalls, 1);
+  assert.equal(page.clickedRefs[0], "e1");
+  assert.equal(page.lastClickOptions?.timeout, 5000);
+  await expectCode(session.click({ ref: firstRef }), "stale_ref");
+  assert.equal(page.clickCalls, 1);
+
+  const second = await session.snapshot({ maxBytes: 16_384 });
+  const secondRef = snapshotRefFor(second.text, "One");
+  await session.navigate(tab.id, "https://www.fixture.invalid/next");
+  await expectCode(session.click({ ref: secondRef }), "stale_ref");
+
+  const third = await session.snapshot({ maxBytes: 16_384 });
+  const thirdRef = snapshotRefFor(third.text, "One");
+  const opened = await session.openTab();
+  assert.equal(session.activeTabId, opened.id);
+  await expectCode(session.click({ ref: thirdRef }), "stale_ref");
+
+  const fourth = await session.snapshot({ tabId: tab.id, maxBytes: 16_384 });
+  const fourthRef = snapshotRefFor(fourth.text, "One");
+  await session.closeTab(opened.id);
+  await expectCode(session.click({ tabId: tab.id, ref: fourthRef }), "stale_ref");
+  const report = await session.close();
+  assert.equal(report.closed, 1);
+  assert.equal(report.unconfirmed, false);
+  engine.dispose();
+});
+
+test("session pause blocks automation/cleanup and handback revalidates origin before requiring a fresh snapshot", async () => {
+  const driver = new SessionSnapshotDriver();
+  const engine = makeEngine(driver);
+  const session = await engine.createSession({
+    policy: makePolicy({ capabilities: ["navigate", "snapshot", "click"] }),
+  });
+  const page = driver.snapshotPages[0];
+  assert.ok(page);
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+  await session.navigate(tab.id, "https://www.fixture.invalid/start");
+  const first = await session.snapshot({ maxBytes: 16_384 });
+  const firstRef = snapshotRefFor(first.text, "One");
+
+  await session.pause();
+  assert.equal(session.state, "paused");
+  await expectCode(session.click({ ref: firstRef }), "policy_denied");
+  await expectCode(session.close(), "policy_denied");
+  assert.equal(session.state, "paused");
+  assert.equal(page.closeCalls, 0);
+  assert.equal(page.clickCalls, 0);
+
+  page.setUrl("https://denied.invalid/human");
+  await expectCode(session.resume(), "policy_denied");
+  assert.equal(session.state, "paused");
+  assert.equal(page.closeCalls, 0);
+
+  page.setUrl("https://www.fixture.invalid/after-human");
+  await session.resume();
+  assert.equal(session.state, "active");
+  await expectCode(session.click({ ref: firstRef }), "stale_ref");
+  assert.equal(page.clickCalls, 0);
+
+  const fresh = await session.snapshot({ maxBytes: 16_384 });
+  const freshRef = snapshotRefFor(fresh.text, "One");
+  await session.click({ ref: freshRef });
+  assert.equal(page.clickCalls, 1);
+  assert.equal(page.clickedRefs[0], "e1");
+  const report = await session.close();
+  assert.equal(report.closed, 1);
+  assert.equal(page.closeCalls, 1);
+  engine.dispose();
 });

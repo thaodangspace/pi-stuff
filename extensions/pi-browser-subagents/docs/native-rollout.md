@@ -13,10 +13,16 @@ authorized and VNC takeover is not manually attested; the Phase 2 gate is
 unregistered local fail-closed session/policy/ownership engine and the
 `test:vm -- --security` gate; local synthetic security fixtures pass, while all
 live security evidence remains **pending/not passed** and the live gate stays
-blocked (see the Phase 3 section at the end). No external
-launcher/security setting, shared default-profile Chrome, agent, setup or
-later-phase change was made. No tokens, credentials, page bodies, endpoints or
-profile file contents are recorded here.
+blocked (see the Phase 3 section at the end). Phase 4 adds the local snapshot
+library, the unregistered native tool contract/session integration and the
+`test:vm -- --tools` gate; local synthetic tool/snapshot/session fixtures pass,
+while all live tool evidence remains **pending/not passed**, the live gates
+stay blocked, and separate macOS-principal and manual VNC takeover/handback
+remain **NOT RUN / UNVERIFIED** (see the Phase 4 section at the end). No
+external launcher/security setting, shared default-profile Chrome, agent,
+setup, registration, deployment or later-phase change was made. No tokens,
+credentials, page bodies, endpoints or profile file contents are recorded
+here.
 
 ## Pins and measurement contract
 
@@ -751,3 +757,201 @@ cd ../.. && git diff --check
 5. `npm run test:vm -- --security` cannot pass live until those checks exist
    and are authorized; the Phase 3 live gate remains **blocked**. Do not use
    the local in-memory fixture results as browser-behavior or rollout evidence.
+
+## Phase 4: Native snapshots, tools and takeover (local synthetic evidence only; live evidence pending)
+
+Status: Phase 4 local slice 4a (`src/native/snapshot.ts`,
+`test/snapshot.test.ts`, preserved untouched) and 4b
+(`src/native/tools.ts`, `src/native/session.ts`,
+`test/{tools,session}.test.ts`, `bench/vm.ts`) are implemented locally. No
+agent definition, `index.ts`, `setup.sh`, `config.ts`, `browser-mcp.ts`,
+`connection.ts`, `ownership.ts`, `policy.ts`, snapshot module, setup/install,
+registration, deployment or push was changed. `--tools` was added to
+`bench/vm.ts` preserving the existing fail-closed `--probe`/`--security` live
+gates. No VM, SSH tunnel, Chrome, profile, token, account, permission, network
+or browser access was attempted in this phase. **Local tests use synthetic
+in-memory pages, locators, fixture counters and synthetic images; they are not
+browser-behavior evidence.** Live Phase 4 evidence is **pending** (never
+passed). Separate macOS-principal negative probe and manual VNC
+takeover/handback remain **NOT RUN / UNVERIFIED** from earlier phases.
+
+### Phase 4a snapshot module (unchanged, verified untracked work)
+
+`src/native/snapshot.ts` exposes one `SnapshotManager` per session:
+
+- `new SnapshotManager({ sessionId, policy, ttlMs?, timeoutMs?, now? })`:
+  defaults `SNAPSHOT_DEFAULTS.maxBytes = 4096` (effective capture budget is
+  min(4096, policy.maxOutputBytes) unless requested), `ttlMs = 300000`,
+  `timeoutMs = 5000`; `SNAPSHOT_LIMITS` min bytes `128`, max TTL `3600000`,
+  max timeout `120000`, max nodes `10000`, max depth `128`.
+- `capture({ tabId, generation, source, rootRef?, interactive?, maxBytes?,
+  timeoutMs?, signal? })` returns `{ snapshotId, tabId, generation, text, bytes,
+  truncated, nextCursor }`. Visible refs are `r<n>`, allocated monotonically and
+  never reused within a session; cursors are `cur_<uuid>` bound to
+  session/tab/generation and served from the frozen snapshot.
+- `continue({ tabId, generation, cursor, signal? })` returns the same result
+  shape from frozen chunks without page access.
+- `resolveRef({ tabId, generation, ref, source, signal? })` verifies
+  session/tab/generation/source and public `getByRef(ref).count() === 1`, then
+  returns `{ ref, locator, snapshotId, tabId, generation, role, name }`; it never
+  guesses a replacement or queries a mismatched/closed source.
+- `invalidate(reason, tabId?)` supports `navigation`, `replacement`, `mutation`,
+  `expiry` per tab when an ID is supplied; `tab_switch`, `disconnect`,
+  `handback`, `closed` always invalidate session-wide. `close()` is
+  `invalidate("closed")`. Replaced snapshots remove old refs and cursors so
+  they return `stale_ref`.
+
+### Phase 4b session integration and public defaults
+
+`src/native/session.ts` now owns exactly one `SnapshotManager` per session
+(`session.snapshots`, constructed with the session ID and normalized policy).
+`SessionDriver` gains optional `getSnapshotSource(page: NativePageHandle):
+SnapshotPage | null`, returning a stable public Playwright `Page`-shaped
+source; a real page handle with `ariaSnapshotJSON`/`getByRef` also works. No
+private Playwright API, shared-context hook, evaluation or file transfer is
+added. New exported defaults/fields:
+
+- `NATIVE_ACTION_DEFAULTS`: `actionTimeoutMs = 5000`, `waitTimeoutMs = 5000`,
+  `maxTimeoutMs = 60000`, `maxScrollDelta = 2000`, `maxTextChars = 8192`,
+  `maxSelectOptions = 50`, `maxSelectOptionLength = 256`, `maxRefLength = 64`,
+  `maxKeyLength = 32`.
+- `NATIVE_WAIT_STATES`: `attached`, `detached`, `visible`, `hidden`.
+- `NativeSession` additions: `snapshots`; `snapshot({ tabId?, rootRef?,
+  interactive?, maxBytes?, timeoutMs?, signal? })`;
+  `continueSnapshot({ tabId?, cursor, signal? })`; `click({ tabId?, ref,
+  timeoutMs?, signal? })`; `type({ tabId?, ref, text, timeoutMs?, signal? })`;
+  `select({ tabId?, ref, values, timeoutMs?, signal? })`;
+  `press({ tabId?, ref?, key, timeoutMs?, signal? })`; `scroll({ tabId?,
+  deltaX?, deltaY?, timeoutMs?, signal? })`; `wait({ tabId?, ref, state?,
+  timeoutMs?, signal? })`; `selectTab(tabId, { signal? })`;
+  `screenshot({ tabId?, ref?, timeoutMs?, fullPage?, signal? })`. Action
+  outcomes expose `{ tabId, generation }`; screenshot returns `{ tabId,
+  generation, mimeType: "image/png", bytes, base64, ref? }`.
+- Snapshot invalidation integration: `navigate`/`back`/`forward` invalidate
+  `navigation` for that tab once dispatch starts; every successful ref-resolved
+  `click`/`type`/`select`/`press`/`scroll` invalidates `mutation` for that tab
+  before the public locator action is dispatched; `openTab`/`selectTab` and
+  active-tab changes invalidate `tab_switch` session-wide; `closeTab` and
+  session `close` invalidate `closed` session-wide; driver faults invalidate
+  `disconnect` session-wide; explicit handback (`resume` from paused)
+  invalidates `handback` session-wide and marks every open tab as requiring a
+  fresh snapshot before page actions (cleared per tab only by a successful
+  snapshot capture). Generation bumps remain navigation/history-only.
+- Takeover pause/handback: while paused, automation (`navigate`, `back`,
+  `forward`, ref actions, `wait`, `screenshot`, tab open/select, popup
+  admission) and cleanup (`closeTab` and session `close`) fail closed with
+  `policy_denied`/admission denial and touch no page. `resume()` is the
+  explicit handback: it revalidates every open owned tab's identity/state via
+  ownership verification, top-level page URL against policy origins/schemes
+  (independent of the navigate capability), and public child-frame URLs (when
+  the source exposes `frames()`), failing without changing state on mismatch;
+  on success it invalidates handback snapshots and requires fresh snapshots
+  before actions. `navigate`/`back`/`forward` remain usable after handback so
+  navigate-only sessions keep working; ref/page actions return `stale_ref`
+  until a fresh `browser_snapshot`.
+- Public locator/action contract: `click` -> public `locator.click`, `type` ->
+  public `locator.fill` (never presses Enter), `select` -> public
+  `locator.selectOption` (values validated, never submits), `press` -> validated
+  key allowlist on `locator.press` or public page `keyboard.press` (never
+  arbitrary text/scripts), `scroll` -> bounded integer deltas on public page
+  `mouse.wheel`, `wait` -> public `locator.waitFor` with declared state and
+  bounded timeout, `screenshot` -> explicit public page/locator `screenshot({
+  type: "png", timeout, signal })` with no path, raw bytes bounded by
+  `policy.maxOutputBytes` (over-budget returns `policy_denied`, not an image).
+  No implicit submit, evaluation, upload/download/file transfer, dialog or
+  hover tools exist. Raw driver/page errors are mapped to generic typed codes
+  without secrets, URLs or page content.
+
+### Phase 4b tools module (unregistered)
+
+`src/native/tools.ts` exports `NATIVE_TOOL_NAMES`,
+`createNativeToolDefinitions(session)`, `registerNativeTools(pi, session)` and
+the typed result types. Registration is **not** wired into `index.ts`; no
+native registration occurs before later gates. Exact tool names:
+`browser_open`, `browser_back`, `browser_snapshot`, `browser_click`,
+`browser_type`, `browser_select`, `browser_press`, `browser_scroll`,
+`browser_wait`, `browser_tabs`, `browser_close`, `browser_screenshot`.
+Inputs are validated by TypeBox schemas (plus runtime checks); results contain
+`{ status: "ok", operation, tabId, ...compact }` or `{ status: "error", tabId,
+error: { code, message, recovery } }` with `isError: true` and generic recovery
+guidance. `browser_snapshot` returns `snapshotId`, compact tree text, `bytes`,
+`truncated` and `nextCursor` in content/details and supports opaque `cursor`
+continuation; `browser_tabs` supports only `list`/`open`/`select`;
+`browser_close` closes one owned tab by opaque ID; `browser_screenshot` returns
+a text block plus a PNG `image` content block on success and never logs image
+data; `browser_type`/`browser_select` never echo typed values/options in
+results.
+
+### `bench/vm.ts --tools` fail-closed gate
+
+`parseVmProbeArgs` adds `tools` (mutually exclusive with `--probe`/`--security`);
+new `VmToolsChecks`, `VmToolsReport`, `VM_TOOLS_PENDING`, `runVmTools` and
+`formatVmToolsReport` mirror the Phase 3 security gate. `--tools` reuses the
+same fail-closed `parseProbeConfig` prerequisites, performs **no external
+command**, lists missing `PI_VM_PROBE_*` inputs when absent, and even with
+prerequisites present keeps all live checks `pending` with status `blocked`
+(exit 2), naming the local synthetic runner
+`node --test test/snapshot.test.ts test/tools.test.ts test/session.test.ts` as
+synthetic-only and not browser evidence.
+
+### Local synthetic verification (passed; not live evidence)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck
+# pass (tsc --noEmit)
+npm test
+# pass: 104 tests, 0 failures
+node --test test/snapshot.test.ts test/tools.test.ts test/session.test.ts
+# pass: 30 tests, 0 failures (10 snapshot + 6 tools + 14 session)
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --tools
+# exit 2: status=blocked; lists missing PI_VM_PROBE_* prerequisites; live
+# tools checks pending; local fixtures synthetic-only; "No external command,
+# SSH tunnel, browser connection, or live tools check was attempted."
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --security
+# exit 2: status=blocked; Phase 3 gate preserved, no external access attempted
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --probe
+# exit 2: status=blocked; Phase 2 probe gate preserved, no external access attempted
+cd ../.. && git diff --check
+# pass
+```
+
+New synthetic coverage in `test/tools.test.ts` (existing memory tool tests
+preserved) and `test/session.test.ts` (existing Phase 3 tests preserved):
+
+- exact 12-tool registry and absence of evaluate/upload/run-code/dialog/hover;
+  bounded UTF-8 snapshot text/refs; duplicate controls resolve distinct public
+  locator refs (`e1`/`e2`); frame button ref resolves through public locator
+  (`f1e5`); click/fill/selectOption/press/wait/screenshot use public methods
+  with bounded defaults/signals, no implicit Enter/submit, no screenshot path,
+  bounded PNG output, and typed errors/recovery without raw `SECRET_*` leakage.
+- Input validation and fail-closed policy: bad refs/tabs/keys/scroll/select
+  values/snapshot budgets/continuation combos, denied capabilities without page
+  access, over-budget and throwing screenshots without image content, timeout
+  mapping for waits.
+- Invalidation: per-tab `mutation` and `navigation` keep other tabs' snapshots
+  usable; cursor becomes `stale_ref`; `tab_switch`, `closed` (tab close and
+  session close), and `disconnect` invalidate session-wide; disconnect leaves
+  pages untouched with unconfirmed cleanup; handback invalidates and requires a
+  fresh snapshot.
+- Takeover: paused session blocks open/click/type/wait/screenshot/tabs/close and
+  session cleanup with zero page closes; handback rejects disallowed top-level
+  origin, disallowed child frame and lost identity while staying paused, then
+  succeeds and requires a fresh snapshot before ref/page actions.
+
+### Explicitly pending live Phase 4 evidence (not passed)
+
+1. Live snapshot invalidation across real navigation, mutation, tab switch,
+   disconnect, handback and close, including frozen continuation cursors.
+2. Live public-locator actions on duplicate controls, frames, dynamic pages,
+   bounded waits and bounded PNG screenshots with a real approved driver.
+3. Live takeover pause blocking automation/cleanup, VNC handback
+   revalidation/fresh snapshot and blocked follow-ups; manual VNC remains
+   **NOT RUN / UNVERIFIED**.
+4. Separate-local-principal negative proof remains **NOT RUN / UNVERIFIED**.
+5. `npm run test:vm -- --tools` cannot pass live until those checks exist and
+   are authorized; the Phase 4 live gate remains **blocked**. Do not treat the
+   local in-memory synthetic results as browser-behavior or rollout evidence,
+   and do not activate/register tools or change agents before later gates.

@@ -7,6 +7,7 @@
  * owned pages. Synthetic fixture tests exercise this contract; they do not
  * prove real browser behavior or bypass live prerequisites.
  */
+import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -19,6 +20,7 @@ import {
 import {
   boundOutput,
   checkCapability,
+  evaluateFrame,
   evaluateNavigation,
   evaluateRequest,
   missingEnforcement,
@@ -32,6 +34,12 @@ import {
   type PolicyParseResult,
   type RequestKind,
 } from "./policy.ts";
+import {
+  SnapshotManager,
+  type SnapshotLocator,
+  type SnapshotPage,
+  type SnapshotResult,
+} from "./snapshot.ts";
 
 export type SessionState = "connecting" | "active" | "paused" | "disconnected" | "closed";
 
@@ -88,12 +96,35 @@ export interface SessionDriver {
   goForward(page: NativePageHandle, options: { signal: AbortSignal }): Promise<DriverOperationResult>;
   peekHistory(page: NativePageHandle, direction: "back" | "forward"): Promise<string | null>;
   onFault(listener: (fault: DriverFaultKind) => void): () => void;
+  /** Stable public Playwright Page-shaped source for snapshot and locator tools. */
+  getSnapshotSource?(page: NativePageHandle): SnapshotPage | null;
 }
 
 export const NATIVE_SESSION_DEFAULTS = Object.freeze({
   operationTimeoutMs: 15_000,
   cleanupTimeoutMs: 5_000,
 });
+
+export const NATIVE_ACTION_DEFAULTS = Object.freeze({
+  actionTimeoutMs: 5_000,
+  waitTimeoutMs: 5_000,
+  maxTimeoutMs: 60_000,
+  maxScrollDelta: 2_000,
+  maxTextChars: 8_192,
+  maxSelectOptions: 50,
+  maxSelectOptionLength: 256,
+  maxRefLength: 64,
+  maxKeyLength: 32,
+});
+
+export const NATIVE_WAIT_STATES = Object.freeze([
+  "attached",
+  "detached",
+  "visible",
+  "hidden",
+] as const);
+
+export type NativeWaitState = (typeof NATIVE_WAIT_STATES)[number];
 
 export interface NativeAuditCleanup {
   readonly closed: number;
@@ -139,18 +170,98 @@ export interface TabOutcome {
   generation: number;
 }
 
+export interface SnapshotRequest {
+  tabId?: string;
+  rootRef?: string;
+  interactive?: boolean;
+  maxBytes?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface SnapshotContinueRequest {
+  tabId?: string;
+  cursor: string;
+  signal?: AbortSignal;
+}
+
+export interface RefRequest {
+  tabId?: string;
+  ref: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface TypeRequest extends RefRequest {
+  text: string;
+}
+
+export interface SelectRequest extends RefRequest {
+  values: readonly string[];
+}
+
+export interface PressRequest {
+  tabId?: string;
+  ref?: string;
+  key: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ScrollRequest {
+  tabId?: string;
+  deltaX?: number;
+  deltaY?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface WaitRequest extends RefRequest {
+  state?: NativeWaitState;
+}
+
+export interface ScreenshotRequest {
+  tabId?: string;
+  ref?: string;
+  timeoutMs?: number;
+  fullPage?: boolean;
+  signal?: AbortSignal;
+}
+
+export type ActionOutcome = TabOutcome;
+
+export interface ScreenshotOutcome {
+  tabId: string;
+  generation: number;
+  mimeType: "image/png";
+  bytes: number;
+  base64: string;
+  ref?: string;
+}
+
 export interface NativeSession {
   readonly id: string;
   readonly backend: "native";
   readonly state: SessionState;
   readonly activeTabId: string | null;
   readonly policy: NormalizedNativePolicy;
+  readonly snapshots: SnapshotManager;
   ownedTabs(): OwnedTabInfo[];
   navigate(tabId: string, url: string, options?: SessionOperationOptions): Promise<TabOutcome>;
   back(tabId: string, options?: SessionOperationOptions): Promise<TabOutcome>;
   forward(tabId: string, options?: SessionOperationOptions): Promise<TabOutcome>;
   openTab(options?: SessionOperationOptions): Promise<OwnedTabInfo>;
   closeTab(tabId: string, options?: SessionOperationOptions): Promise<CloseTabOutcome>;
+  selectTab(tabId: string, options?: SessionOperationOptions): Promise<ActionOutcome>;
+  snapshot(request?: SnapshotRequest): Promise<SnapshotResult>;
+  continueSnapshot(request: SnapshotContinueRequest): Promise<SnapshotResult>;
+  click(request: RefRequest): Promise<ActionOutcome>;
+  type(request: TypeRequest): Promise<ActionOutcome>;
+  select(request: SelectRequest): Promise<ActionOutcome>;
+  press(request: PressRequest): Promise<ActionOutcome>;
+  scroll(request: ScrollRequest): Promise<ActionOutcome>;
+  wait(request: WaitRequest): Promise<ActionOutcome>;
+  screenshot(request?: ScreenshotRequest): Promise<ScreenshotOutcome>;
   pause(options?: SessionOperationOptions): Promise<void>;
   resume(options?: SessionOperationOptions): Promise<void>;
   close(options?: SessionOperationOptions): Promise<CleanupReport>;
@@ -203,6 +314,122 @@ function normalizeError(error: unknown): NativeSessionError {
   return new NativeSessionError("unexpected_error", "Native session operation failed");
 }
 
+function invalidConfiguration(message: string): NativeSessionError {
+  return new NativeSessionError("invalid_configuration", message);
+}
+
+const KEY_TOKEN = "(?:[A-Za-z0-9]|Backspace|Tab|Delete|Escape|Enter|Arrow(?:Up|Down|Left|Right)|Home|End|Page(?:Up|Down)|Insert|Space|F(?:[1-9]|1[0-2]))";
+const KEY_PATTERN = new RegExp(`^(?:(?:Control|Alt|Shift|Meta)\\+)*${KEY_TOKEN}$`);
+const WAIT_STATE_SET = new Set<string>(NATIVE_WAIT_STATES);
+
+function validateOptionalTabId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !OPAQUE_ID_PATTERN.test(value)) {
+    throw invalidConfiguration("Invalid tab identifier");
+  }
+  return value;
+}
+
+function validateRequiredTabId(value: unknown): string {
+  const tabId = validateOptionalTabId(value);
+  if (tabId === undefined) throw invalidConfiguration("Invalid tab identifier");
+  return tabId;
+}
+
+function validateRefValue(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > NATIVE_ACTION_DEFAULTS.maxRefLength
+  ) {
+    throw invalidConfiguration("Invalid snapshot reference");
+  }
+  return value;
+}
+
+function validateActionTimeout(value: unknown, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > NATIVE_ACTION_DEFAULTS.maxTimeoutMs
+  ) {
+    throw invalidConfiguration("Invalid operation timeout");
+  }
+  return value;
+}
+
+function validateTextValue(value: unknown): string {
+  if (typeof value !== "string" || value.length > NATIVE_ACTION_DEFAULTS.maxTextChars) {
+    throw invalidConfiguration("Invalid text input");
+  }
+  return value;
+}
+
+function validateSelectValues(value: unknown): string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > NATIVE_ACTION_DEFAULTS.maxSelectOptions
+  ) {
+    throw invalidConfiguration("Invalid select options");
+  }
+  const values: string[] = [];
+  for (const item of value) {
+    if (
+      typeof item !== "string" ||
+      item.length === 0 ||
+      item.length > NATIVE_ACTION_DEFAULTS.maxSelectOptionLength ||
+      /[\u0000-\u001f\u007f]/.test(item)
+    ) {
+      throw invalidConfiguration("Invalid select options");
+    }
+    values.push(item);
+  }
+  return values;
+}
+
+function validateKeyValue(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > NATIVE_ACTION_DEFAULTS.maxKeyLength ||
+    !KEY_PATTERN.test(value)
+  ) {
+    throw invalidConfiguration("Invalid key");
+  }
+  return value;
+}
+
+function validateScrollDelta(value: unknown): number {
+  if (value === undefined) return 0;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    Math.abs(value) > NATIVE_ACTION_DEFAULTS.maxScrollDelta
+  ) {
+    throw invalidConfiguration("Invalid scroll delta");
+  }
+  return value;
+}
+
+function validateWaitState(value: unknown): NativeWaitState {
+  if (value === undefined) return "visible";
+  if (typeof value !== "string" || !WAIT_STATE_SET.has(value)) {
+    throw invalidConfiguration("Invalid wait condition");
+  }
+  return value as NativeWaitState;
+}
+
+function isSnapshotSource(value: unknown): value is SnapshotPage {
+  return (
+    isRecord(value) &&
+    typeof value.ariaSnapshotJSON === "function" &&
+    typeof value.getByRef === "function"
+  );
+}
+
 interface EngineContext {
   driver: SessionDriver;
   ownership: OwnershipRegistry;
@@ -237,6 +464,8 @@ class NativeSessionImpl implements NativeSession {
   readonly backend = "native" as const;
   readonly #context: EngineContext;
   readonly #policy: NormalizedNativePolicy;
+  readonly #snapshots: SnapshotManager;
+  readonly #freshSnapshotTabs = new Set<string>();
   #tail = Promise.resolve();
   readonly #instruments = new Map<string, Array<() => void>>();
   #state: SessionState = "connecting";
@@ -248,6 +477,11 @@ class NativeSessionImpl implements NativeSession {
   constructor(context: EngineContext, policy: NormalizedNativePolicy) {
     this.#context = context;
     this.#policy = policy;
+    this.#snapshots = new SnapshotManager({ sessionId: this.id, policy });
+  }
+
+  get snapshots(): SnapshotManager {
+    return this.#snapshots;
   }
 
   get state(): SessionState {
@@ -401,6 +635,112 @@ class NativeSessionImpl implements NativeSession {
     const decision = checkCapability(this.#policy, capability);
     if (!decision.allowed) {
       throw new NativeSessionError("policy_denied", decision.message);
+    }
+  }
+
+  #optionalSnapshotSource(page: NativePageHandle): SnapshotPage | null {
+    try {
+      const driver = this.#context.driver;
+      const source =
+        typeof driver.getSnapshotSource === "function"
+          ? driver.getSnapshotSource(page)
+          : page;
+      return isSnapshotSource(source) ? source : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #getSnapshotSource(page: NativePageHandle): SnapshotPage {
+    const source = this.#optionalSnapshotSource(page);
+    if (!source) {
+      throw new NativeSessionError("unsupported_enforcement", "Snapshot page source is unavailable");
+    }
+    return source;
+  }
+
+  #resolveTarget(tabId?: string): {
+    tabId: string;
+    info: OwnedTabInfo;
+    page: NativePageHandle;
+    source: SnapshotPage;
+  } {
+    const targetId = tabId ?? this.activeTabId;
+    if (!targetId) {
+      throw new NativeSessionError("ownership_lost", "No active owned tab");
+    }
+    const verified = this.#context.ownership.verifyForOperation(targetId, this.id);
+    if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
+    const source = this.#getSnapshotSource(verified.tab.page);
+    return { tabId: targetId, info: verified.tab.info, page: verified.tab.page, source };
+  }
+
+  #evaluateTopLevelOrigin(url: unknown): PolicyDecision {
+    if (this.#policy.capabilities.includes("navigate")) {
+      return evaluateNavigation(this.#policy, url);
+    }
+    const probePolicy: NormalizedNativePolicy = {
+      ...this.#policy,
+      capabilities: Object.freeze(["navigate"] as const),
+    };
+    return evaluateNavigation(probePolicy, url);
+  }
+
+  #assertFreshSnapshot(tabId: string): void {
+    if (this.#freshSnapshotTabs.has(tabId)) {
+      throw new NativeSessionError("stale_ref", "Fresh snapshot required after handback");
+    }
+  }
+
+  #validateFramesAfterHandback(source: SnapshotPage): void {
+    const maybe = source as unknown as { frames?: () => unknown };
+    if (typeof maybe.frames !== "function") return;
+    let frames: unknown;
+    try {
+      frames = maybe.frames();
+    } catch {
+      throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+    }
+    if (!Array.isArray(frames)) {
+      throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+    }
+    for (const frame of frames) {
+      if (!isRecord(frame)) {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      const detached =
+        typeof frame.isDetached === "function"
+          ? (() => {
+              try {
+                return frame.isDetached() === true;
+              } catch {
+                return true;
+              }
+            })()
+          : false;
+      if (detached) continue;
+      if (typeof frame.parentFrame === "function") {
+        let parent: unknown;
+        try {
+          parent = frame.parentFrame();
+        } catch {
+          throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+        }
+        if (parent === null) continue;
+      }
+      if (typeof frame.url !== "function") {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      let frameUrl: unknown;
+      try {
+        frameUrl = frame.url();
+      } catch {
+        throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+      }
+      const decision = evaluateFrame(this.#policy, frameUrl);
+      if (!decision.allowed) {
+        throw new NativeSessionError("policy_denied", "Frame origin is not permitted by policy after handback");
+      }
     }
   }
 
@@ -585,15 +925,22 @@ class NativeSessionImpl implements NativeSession {
       dispatched = true;
       return await Promise.race([Promise.resolve().then(() => call(controller.signal)), abortPromise]);
     } catch (error) {
-      if (error instanceof NativeSessionError) throw error;
+      if (error instanceof NativeSessionError) {
+        if (timedOut && !sideEffect && error.code === "cancelled") {
+          throw new NativeSessionError("timeout", "Operation timed out");
+        }
+        throw error;
+      }
+      const errorName = error instanceof Error ? error.name : "";
+      const actionTimedOut = errorName === "TimeoutError";
       const abortedByUs = error === abortReason || controller.signal.aborted || this.#fault !== null;
-      if (abortedByUs) {
+      if (abortedByUs || actionTimedOut) {
         if (sideEffect && dispatched && tabId) {
           this.#context.ownership.markUncertain(tabId, this.id);
           throw new NativeSessionError("outcome_unknown", "Operation outcome is uncertain");
         }
-        if (timedOut) throw new NativeSessionError("timeout", "Operation timed out");
-        if (signal?.aborted) throw new NativeSessionError("cancelled", "Operation cancelled");
+        if (timedOut || actionTimedOut) throw new NativeSessionError("timeout", "Operation timed out");
+        if (signal?.aborted) throw new NativeSessionError("cancelled", "Operation was cancelled");
         throw new NativeSessionError("connection_unavailable", "Native connection is unavailable");
       }
       throw new NativeSessionError("unexpected_error", "Native operation failed");
@@ -652,6 +999,7 @@ class NativeSessionImpl implements NativeSession {
       const decision = evaluateNavigation(this.#policy, url);
       if (!decision.allowed) throw new NativeSessionError("policy_denied", decision.message);
       const page = verified.tab.page;
+      this.#snapshots.invalidate("navigation", tabId);
       await this.#callDriver(true, tabId, signal, (opSignal) =>
         this.#context.driver.navigate(page, decision.normalizedUrl, { signal: opSignal }),
       );
@@ -680,6 +1028,7 @@ class NativeSessionImpl implements NativeSession {
       }
       const decision = evaluateNavigation(this.#policy, rawDestination);
       if (!decision.allowed) throw new NativeSessionError("policy_denied", decision.message);
+      this.#snapshots.invalidate("navigation", tabId);
       await this.#callDriver(true, tabId, signal, (opSignal) =>
         direction === "back"
           ? this.#context.driver.goBack(page, { signal: opSignal })
@@ -705,8 +1054,10 @@ class NativeSessionImpl implements NativeSession {
       this.#assertActive();
       this.#requireCapability("tabs");
       if (signal?.aborted) throw new NativeSessionError("cancelled", "Operation cancelled before start");
+      const previous = this.activeTabId;
       const tab = await this.#createAndRegisterFreshTab();
       this.#activeTabId = tab.id;
+      if (previous !== tab.id) this.#snapshots.invalidate("tab_switch");
       return { value: tab };
     });
   }
@@ -717,9 +1068,461 @@ class NativeSessionImpl implements NativeSession {
       this.#assertActive();
       this.#requireCapability("close");
       const closed = await this.#context.ownership.closeVerifiedTab(tabId, this.id);
-      if (!closed.ok) throw new NativeSessionError(closed.code, closed.message);
+      if (!closed.ok) {
+        if (closed.code === "outcome_unknown") {
+          this.#snapshots.invalidate("closed", tabId);
+          this.#freshSnapshotTabs.delete(tabId);
+        }
+        throw new NativeSessionError(closed.code, closed.message);
+      }
       this.#disposeInstruments(closed.tab.tab.id);
+      this.#snapshots.invalidate("closed", closed.tab.tab.id);
+      this.#freshSnapshotTabs.delete(closed.tab.tab.id);
+      if (this.#activeTabId === closed.tab.tab.id) this.#activeTabId = null;
       return { value: closed.tab };
+    });
+  }
+
+  selectTab(tabId: string, options?: SessionOperationOptions): Promise<ActionOutcome> {
+    const signal = this.#operationSignal(options);
+    return this.#serialize("select_tab", tabId, signal, async () => {
+      this.#assertActive();
+      this.#requireCapability("tabs");
+      const id = validateRequiredTabId(tabId);
+      const verified = this.#context.ownership.verifyForOperation(id, this.id);
+      if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
+      const previous = this.activeTabId;
+      this.#activeTabId = id;
+      if (previous !== id) this.#snapshots.invalidate("tab_switch");
+      return { value: { tabId: id, generation: verified.tab.info.generation } };
+    });
+  }
+
+  snapshot(request?: SnapshotRequest): Promise<SnapshotResult> {
+    const input: unknown = request === undefined ? {} : request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("snapshot", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid snapshot request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("snapshot");
+      const tabId = validateOptionalTabId(input.tabId);
+      if (
+        input.rootRef !== undefined &&
+        (typeof input.rootRef !== "string" ||
+          input.rootRef.length === 0 ||
+          input.rootRef.length > NATIVE_ACTION_DEFAULTS.maxRefLength)
+      ) {
+        throw invalidConfiguration("Invalid snapshot root reference");
+      }
+      if (input.interactive !== undefined && typeof input.interactive !== "boolean") {
+        throw invalidConfiguration("Invalid interactive filter");
+      }
+      const target = this.#resolveTarget(tabId);
+      const result = await this.#dispatchCall(false, target.tabId, signal, (opSignal) =>
+        this.#snapshots.capture({
+          tabId: target.tabId,
+          generation: target.info.generation,
+          source: target.source,
+          ...(input.rootRef !== undefined ? { rootRef: input.rootRef as string } : {}),
+          ...(input.interactive !== undefined ? { interactive: input.interactive as boolean } : {}),
+          ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes as number } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs as number } : {}),
+          signal: opSignal,
+        }),
+      );
+      this.#freshSnapshotTabs.delete(target.tabId);
+      return { value: result, outputBytes: result.bytes, truncated: result.truncated };
+    });
+  }
+
+  continueSnapshot(request: SnapshotContinueRequest): Promise<SnapshotResult> {
+    const input: unknown = request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("snapshot_continue", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid snapshot continuation request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("snapshot");
+      const tabId = validateOptionalTabId(input.tabId);
+      if (
+        typeof input.cursor !== "string" ||
+        input.cursor.length === 0 ||
+        input.cursor.length > 128
+      ) {
+        throw new NativeSessionError("stale_ref", "Reference or cursor is stale; request a new snapshot");
+      }
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      const result = await this.#dispatchCall(false, target.tabId, signal, (opSignal) =>
+        this.#snapshots.continue({
+          tabId: target.tabId,
+          generation: target.info.generation,
+          cursor: input.cursor as string,
+          signal: opSignal,
+        }),
+      );
+      return { value: result, outputBytes: result.bytes, truncated: result.truncated };
+    });
+  }
+
+  click(request: RefRequest): Promise<ActionOutcome> {
+    const input: unknown = request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("click", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid click request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("click");
+      const tabId = validateOptionalTabId(input.tabId);
+      const ref = validateRefValue(input.ref);
+      const timeoutMs = validateActionTimeout(
+        input.timeoutMs,
+        NATIVE_ACTION_DEFAULTS.actionTimeoutMs,
+      );
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
+        const resolved = await this.#snapshots.resolveRef({
+          tabId: target.tabId,
+          generation: target.info.generation,
+          ref,
+          source: target.source,
+          signal: opSignal,
+        });
+        const locator = resolved.locator as unknown as {
+          click?: (options: { timeout: number; signal: AbortSignal }) => Promise<void>;
+        };
+        if (typeof locator.click !== "function") {
+          throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+        }
+        this.#snapshots.invalidate("mutation", target.tabId);
+        await locator.click({ timeout: timeoutMs, signal: opSignal });
+      });
+      return { value: { tabId: target.tabId, generation: target.info.generation } };
+    });
+  }
+
+  type(request: TypeRequest): Promise<ActionOutcome> {
+    const input: unknown = request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("type", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid type request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("type");
+      const tabId = validateOptionalTabId(input.tabId);
+      const ref = validateRefValue(input.ref);
+      const text = validateTextValue(input.text);
+      const timeoutMs = validateActionTimeout(
+        input.timeoutMs,
+        NATIVE_ACTION_DEFAULTS.actionTimeoutMs,
+      );
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
+        const resolved = await this.#snapshots.resolveRef({
+          tabId: target.tabId,
+          generation: target.info.generation,
+          ref,
+          source: target.source,
+          signal: opSignal,
+        });
+        const locator = resolved.locator as unknown as {
+          fill?: (
+            value: string,
+            options: { timeout: number; signal: AbortSignal },
+          ) => Promise<void>;
+        };
+        if (typeof locator.fill !== "function") {
+          throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+        }
+        this.#snapshots.invalidate("mutation", target.tabId);
+        await locator.fill(text, { timeout: timeoutMs, signal: opSignal });
+      });
+      return { value: { tabId: target.tabId, generation: target.info.generation } };
+    });
+  }
+
+  select(request: SelectRequest): Promise<ActionOutcome> {
+    const input: unknown = request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("select", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid select request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("select");
+      const tabId = validateOptionalTabId(input.tabId);
+      const ref = validateRefValue(input.ref);
+      const values = validateSelectValues(input.values);
+      const timeoutMs = validateActionTimeout(
+        input.timeoutMs,
+        NATIVE_ACTION_DEFAULTS.actionTimeoutMs,
+      );
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
+        const resolved = await this.#snapshots.resolveRef({
+          tabId: target.tabId,
+          generation: target.info.generation,
+          ref,
+          source: target.source,
+          signal: opSignal,
+        });
+        const locator = resolved.locator as unknown as {
+          selectOption?: (
+            values: string[],
+            options: { timeout: number; signal: AbortSignal },
+          ) => Promise<unknown>;
+        };
+        if (typeof locator.selectOption !== "function") {
+          throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+        }
+        this.#snapshots.invalidate("mutation", target.tabId);
+        await locator.selectOption(values, { timeout: timeoutMs, signal: opSignal });
+      });
+      return { value: { tabId: target.tabId, generation: target.info.generation } };
+    });
+  }
+
+  press(request: PressRequest): Promise<ActionOutcome> {
+    const input: unknown = request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("press", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid press request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("press");
+      const tabId = validateOptionalTabId(input.tabId);
+      const ref = input.ref === undefined ? undefined : validateRefValue(input.ref);
+      const key = validateKeyValue(input.key);
+      const timeoutMs = validateActionTimeout(
+        input.timeoutMs,
+        NATIVE_ACTION_DEFAULTS.actionTimeoutMs,
+      );
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
+        if (ref !== undefined) {
+          const resolved = await this.#snapshots.resolveRef({
+            tabId: target.tabId,
+            generation: target.info.generation,
+            ref,
+            source: target.source,
+            signal: opSignal,
+          });
+          const locator = resolved.locator as unknown as {
+            press?: (
+              key: string,
+              options: { timeout: number; signal: AbortSignal },
+            ) => Promise<void>;
+          };
+          if (typeof locator.press !== "function") {
+            throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+          }
+          this.#snapshots.invalidate("mutation", target.tabId);
+          await locator.press(key, { timeout: timeoutMs, signal: opSignal });
+          return;
+        }
+        const page = target.source as unknown as {
+          keyboard?: { press?: (key: string) => Promise<void> };
+        };
+        if (!page.keyboard || typeof page.keyboard.press !== "function") {
+          throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+        }
+        this.#snapshots.invalidate("mutation", target.tabId);
+        await page.keyboard.press(key);
+      });
+      return { value: { tabId: target.tabId, generation: target.info.generation } };
+    });
+  }
+
+  scroll(request: ScrollRequest): Promise<ActionOutcome> {
+    const input: unknown = request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("scroll", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid scroll request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("scroll");
+      const tabId = validateOptionalTabId(input.tabId);
+      const deltaX = validateScrollDelta(input.deltaX);
+      const deltaY = validateScrollDelta(input.deltaY);
+      if (deltaX === 0 && deltaY === 0) throw invalidConfiguration("Invalid scroll delta");
+      validateActionTimeout(input.timeoutMs, NATIVE_ACTION_DEFAULTS.actionTimeoutMs);
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      await this.#dispatchCall(true, target.tabId, signal, async () => {
+        const page = target.source as unknown as {
+          mouse?: { wheel?: (deltaX: number, deltaY: number) => Promise<void> };
+        };
+        if (!page.mouse || typeof page.mouse.wheel !== "function") {
+          throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+        }
+        this.#snapshots.invalidate("mutation", target.tabId);
+        await page.mouse.wheel(deltaX, deltaY);
+      });
+      return { value: { tabId: target.tabId, generation: target.info.generation } };
+    });
+  }
+
+  wait(request: WaitRequest): Promise<ActionOutcome> {
+    const input: unknown = request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("wait", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid wait request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("wait");
+      const tabId = validateOptionalTabId(input.tabId);
+      const ref = validateRefValue(input.ref);
+      const state = validateWaitState(input.state);
+      const timeoutMs = validateActionTimeout(
+        input.timeoutMs,
+        NATIVE_ACTION_DEFAULTS.waitTimeoutMs,
+      );
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      await this.#dispatchCall(false, target.tabId, signal, async (opSignal) => {
+        const resolved = await this.#snapshots.resolveRef({
+          tabId: target.tabId,
+          generation: target.info.generation,
+          ref,
+          source: target.source,
+          signal: opSignal,
+        });
+        const locator = resolved.locator as unknown as {
+          waitFor?: (options: {
+            state: NativeWaitState;
+            timeout: number;
+            signal: AbortSignal;
+          }) => Promise<void>;
+        };
+        if (typeof locator.waitFor !== "function") {
+          throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+        }
+        await locator.waitFor({ state, timeout: timeoutMs, signal: opSignal });
+      });
+      return { value: { tabId: target.tabId, generation: target.info.generation } };
+    });
+  }
+
+  screenshot(request?: ScreenshotRequest): Promise<ScreenshotOutcome> {
+    const input: unknown = request === undefined ? {} : request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("screenshot", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid screenshot request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("screenshot");
+      const tabId = validateOptionalTabId(input.tabId);
+      const ref = input.ref === undefined ? undefined : validateRefValue(input.ref);
+      const timeoutMs = validateActionTimeout(
+        input.timeoutMs,
+        NATIVE_ACTION_DEFAULTS.actionTimeoutMs,
+      );
+      if (input.fullPage !== undefined && typeof input.fullPage !== "boolean") {
+        throw invalidConfiguration("Invalid screenshot scope");
+      }
+      const fullPage = input.fullPage as boolean | undefined;
+      const target = this.#resolveTarget(tabId);
+      this.#assertFreshSnapshot(target.tabId);
+      const outcome = await this.#dispatchCall(false, target.tabId, signal, async (opSignal) => {
+        let buffer: unknown;
+        let resolvedRef: string | undefined;
+        if (ref !== undefined) {
+          const resolved = await this.#snapshots.resolveRef({
+            tabId: target.tabId,
+            generation: target.info.generation,
+            ref,
+            source: target.source,
+            signal: opSignal,
+          });
+          const locator = resolved.locator as unknown as {
+            screenshot?: (options: {
+              type: "png";
+              timeout: number;
+              signal: AbortSignal;
+            }) => Promise<unknown>;
+          };
+          if (typeof locator.screenshot !== "function") {
+            throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+          }
+          buffer = await locator.screenshot({ type: "png", timeout: timeoutMs, signal: opSignal });
+          resolvedRef = ref;
+        } else {
+          const page = target.source as unknown as {
+            screenshot?: (options: {
+              type: "png";
+              timeout: number;
+              signal: AbortSignal;
+              fullPage?: boolean;
+            }) => Promise<unknown>;
+          };
+          if (typeof page.screenshot !== "function") {
+            throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+          }
+          buffer = await page.screenshot({
+            type: "png",
+            timeout: timeoutMs,
+            signal: opSignal,
+            ...(fullPage === undefined ? {} : { fullPage }),
+          });
+        }
+        if (!(buffer instanceof Uint8Array) || buffer.byteLength === 0) {
+          throw new NativeSessionError("unexpected_error", "Screenshot could not be captured");
+        }
+        const bytes = buffer.byteLength;
+        if (bytes > this.#policy.maxOutputBytes) {
+          throw new NativeSessionError("policy_denied", "Image exceeds output budget");
+        }
+        const base64 = Buffer.from(buffer).toString("base64");
+        return {
+          tabId: target.tabId,
+          generation: target.info.generation,
+          mimeType: "image/png" as const,
+          bytes,
+          base64,
+          ...(resolvedRef === undefined ? {} : { ref: resolvedRef }),
+        };
+      });
+      return { value: outcome, outputBytes: outcome.bytes, truncated: false };
     });
   }
 
@@ -746,7 +1549,31 @@ class NativeSessionImpl implements NativeSession {
       if (this.#state === "closed") {
         throw new NativeSessionError("policy_denied", "Native session is closed");
       }
-      if (this.#state === "paused") this.#state = "active";
+      if (this.#state === "paused") {
+        const tabs = this.#context.ownership.listTabs(this.id).filter((tab) => tab.state === "open");
+        for (const tab of tabs) {
+          const verified = this.#context.ownership.verifyForOperation(tab.id, this.id);
+          if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
+          let currentUrl: unknown;
+          try {
+            currentUrl = verified.tab.page.url();
+          } catch {
+            throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+          }
+          const decision = this.#evaluateTopLevelOrigin(currentUrl);
+          if (!decision.allowed) {
+            throw new NativeSessionError("policy_denied", "Page origin is not permitted by policy after handback");
+          }
+          const source = this.#optionalSnapshotSource(verified.tab.page);
+          if (source) this.#validateFramesAfterHandback(source);
+        }
+        this.#snapshots.invalidate("handback");
+        this.#freshSnapshotTabs.clear();
+        for (const tab of this.#context.ownership.listTabs(this.id)) {
+          if (tab.state === "open") this.#freshSnapshotTabs.add(tab.id);
+        }
+        this.#state = "active";
+      }
       return { value: undefined };
     });
   }
@@ -782,6 +1609,9 @@ class NativeSessionImpl implements NativeSession {
   close(options?: SessionOperationOptions): Promise<CleanupReport> {
     const signal = this.#operationSignal(options);
     return this.#serialize("close", null, signal, async () => {
+      if (this.#state === "paused") {
+        throw new NativeSessionError("policy_denied", "Native session is paused for takeover");
+      }
       if (this.#state === "closed" && this.#closeReport) {
         return {
           value: this.#closeReport,
@@ -789,6 +1619,8 @@ class NativeSessionImpl implements NativeSession {
           cleanup: cleanupAudit(this.#closeReport),
         };
       }
+      this.#snapshots.invalidate("closed");
+      this.#freshSnapshotTabs.clear();
       const report = await this.#cleanup(signal);
       this.#state = "closed";
       this.#activeTabId = null;
@@ -815,6 +1647,8 @@ class NativeSessionImpl implements NativeSession {
     this.#fault = fault;
     this.#activeController?.abort();
     const lostTabs = this.#context.ownership.markLostBySession(this.id);
+    this.#snapshots.invalidate("disconnect");
+    this.#freshSnapshotTabs.clear();
     this.#state = "disconnected";
     this.#activeTabId = null;
     this.#emitAudit({
