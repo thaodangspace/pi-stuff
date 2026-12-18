@@ -4,18 +4,40 @@
  * Memory is labelled as untrusted data. Browser access is described as the
  * user's real profile, with explicit confirmation rules for mutating actions.
  */
-import type { BrowserConfig, LoadedAgent } from "./config.ts";
+import {
+  NATIVE_BACKEND_BLOCKED_REASON,
+  resolveBrowserBackend,
+  type BrowserConfig,
+  type LoadedAgent,
+} from "./config.ts";
 import { formatMemoryPrompt, listMemoryFiles } from "./memory.ts";
 
+function blockedPrompt(reason: string): string {
+  return [
+    "## Browser unavailable",
+    "",
+    reason,
+    "",
+    "Do not attempt the task with another tool. End with `## Handoff` and `### Status` set to `blocked`, then state exactly what is missing.",
+  ].join("\n");
+}
+
 function browserPrompt(browser: BrowserConfig): string {
+  const backend = resolveBrowserBackend(browser);
+  if (backend === "native") {
+    return blockedPrompt(
+      `This agent selected the native browser backend, but it is unavailable: ${browser.error ?? NATIVE_BACKEND_BLOCKED_REASON}. No native browser tools are registered and no browser connection is attempted.`,
+    );
+  }
+  if (backend === null) {
+    return blockedPrompt(
+      `This agent's browser configuration is invalid: ${browser.error ?? 'browser.backend must be "mcp" or "native"'}. No browser tools are registered.`,
+    );
+  }
   if (browser.error || !browser.token) {
-    return [
-      "## Browser unavailable",
-      "",
+    return blockedPrompt(
       `This agent requires Playwright MCP, but it could not start: ${browser.error ?? "token unavailable"}.`,
-      "",
-      "Do not attempt the task with another tool. End with `## Handoff` and `### Status` set to `blocked`, then state exactly what is missing.",
-    ].join("\n");
+    );
   }
 
   const lines = [

@@ -1,13 +1,14 @@
 /**
- * Phase 2 VM feasibility probe, Phase 3 security gate and Phase 4 tools gate
- * (live, operator-approved only).
+ * Phase 2 VM feasibility probe, Phase 3 security gate, Phase 4 tools gate and
+ * Phase 5 child lifecycle gate (live, operator-approved only).
  *
- * `npm run test:vm -- --probe`, `npm run test:vm -- --security` and
- * `npm run test:vm -- --tools` fail closed before touching the VM, SSH, or a
- * browser unless every operator prerequisite below is explicitly supplied.
- * `--security` and `--tools` additionally keep all live evidence pending in
- * this local-only phase: local synthetic fixtures are not browser evidence and
- * never turn the live gate into a pass.
+ * `npm run test:vm -- --probe`, `--security`, `--tools` and `--child` fail
+ * closed before touching the VM, SSH, browser, MCP bridge or token unless
+ * every operator prerequisite below is explicitly supplied. `--security`,
+ * `--tools` and `--child` additionally keep all live evidence pending in this
+ * local-only phase: local synthetic fixtures are not browser evidence and
+ * never turn a live gate into a pass. `--child` additionally keeps native
+ * runtime registration/connection blocked.
  * The report is redacted: it never contains endpoints, target names, profile
  * paths, page URLs/content, command output, secrets, or raw protocol data.
  */
@@ -62,6 +63,7 @@ export interface VmProbeArgs {
   probe: boolean;
   security: boolean;
   tools: boolean;
+  child: boolean;
   json: boolean;
   help: boolean;
 }
@@ -1052,12 +1054,156 @@ export function formatVmToolsReport(report: VmToolsReport): string {
   return lines.join("\n");
 }
 
+export interface VmChildChecks {
+  approval: ProbeCheckStatus;
+  livePrerequisites: ProbeCheckStatus;
+  localSyntheticFixtures: "not-run";
+  liveNativeBackendSelection: "pending";
+  liveNativeRegistration: "pending";
+  liveChildLifecycleShutdown: "pending";
+  liveMcpRollbackExclusivity: "pending";
+}
+
+export interface VmChildReport {
+  phase: 5;
+  mode: "child";
+  generatedAt: string;
+  status: "passed" | "failed" | "blocked";
+  redacted: true;
+  missing: string[];
+  pending: string[];
+  checks: VmChildChecks;
+  evidence: {
+    pins: {
+      playwrightCore: string;
+    };
+    local: {
+      runner: string;
+      kind: "synthetic-fixtures-only";
+      provesBrowserBehavior: false;
+    };
+    nativeRuntime: {
+      status: "blocked";
+      registrationAttempted: false;
+      connectionAttempted: false;
+      overrideAvailable: false;
+    };
+    live: {
+      status: "pending";
+      externalAccessAttempted: false;
+    };
+  };
+  limitations: string[];
+}
+
+export const VM_CHILD_PENDING = Object.freeze([
+  "live native backend selection and child tool registration after qualification gates",
+  "live native child lifecycle start and owned-tab shutdown cleanup",
+  "live MCP/native exclusivity, memory-only and parent delegation behavior",
+  "live native selection without MCP bridge/token and rollback behavior",
+]);
+
+/** Fail-closed Phase 5 child lifecycle gate; keeps native runtime blocked and all live evidence pending. */
+export async function runVmChild(env: NodeJS.ProcessEnv = process.env): Promise<VmChildReport> {
+  const report: VmChildReport = {
+    phase: 5,
+    mode: "child",
+    generatedAt: new Date().toISOString(),
+    status: "blocked",
+    redacted: true,
+    missing: [],
+    pending: [...VM_CHILD_PENDING],
+    checks: {
+      approval: "not-run",
+      livePrerequisites: "not-run",
+      localSyntheticFixtures: "not-run",
+      liveNativeBackendSelection: "pending",
+      liveNativeRegistration: "pending",
+      liveChildLifecycleShutdown: "pending",
+      liveMcpRollbackExclusivity: "pending",
+    },
+    evidence: {
+      pins: {
+        playwrightCore: PLAYWRIGHT_CORE_PIN,
+      },
+      local: {
+        runner: "node --test test/index.test.ts test/config.test.ts test/prompt.test.ts",
+        kind: "synthetic-fixtures-only",
+        provesBrowserBehavior: false,
+      },
+      nativeRuntime: {
+        status: "blocked",
+        registrationAttempted: false,
+        connectionAttempted: false,
+        overrideAvailable: false,
+      },
+      live: {
+        status: "pending",
+        externalAccessAttempted: false,
+      },
+    },
+    limitations: [
+      "Local Phase 5 tests use synthetic pi/agent/session dependencies and temp fixtures; passing them does not prove live child lifecycle behavior.",
+      "Native runtime registration and connection remain blocked in this local-only phase; no environment variable, config value, flag or permission can activate them.",
+      "Live Phase 5 child evidence is pending: this gate refuses external access even when prerequisites are present and never reports a live pass.",
+      "Separate macOS principal negative probe and manual VNC takeover/handback remain NOT RUN / UNVERIFIED from earlier phases.",
+    ],
+  };
+  const parsed = parseProbeConfig(env);
+  if (!parsed.config) {
+    report.missing = parsed.missing;
+    report.checks.approval = "blocked";
+    report.checks.livePrerequisites = "blocked";
+    return report;
+  }
+  report.checks.approval = "passed";
+  report.checks.livePrerequisites = "passed";
+  // Native child activation is blocked in this local-only phase and no
+  // external command, MCP bridge, token read or browser connection is attempted.
+  return report;
+}
+
+export function formatVmChildReport(report: VmChildReport): string {
+  const lines = [
+    `Phase 5 native child lifecycle gate: status=${report.status} (redacted evidence)`,
+    `pins: playwright-core=${report.evidence.pins.playwrightCore}`,
+  ];
+  if (report.missing.length > 0) {
+    lines.push("missing operator prerequisites:");
+    for (const item of report.missing) lines.push(`- ${item}`);
+  }
+  lines.push(`native runtime: status=${report.evidence.nativeRuntime.status} registrationAttempted=${report.evidence.nativeRuntime.registrationAttempted} connectionAttempted=${report.evidence.nativeRuntime.connectionAttempted} overrideAvailable=${report.evidence.nativeRuntime.overrideAvailable}`);
+  lines.push("check status:");
+  for (const [name, status] of Object.entries(report.checks)) lines.push(`- ${name}: ${status}`);
+  lines.push("live child evidence pending (not passed):");
+  for (const item of report.pending) lines.push(`- ${item}`);
+  lines.push(
+    "local synthetic fixtures are verified separately with:",
+    `- ${report.evidence.local.runner} (synthetic only; does not prove browser behavior)`,
+  );
+  if (report.missing.length > 0) {
+    lines.push(
+      "No external command, SSH tunnel, browser connection, MCP bridge, token read, or live child check was attempted.",
+    );
+  } else {
+    lines.push(
+      "No external command, SSH tunnel, browser connection, MCP bridge, token read, or live child check was attempted; native runtime remains blocked and live evidence remains pending.",
+    );
+  }
+  if (report.limitations.length > 0) {
+    lines.push("limitations:");
+    for (const limitation of report.limitations) lines.push(`- ${limitation}`);
+  }
+  return lines.join("\n");
+}
+
 export function parseVmProbeArgs(argv: string[]): VmProbeArgs {
-  const options: VmProbeArgs = { probe: false, security: false, tools: false, json: false, help: false };
+  const options: VmProbeArgs = { probe: false, security: false, tools: false, child: false, json: false, help: false };
   for (const arg of argv) {
     if (arg === "--probe") options.probe = true;
     else if (arg === "--security") options.security = true;
     else if (arg === "--tools") options.tools = true;
+    else if (arg === "--child") options.child = true;
     else if (arg === "--json") options.json = true;
     else if (arg === "--help" || arg === "-h") options.help = true;
     else throw new Error(`unknown option: ${arg}`);
@@ -1066,15 +1212,17 @@ export function parseVmProbeArgs(argv: string[]): VmProbeArgs {
   if (options.probe) selected.push("--probe");
   if (options.security) selected.push("--security");
   if (options.tools) selected.push("--tools");
+  if (options.child) selected.push("--child");
   if (selected.length > 1) throw new Error(`${selected.join(" and ")} are mutually exclusive`);
   return options;
 }
 
-const HELP = `Phase 2 native VM feasibility probe, Phase 3 security gate and Phase 4 tools gate (live, operator-approved only).
+const HELP = `Phase 2 native VM feasibility probe, Phase 3 security gate, Phase 4 tools gate and Phase 5 child lifecycle gate (live, operator-approved only).
 
   npm run test:vm -- --probe
   npm run test:vm -- --security
   npm run test:vm -- --tools
+  npm run test:vm -- --child
 
 Required environment (all fail-closed; see docs/native-rollout.md):
   ${VM_PROBE_ENV.approved}=1
@@ -1089,6 +1237,7 @@ Options
   --probe     run the live probe only when every prerequisite is supplied
   --security  fail-closed Phase 3 live security gate (local-only phase keeps live evidence pending)
   --tools     fail-closed Phase 4 native tools gate (local-only phase keeps live evidence pending)
+  --child     fail-closed Phase 5 child lifecycle gate (local-only phase keeps native runtime blocked)
   --json      print the redacted report as JSON
   --help      show this help
 
@@ -1148,9 +1297,14 @@ async function main(argv: string[]): Promise<number> {
     process.stdout.write(`${HELP}\n`);
     return 0;
   }
-  if (!options.probe && !options.security && !options.tools) {
+  if (!options.probe && !options.security && !options.tools && !options.child) {
     process.stderr.write(`${HELP}\n`);
     return 2;
+  }
+  if (options.child) {
+    const report = await runVmChild(process.env);
+    process.stdout.write(`${options.json ? JSON.stringify(report, null, 2) : formatVmChildReport(report)}\n`);
+    return report.status === "passed" ? 0 : report.status === "blocked" ? 2 : 1;
   }
   if (options.tools) {
     const report = await runVmTools(process.env);

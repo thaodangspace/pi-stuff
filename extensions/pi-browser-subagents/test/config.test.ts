@@ -67,6 +67,7 @@ test("loads browser config, token, memory, and per-run session name", async () =
     assert.equal(loaded.memory.enabled, true);
     assert.equal(loaded.memory.dir, path.join(agentDir, "memory"));
     assert.ok(loaded.browser);
+    assert.equal(loaded.browser.backend, "mcp");
     assert.equal(loaded.browser.token, "token-value");
     assert.equal(loaded.browser.error, null);
     assert.equal(loaded.browser.sessionName, "pi-ia-reddit-11111111");
@@ -87,6 +88,125 @@ test("older parents can still supply the legacy child markers", async () => {
     const env = { PI_HC_SUBAGENT: "1", PI_HC_AGENT_FILE: agentFile, PI_HC_RUN_DIR: root };
     assert.equal(loadAgentConfig({ env })?.browser?.controlDir, path.join(root, "browser-control"));
     assert.equal(loadAgentConfig({ env: { ...env, PI_INTERACTIVE_SUBAGENT: "0" } }), null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("explicit mcp matches the omitted backend default", async () => {
+  const root = await scratch();
+  try {
+    const { agentFile, agentDir } = await writeAgent(
+      root,
+      BROWSER_AGENT.replace("browser:\n", "browser:\n  backend: mcp\n"),
+    );
+    await writeFile(path.join(agentDir, "token.txt"), "token-value\n", { mode: 0o600 });
+    const loaded = loadAgentConfig({ env: envFor(agentFile) });
+    assert.ok(loaded?.browser);
+    assert.equal(loaded.browser.backend, "mcp");
+    assert.equal(loaded.browser.token, "token-value");
+    assert.equal(loaded.browser.error, null);
+    assert.equal(loaded.browser.closeOnSettle, true);
+    assert.equal(loaded.browser.controlDir, "/tmp/ia-runs/20261204T000000Z-abcdef/browser-control");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native backend is selected without reading a token or legacy MCP cleanup", async () => {
+  const root = await scratch();
+  try {
+    const agent = BROWSER_AGENT.replace("browser:\n", "browser:\n  backend: native\n")
+      .replace("tokenFile: ./token.txt", "tokenFile: ./missing-token.txt")
+      .replace("profileDirName: \"Profile 1\"", "profileDirName: \"Profile 1\"\n  closeOnSettle: true\n  chromeUserDataDir: /tmp/chrome-legacy\n  resumeSession: true");
+    const { agentFile, agentDir } = await writeAgent(root, agent);
+    // A valid token file must not be read for native selection either.
+    await writeFile(path.join(agentDir, "token.txt"), "native-secret\n", { mode: 0o644 });
+    const loaded = loadAgentConfig({ env: envFor(agentFile) });
+    assert.ok(loaded?.browser);
+    assert.equal(loaded.browser.backend, "native");
+    assert.equal(loaded.browser.token, null);
+    assert.match(loaded.browser.error ?? "", /native browser backend is blocked/);
+    assert.ok(!(loaded.browser.error ?? "").includes("token"));
+    assert.equal(loaded.browser.closeOnSettle, false);
+    assert.equal(loaded.browser.controlDir, null);
+    assert.equal(loaded.browser.chromeUserDataDir, null);
+    assert.equal(loaded.browser.resumeSession, false);
+    assert.ok(!loaded.warnings.some((warning) => warning.includes("token") || warning.includes("resumeSession")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native backend with no token file is selectable and stays blocked", async () => {
+  const root = await scratch();
+  try {
+    const agent = BROWSER_AGENT.replace("browser:\n", "browser:\n  backend: native\n")
+      .replace("  tokenFile: ./token.txt\n", "");
+    const { agentFile } = await writeAgent(root, agent);
+    const loaded = loadAgentConfig({ env: envFor(agentFile) });
+    assert.ok(loaded?.browser);
+    assert.equal(loaded.browser.backend, "native");
+    assert.equal(loaded.browser.token, null);
+    assert.match(loaded.browser.error ?? "", /native browser backend is blocked/);
+    assert.ok(!(loaded.browser.error ?? "").includes("tokenFile"));
+    assert.equal(loaded.browser.controlDir, null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid backend selections are rejected before token reads and never fall back", async () => {
+  for (const invalid of ["playwright", "MCP", "native ", "", 123, null]) {
+    const root = await scratch();
+    try {
+      const agent = BROWSER_AGENT.replace(
+        "browser:\n",
+        `browser:\n  backend: ${typeof invalid === "string" ? JSON.stringify(invalid) : String(invalid)}\n`,
+      );
+      const { agentFile, agentDir } = await writeAgent(root, agent);
+      await writeFile(path.join(agentDir, "token.txt"), "invalid-secret\n", { mode: 0o644 });
+      const loaded = loadAgentConfig({ env: envFor(agentFile) });
+      assert.ok(loaded?.browser);
+      assert.equal(loaded.browser.backend, null);
+      assert.equal(loaded.browser.token, null);
+      assert.equal(loaded.browser.error, 'browser.backend must be "mcp" or "native"');
+      assert.equal(loaded.browser.closeOnSettle, false);
+      assert.equal(loaded.browser.controlDir, null);
+      assert.ok(!(loaded.browser.error ?? "").includes("chmod"));
+      assert.ok(!(loaded.browser.error ?? "").includes("does not exist"));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("native backend does not warn about missing MCP tool allowlists", async () => {
+  const root = await scratch();
+  try {
+    const agent = BROWSER_AGENT.replace("browser:\n", "browser:\n  backend: native\n")
+      .replace("  tokenFile: ./token.txt\n", "")
+      .replace("description: Browser agent with memory", "description: Browser agent with memory\ntools:\n  - read");
+    const { agentFile } = await writeAgent(root, agent);
+    const loaded = loadAgentConfig({ env: envFor(agentFile) });
+    assert.ok(loaded);
+    assert.ok(!loaded.warnings.some((warning) => warning.includes("mcp__")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("memory-only agents load memory without a browser config", async () => {
+  const root = await scratch();
+  try {
+    const { agentFile } = await writeAgent(
+      root,
+      `---\nname: memory-only\ndescription: Memory only\nmemory:\n  dir: memory\n---\n\nRemember.\n`,
+    );
+    const loaded = loadAgentConfig({ env: envFor(agentFile, { PI_INTERACTIVE_SUBAGENT_AGENT: "memory-only" }) });
+    assert.ok(loaded);
+    assert.equal(loaded.browser, null);
+    assert.equal(loaded.memory.enabled, true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -18,11 +18,16 @@ library, the unregistered native tool contract/session integration and the
 `test:vm -- --tools` gate; local synthetic tool/snapshot/session fixtures pass,
 while all live tool evidence remains **pending/not passed**, the live gates
 stay blocked, and separate macOS-principal and manual VNC takeover/handback
-remain **NOT RUN / UNVERIFIED** (see the Phase 4 section at the end). No
-external launcher/security setting, shared default-profile Chrome, agent,
-setup, registration, deployment or later-phase change was made. No tokens,
-credentials, page bodies, endpoints or profile file contents are recorded
-here.
+remain **NOT RUN / UNVERIFIED** (see the Phase 4 section at the end). Phase 5
+adds local-only backend selection and child lifecycle handling (`index.ts`,
+`src/{config,prompt,browser-mcp}.ts`, `test/{index,config,prompt}.test.ts`)
+and the fail-closed `test:vm -- --child` gate; native runtime registration and
+connection remain blocked with no override, and all live child evidence is
+**pending/not passed** (see the Phase 5 section at the end). No external
+launcher/security setting, shared default-profile Chrome, agent, setup,
+registration, connection, deployment or later-phase change was made. No
+tokens, credentials, page bodies, endpoints or profile file contents are
+recorded here.
 
 ## Pins and measurement contract
 
@@ -1035,3 +1040,154 @@ cd ../.. && git diff --check
    are authorized; the Phase 4 live gate remains **blocked**. Do not treat the
    local in-memory synthetic results as browser-behavior or rollout evidence,
    and do not activate/register tools or change agents before later gates.
+
+## Phase 5: Opt-in activation and child lifecycle (local synthetic evidence only; native runtime blocked)
+
+Status: Phase 5 local-only slice is implemented in the allowed files only
+(`index.ts`, `src/{config,prompt,browser-mcp}.ts`,
+`test/{index,config,prompt}.test.ts`, `bench/vm.ts`, `README.md`, this doc).
+No agent definition, native module, setup/install, deployment or push was
+changed. `browser.backend` is validated before token reads or registration;
+omission remains MCP, explicit MCP preserves existing behavior, invalid
+selections are rejected fail-closed, and native selection does not read
+tokens, require the bridge/MCP, register native tools or install legacy
+control-file hooks. **Native runtime registration and connection remain
+blocked before any registration/connection step; there is no override switch,
+environment variable, flag or new permission.** Isolated synthetic dependency
+tests exercise the future child activate/shutdown lifecycle without
+production activation. All live Phase 5 evidence is **pending (never passed)**;
+the Phase 2-5 live gates remain **blocked**; separate macOS-principal and
+manual VNC takeover/handback remain **NOT RUN / UNVERIFIED**. Local tests use
+temporary config files and fake pi/session handles, not browser-behavior
+evidence.
+
+### Phase 5 public API fields and defaults
+
+- `src/config.ts`
+  - Exports `BROWSER_BACKENDS = ["mcp", "native"]`, `BrowserBackend`,
+    `NATIVE_BACKEND_BLOCKED_REASON`, and `resolveBrowserBackend(browser)`.
+  - `BrowserConfig.backend?: "mcp" | "native" | null` (optional for legacy
+    hand-built fixture compatibility; `loadAgentConfig` always populates it).
+    Omission resolves to `mcp`; explicit `mcp` is identical to omission;
+    invalid values (including non-strings, wrong case, extra whitespace,
+    empty strings and explicit null) resolve to `null` with
+    `error = 'browser.backend must be "mcp" or "native"'` and never fall back.
+  - Validation happens before any token-file read. Native selection sets
+    `backend: "native"`, `error = NATIVE_BACKEND_BLOCKED_REASON`, `token: null`
+    (the token file is never read, even if present/insecure/missing),
+    `closeOnSettle: false`, `controlDir: null`, `chromeUserDataDir: null`,
+    `resumeSession: false`; MCP-only token/legacy warnings and cleanup fields
+    are isolated to MCP. Native selection with no token file is valid but
+    remains blocked. Memory-only agents still load memory.
+  - MCP token validation/defaults are unchanged (`tokenFile` required for MCP,
+    `closeOnSettle` default `true`, `controlDir` under the run directory); the
+    MCP tool-allowlist warning now applies only when MCP is the resolved
+    backend.
+- `src/browser-mcp.ts`
+  - `buildPlaywrightServer(browser)` now rejects any non-MCP backend before
+    token/server construction; legacy proxy, token env and control-file setup
+    remain MCP-only. Existing MCP behavior is preserved.
+- `src/prompt.ts`
+  - `buildAgentPrompt(agent)` reports selected availability: native selection
+    is always a redacted `## Browser unavailable` blocked prompt (even if
+    `error` is missing), invalid backend reports invalid configuration, MCP
+    token/config errors preserve the existing Playwright MCP blocked wording,
+    and available MCP behavior is unchanged. Blocked prompts advertise no
+    browser capabilities and keep the memory section (untrusted data).
+- `index.ts`
+  - `browserSubagentsExtension(pi)` branches on the resolved backend before
+    registration: only available MCP registers one MCP server; native and
+    invalid selections register no MCP server and no native tools; memory
+    tools, `session_start` warnings and prompt injection remain. Legacy
+    `agent_settled`/`session_shutdown` control-file hooks are registered only
+    for MCP with `closeOnSettle`/`controlDir`; blocked native, invalid and
+    memory-only children install no legacy hooks and attempt no control-file
+    write. `session_start` reports the redacted blocked reason.
+  - Isolated future lifecycle API (synthetic tests only; not production
+    activation): `NativeChildSessionHandle`, `NativeChildActivation`
+    (`active` with `session`, or `blocked` with redacted `error`),
+    `NativeChildDependencies`, `NativeChildLifecycle` (`active`, `activate`,
+    idempotent best-effort `shutdown`), `BLOCKED_NATIVE_CHILD_DEPENDENCIES`
+    (always returns the blocked reason) and `createNativeChildLifecycle(deps)`.
+    Activation runs at most once, failed activation/shutdown errors are
+    redacted and not thrown, shutdown is idempotent and post-close activation
+    fails closed. Production extension uses only blocked behavior.
+- `bench/vm.ts`
+  - `parseVmProbeArgs` adds `child` (`--child`, mutually exclusive with
+    `--probe`/`--security`/`--tools`); new `VmChildChecks`, `VmChildReport`,
+    `VM_CHILD_PENDING`, `runVmChild` and `formatVmChildReport`. `--child`
+    reuses the existing fail-closed `parseProbeConfig` operator prerequisites,
+    performs no external command, reports
+    `nativeRuntime.status=blocked`, `registrationAttempted=false`,
+    `connectionAttempted=false`, `overrideAvailable=false`, names the local
+    synthetic runner
+    `node --test test/index.test.ts test/config.test.ts test/prompt.test.ts`
+    as synthetic-only, and keeps all live child evidence pending with
+    `status=blocked` (exit `2`) even when prerequisites are supplied.
+
+### Local synthetic verification (passed; not live evidence)
+
+Commands run from `extensions/pi-browser-subagents` on 2026-12-18 (Node
+`v26.12.1`, TypeScript `5.9.3`):
+
+```bash
+npm run typecheck
+# pass (tsc --noEmit)
+npm test
+# pass: 128 tests, 0 failures
+node --test test/index.test.ts test/config.test.ts test/prompt.test.ts
+# pass: 31 tests, 0 failures (12 index + 14 config + 5 prompt)
+# Includes concurrent activation and shutdown during pending activation (synthetic only).
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --child
+# exit 2: status=blocked; lists missing PI_VM_PROBE_* prerequisites;
+# native runtime blocked with no registration/connection/override; live child
+# evidence pending; no external command, SSH tunnel, browser connection, MCP
+# bridge, token read, or live child check attempted
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --tools
+# exit 2: Phase 4 gate preserved, no external access
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --security
+# exit 2: Phase 3 gate preserved, no external access
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --probe
+# exit 2: Phase 2 gate preserved, no external access
+cd ../.. && git diff --check
+# pass
+```
+
+New synthetic coverage in the three scoped test files:
+
+- Config: omitted and explicit MCP equivalence; native selection without a
+  token file and with a present insecure token file (never read); native
+  legacy fields isolated (`controlDir`/`closeOnSettle`/`chromeUserDataDir`/
+  `resumeSession`); invalid backend values rejected before token reads with no
+  fallback; native selection does not warn about MCP tool allowlists;
+  memory-only config.
+- Prompt: native blocked prompt without MCP/native capability advertising even
+  when error is absent; invalid-backend blocked prompt; memory preserved in
+  blocked prompts; existing MCP/token-error prompts.
+- Index child lifecycle: parent no-op; default and explicit MCP register only
+  the MCP server and legacy hooks; native selection registers no MCP or native
+  tools, no legacy hooks, no control-file write, and reports redacted blocked
+  status/prompt; invalid backend never falls back; memory-only child keeps
+  memory tools/prompt without browser hooks; MCP shutdown writes the legacy
+  close request while native has no helper; MCP builder rejects native/invalid
+  backends; isolated synthetic native lifecycle activation, single shutdown,
+  post-close fail-closed, blocked dependencies and redacted activation/shutdown
+  errors.
+
+### Explicitly pending live Phase 5 evidence (not passed)
+
+1. Live native child backend selection and native tool registration after all
+   qualification gates; local code intentionally refuses activation.
+2. Live native child session start, parent delegation, owned-tab shutdown
+   cleanup and no replay after disconnect.
+3. Live MCP/native exclusivity and rollback, including new sessions selecting
+   MCP while native sessions drain, and no human tab closure.
+4. Native selection with real MCP bridge/token absent and memory-only/parent
+   behavior in a live child process (only synthetic temp fixtures verified).
+5. Separate-local-principal negative probe and manual VNC takeover/handback
+   remain **NOT RUN / UNVERIFIED**; Phases 2-4 live gates remain blocked.
+6. `npm run test:vm -- --child` cannot pass live until those checks exist and
+   are authorized; the Phase 5 live gate remains **blocked**. Do not treat the
+   local synthetic results as browser-behavior, qualification, or activation
+   evidence, and do not register/connect native tools or change agents before
+   later gates.

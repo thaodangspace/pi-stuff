@@ -192,7 +192,8 @@ result with the [init-context bench](#bench-init-context).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `tokenFile` | required | `0600` file containing `PLAYWRIGHT_MCP_EXTENSION_TOKEN` |
+| `backend` | `mcp` | `mcp` or `native`; omission means `mcp`. Invalid values are rejected and never fall back. Native selection is currently blocked locally before registration/connection and does not read tokens or enable legacy MCP cleanup |
+| `tokenFile` | required for `mcp` | `0600` file containing `PLAYWRIGHT_MCP_EXTENSION_TOKEN`; ignored for native selection (no token read) |
 | `profileDirName` | extension default | Chrome profile directory, e.g. `"Profile 1"` |
 | `sessionName` | `pi-ia-<agent>-<child>` | Playwright extension tab-group name |
 | `sessionColor` | extension choice | `blue`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange` |
@@ -213,6 +214,36 @@ needs `mcp__foo__*` in its `tools` list. The default `browser` avoids the common
 
 The extension always adds `--extension` and the token env. The token is never
 placed in argv, run metadata, the system prompt, or tool results.
+
+## Native backend selection (Phase 5 local only)
+
+`browser.backend` is validated before any token read, MCP registration or
+browser connection. Omission resolves to `mcp`; explicit `mcp` behaves exactly
+as before. Any other value is rejected with a redacted blocked prompt and no
+fallback to MCP. Selecting `backend: native` does not require a token file,
+Playwright extension bridge or MCP server, and does not register native tools,
+connect to the VM, install legacy control-file tabs-close hooks, or read the
+token. The native runtime remains **blocked** in this local-only phase: there
+is no environment variable, config value, flag or permission that activates
+registration or connection. `session_shutdown` cleanup remains isolated to the
+MCP backend; memory-only, parent, invalid-backend and blocked native children
+never install legacy control-file hooks.
+
+Local synthetic lifecycle tests live in `test/{index,config,prompt}.test.ts` and
+use isolated fake pi/agent/session dependencies; they are not live browser
+evidence. The fail-closed Phase 5 gate is:
+
+```bash
+env -i PATH="$PATH" HOME="$HOME" npm run test:vm -- --child
+```
+
+It exits `2` with `status=blocked`, lists missing operator prerequisites when
+absent, and keeps all live child evidence `pending`; it never accesses the VM,
+SSH, browser, MCP bridge or token. Live qualification gates (Phases 2-4 plus
+parent/memory/MCP exclusivity and child shutdown) remain unpassed; separate
+macOS-principal and manual VNC takeover/handback remain NOT RUN / UNVERIFIED.
+See [`docs/native-rollout.md`](docs/native-rollout.md) for the redacted Phase 5
+record.
 
 ## Closing tabs
 

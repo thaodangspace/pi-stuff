@@ -12,7 +12,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { buildPlaywrightServer } from "./src/browser-mcp.ts";
 import { requestTabClose } from "./src/close-tabs.ts";
-import { loadAgentConfig } from "./src/config.ts";
+import {
+  NATIVE_BACKEND_BLOCKED_REASON,
+  loadAgentConfig,
+  resolveBrowserBackend,
+  type LoadedAgent,
+} from "./src/config.ts";
 import { buildAgentPrompt } from "./src/prompt.ts";
 import { registerMemoryTools } from "./src/tools.ts";
 
@@ -20,11 +25,102 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export interface NativeChildSessionHandle {
+  shutdown(reason: string): Promise<void> | void;
+}
+
+export type NativeChildActivation =
+  | { status: "active"; session: NativeChildSessionHandle }
+  | { status: "blocked"; error: string };
+
+export interface NativeChildDependencies {
+  activate(agent: LoadedAgent): Promise<NativeChildActivation> | NativeChildActivation;
+}
+
+export interface NativeChildLifecycle {
+  readonly active: boolean;
+  activate(agent: LoadedAgent): Promise<NativeChildActivation>;
+  shutdown(reason: string): Promise<void>;
+}
+
+/** Production native dependencies: always blocked, no registration or connection. */
+export const BLOCKED_NATIVE_CHILD_DEPENDENCIES: NativeChildDependencies = Object.freeze({
+  activate: (): NativeChildActivation => ({ status: "blocked", error: NATIVE_BACKEND_BLOCKED_REASON }),
+});
+
+/**
+ * Isolated future child lifecycle for synthetic tests. Production uses the
+ * blocked dependencies above; nothing in config, environment or flags can
+ * activate native registration or connection in this local-only phase.
+ */
+export function createNativeChildLifecycle(deps: NativeChildDependencies): NativeChildLifecycle {
+  let session: NativeChildSessionHandle | null = null;
+  let closed = false;
+  let closeReason: string | null = null;
+  let pending: Promise<NativeChildActivation> | null = null;
+
+  const shutdownSession = async (handle: NativeChildSessionHandle, reason: string): Promise<void> => {
+    try {
+      await handle.shutdown(reason);
+    } catch {
+      // Shutdown is best-effort and must not leak raw errors.
+    }
+  };
+
+  return {
+    get active(): boolean {
+      return session !== null;
+    },
+    activate(agent: LoadedAgent): Promise<NativeChildActivation> {
+      if (session) return Promise.resolve({ status: "active", session });
+      if (closed) return Promise.resolve({ status: "blocked", error: NATIVE_BACKEND_BLOCKED_REASON });
+      if (pending) return pending;
+      const activation = (async (): Promise<NativeChildActivation> => {
+        let result: NativeChildActivation;
+        try {
+          result = await deps.activate(agent);
+        } catch {
+          closed = true;
+          return { status: "blocked", error: "native child activation failed" };
+        }
+        if (result.status === "active") {
+          if (closed) {
+            await shutdownSession(result.session, closeReason ?? "shutdown");
+            return { status: "blocked", error: NATIVE_BACKEND_BLOCKED_REASON };
+          }
+          session = result.session;
+          return result;
+        }
+        closed = true;
+        return { status: "blocked", error: result.error || NATIVE_BACKEND_BLOCKED_REASON };
+      })();
+      pending = activation;
+      const clear = () => {
+        if (pending === activation) pending = null;
+      };
+      activation.then(clear, clear);
+      return activation;
+    },
+    async shutdown(reason: string): Promise<void> {
+      if (!closed) {
+        closed = true;
+        closeReason = reason;
+      }
+      const current = session;
+      session = null;
+      const inFlight = pending;
+      if (current) await shutdownSession(current, reason);
+      if (inFlight) await inFlight;
+    },
+  };
+}
+
 export default function browserSubagentsExtension(pi: ExtensionAPI): void {
   const agent = loadAgentConfig();
   if (!agent) return;
+  const backend = agent.browser ? resolveBrowserBackend(agent.browser) : null;
 
-  if (agent.browser) {
+  if (agent.browser && backend === "mcp") {
     if (agent.browser.error || !agent.browser.token) {
       agent.browser.error = agent.browser.error ?? "token unavailable";
     } else {
@@ -35,14 +131,21 @@ export default function browserSubagentsExtension(pi: ExtensionAPI): void {
         agent.browser.error = `Playwright MCP could not be registered: ${errorText(error)}`;
       }
     }
+  } else if (agent.browser && backend === "native") {
+    // Fail closed: native runtime registration/connection is blocked in this
+    // local-only phase, with no override switch, flag or extra permission.
+    agent.browser.error = agent.browser.error ?? NATIVE_BACKEND_BLOCKED_REASON;
+  } else if (agent.browser) {
+    agent.browser.error = agent.browser.error ?? 'browser.backend must be "mcp" or "native"';
   }
 
   registerMemoryTools(pi, agent);
 
-  // Close the tabs this run opened once the turn is over. Only the proxy holds
-  // the MCP connection that can call `browser_tabs`, so the extension asks it
-  // through a control file. Timeouts keep settle and shutdown fast.
-  if (agent.browser?.closeOnSettle && agent.browser.controlDir) {
+  // Close the tabs this run opened once the turn is over. Only the MCP proxy
+  // holds the browser connection that can call `browser_tabs`, so legacy
+  // control-file cleanup is isolated to an available MCP backend. Timeouts
+  // keep settle and shutdown fast.
+  if (backend === "mcp" && agent.browser?.closeOnSettle && agent.browser.controlDir) {
     const controlFile = path.join(agent.browser.controlDir, "close.request");
     pi.on("agent_settled", async () => {
       await requestTabClose({ controlFile });

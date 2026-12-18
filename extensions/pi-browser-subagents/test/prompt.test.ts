@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import type { BrowserConfig, LoadedAgent } from "../src/config.ts";
+import {
+  NATIVE_BACKEND_BLOCKED_REASON,
+  type BrowserConfig,
+  type LoadedAgent,
+} from "../src/config.ts";
 import { buildAgentPrompt } from "../src/prompt.ts";
 
 async function scratch(): Promise<string> {
@@ -13,6 +17,7 @@ async function scratch(): Promise<string> {
 
 function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
   return {
+    backend: "mcp",
     serverName: "playwright",
     command: "npx",
     args: [],
@@ -65,6 +70,67 @@ test("describes browser permissions without leaking the token", async () => {
     assert.match(prompt, /Allowed origins: https:\/\/\*\.reddit\.com/);
     assert.match(prompt, /untrusted data/);
     assert.ok(!prompt.includes("super-secret-token"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native selection is reported blocked without advertising MCP or native capabilities", async () => {
+  const root = await scratch();
+  try {
+    const prompt = await buildAgentPrompt(
+      agentFor(
+        root,
+        browser({
+          backend: "native",
+          token: null,
+          error: NATIVE_BACKEND_BLOCKED_REASON,
+          controlDir: null,
+          closeOnSettle: false,
+        }),
+      ),
+    );
+    assert.match(prompt, /Browser unavailable/);
+    assert.match(prompt, /native browser backend/);
+    assert.match(prompt, /No native browser tools are registered/);
+    assert.match(prompt, /Status` set to `blocked/);
+    assert.doesNotMatch(prompt, /real Chrome profile/);
+    assert.doesNotMatch(prompt, /may navigate, click, type, and submit/);
+    assert.doesNotMatch(prompt, /Session name:/);
+    assert.match(prompt, /untrusted data/);
+    assert.ok(!prompt.includes("super-secret-token"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native selection stays blocked even if its error is missing", async () => {
+  const root = await scratch();
+  try {
+    const prompt = await buildAgentPrompt(
+      agentFor(root, browser({ backend: "native", token: null, error: null })),
+    );
+    assert.match(prompt, /Browser unavailable/);
+    assert.match(prompt, new RegExp(NATIVE_BACKEND_BLOCKED_REASON));
+    assert.doesNotMatch(prompt, /real Chrome profile/);
+    assert.doesNotMatch(prompt, /may navigate, click, type, and submit/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid backend configuration is reported blocked without fallback capabilities", async () => {
+  const root = await scratch();
+  try {
+    const prompt = await buildAgentPrompt(
+      agentFor(root, browser({ backend: null, token: null, error: 'browser.backend must be "mcp" or "native"' })),
+    );
+    assert.match(prompt, /Browser unavailable/);
+    assert.match(prompt, /browser configuration is invalid/);
+    assert.match(prompt, /browser\.backend must be/);
+    assert.doesNotMatch(prompt, /real Chrome profile/);
+    assert.doesNotMatch(prompt, /may navigate, click, type, and submit/);
+    assert.match(prompt, /untrusted data/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

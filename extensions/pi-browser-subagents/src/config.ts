@@ -25,6 +25,13 @@ export const SESSION_COLORS = [
 
 export type SessionColor = (typeof SESSION_COLORS)[number];
 
+export const BROWSER_BACKENDS = ["mcp", "native"] as const;
+
+export type BrowserBackend = (typeof BROWSER_BACKENDS)[number];
+
+export const NATIVE_BACKEND_BLOCKED_REASON =
+  "native browser backend is blocked in this local-only phase: live qualification gates have not passed";
+
 export interface MemoryConfig {
   enabled: boolean;
   dir: string;
@@ -37,6 +44,8 @@ export interface MemoryConfig {
 }
 
 export interface BrowserConfig {
+  /** Selected backend; omission resolves to "mcp"; null means an invalid selection. */
+  backend?: BrowserBackend | null;
   serverName: string;
   command: string;
   args: string[];
@@ -231,6 +240,19 @@ function parseSessionColor(value: string | undefined, warnings: string[]): Sessi
   return null;
 }
 
+function parseBrowserBackend(
+  value: unknown,
+  present: boolean,
+): { backend: BrowserBackend | null; error: string | null } {
+  if (!present || value === undefined) return { backend: "mcp", error: null };
+  if (value === "mcp" || value === "native") return { backend: value, error: null };
+  return { backend: null, error: 'browser.backend must be "mcp" or "native"' };
+}
+
+export function resolveBrowserBackend(browser: BrowserConfig): BrowserBackend | null {
+  return browser.backend === undefined ? "mcp" : browser.backend;
+}
+
 function parseChromeUserDataDir(value: unknown, warnings: string[]): string | null {
   const raw = stringValue(value);
   if (!raw) return null;
@@ -263,6 +285,12 @@ function parseBrowserConfig(
   }
   const value = isRecord(raw) ? raw : {};
   const { agentName, agentDir, runDir, childId, warnings } = input;
+  const backendSelection = parseBrowserBackend(
+    value.backend,
+    Object.prototype.hasOwnProperty.call(value, "backend"),
+  );
+  const backend = backendSelection.backend;
+  const isMcp = backend === "mcp";
 
   let serverName = stringValue(value.serverName) ?? "browser";
   if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(serverName)) {
@@ -273,29 +301,33 @@ function parseBrowserConfig(
   const configuredArgs = Array.isArray(value.args) ? stringArray(value.args) : null;
   const args = configuredArgs ?? ["-y", "@playwright/mcp@latest"];
 
-  if (value.tokenEnv !== undefined) {
-    warnings.push("browser.tokenEnv is not supported; use browser.tokenFile with mode 0600");
-  }
-
-  const rawTokenFile = stringValue(value.tokenFile);
   let token: string | null = null;
   let error: string | null = null;
-  if (!rawTokenFile) {
-    error = "browser.tokenFile is required";
-  } else {
-    const expanded = expandHome(rawTokenFile);
-    const tokenFile = path.isAbsolute(expanded) ? expanded : path.resolve(agentDir, expanded);
-    if (isInside(agentDir, tokenFile)) {
-      warnings.push("browser.tokenFile should live outside the agent directory, for example ~/.pi/agent/secrets/");
+  if (isMcp) {
+    if (value.tokenEnv !== undefined) {
+      warnings.push("browser.tokenEnv is not supported; use browser.tokenFile with mode 0600");
     }
-    const read = readTokenFile(tokenFile);
-    if (read.ok) token = read.token;
-    else error = read.error;
+
+    const rawTokenFile = stringValue(value.tokenFile);
+    if (!rawTokenFile) {
+      error = "browser.tokenFile is required";
+    } else {
+      const expanded = expandHome(rawTokenFile);
+      const tokenFile = path.isAbsolute(expanded) ? expanded : path.resolve(agentDir, expanded);
+      if (isInside(agentDir, tokenFile)) {
+        warnings.push("browser.tokenFile should live outside the agent directory, for example ~/.pi/agent/secrets/");
+      }
+      const read = readTokenFile(tokenFile);
+      if (read.ok) token = read.token;
+      else error = read.error;
+    }
+  } else {
+    error = backend === "native" ? NATIVE_BACKEND_BLOCKED_REASON : backendSelection.error;
   }
 
   const profileDirName = oneLine(stringValue(value.profileDirName) ?? "", 64) || null;
-  const chromeUserDataDir = parseChromeUserDataDir(value.chromeUserDataDir, warnings);
-  const resumeSession = booleanValue(value.resumeSession, false);
+  const chromeUserDataDir = isMcp ? parseChromeUserDataDir(value.chromeUserDataDir, warnings) : null;
+  const resumeSession = isMcp ? booleanValue(value.resumeSession, false) : false;
   const defaultSessionName = resumeSession
     ? `pi-ia-${agentName}`
     : `pi-ia-${agentName}${childId ? `-${childId.slice(0, 8)}` : ""}`;
@@ -312,19 +344,20 @@ function parseBrowserConfig(
     }
   }
 
-  if (resumeSession) {
+  if (isMcp && resumeSession) {
     warnings.push(
       "browser.resumeSession needs a @playwright/mcp that supports --resume-session; 0.0.86 rejects the flag",
     );
   }
 
-  const closeOnSettle = booleanValue(value.closeOnSettle, true);
-  const controlDir = runDir ? path.join(runDir, "browser-control") : null;
-  if (closeOnSettle && !controlDir) {
+  const closeOnSettle = isMcp ? booleanValue(value.closeOnSettle, true) : false;
+  const controlDir = isMcp && runDir ? path.join(runDir, "browser-control") : null;
+  if (isMcp && closeOnSettle && !controlDir) {
     warnings.push("browser.closeOnSettle needs PI_INTERACTIVE_SUBAGENT_RUN_DIR; tabs are not closed when the turn settles");
   }
 
   return {
+    backend,
     serverName,
     command,
     args,
@@ -413,7 +446,7 @@ export function loadAgentConfig(options: LoadAgentOptions = {}): LoadedAgent | n
     if (memory.enabled && !allows("agent_memory_*")) {
       warnings.push("agent tools do not include agent_memory_*; memory tools will be filtered out by --tools");
     }
-    if (browser && !allows(`mcp__${browser.serverName}__*`)) {
+    if (browser && resolveBrowserBackend(browser) === "mcp" && !allows(`mcp__${browser.serverName}__*`)) {
       warnings.push(
         `agent tools do not include mcp__${browser.serverName}__*; browser tools will be filtered out by --tools`,
       );
