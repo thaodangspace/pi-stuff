@@ -26,6 +26,7 @@ import type { CleanupReport } from "./ownership.ts";
 import {
   type NativeActionContentCapability,
   type NativeErrorCode,
+  type NativeMainDocumentCapability,
   type NormalizedNativePolicy,
 } from "./policy.ts";
 import {
@@ -56,8 +57,10 @@ const MAX_REASON_LENGTH = 64;
 /**
  * Maps each supported native tool to the single explicit capability that must
  * be granted before that tool is registered. History, popup, press/scroll/wait,
- * tab management, close and unknown tools are excluded from child action/content
- * registration rather than granted implicitly.
+ * tab management, close, evaluation, screenshot/frame fallback and unknown
+ * tools are excluded from child registration rather than granted implicitly.
+ * `browser_read_main_document` is only present for an explicit main-document-only
+ * policy (its sole granted capability) and never alongside interaction tools.
  */
 export const NATIVE_CHILD_TOOL_CAPABILITIES = Object.freeze({
   browser_open: "navigate",
@@ -66,7 +69,10 @@ export const NATIVE_CHILD_TOOL_CAPABILITIES = Object.freeze({
   browser_type: "type",
   browser_select: "select",
   browser_screenshot: "screenshot",
-} as const satisfies Partial<Record<NativeToolName, NativeActionContentCapability>>);
+  browser_read_main_document: "read_main_document",
+} as const satisfies Partial<
+  Record<NativeToolName, NativeActionContentCapability | NativeMainDocumentCapability>
+>);
 
 export type NativeChildToolName = keyof typeof NATIVE_CHILD_TOOL_CAPABILITIES;
 

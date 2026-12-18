@@ -23,6 +23,7 @@ import {
   checkCapability,
   evaluateDocumentOrigin,
   evaluateFrame,
+  evaluateMainDocumentUrl,
   evaluateNavigation,
   evaluatePageContentOrigins,
   evaluateRequest,
@@ -41,6 +42,12 @@ import {
   type PolicyParseResult,
   type RequestKind,
 } from "./policy.ts";
+import {
+  boundMainDocumentExtraction,
+  canonicalizeMainDocumentLink,
+  MainDocumentReadError,
+  type MainDocumentLink,
+} from "./main-document.ts";
 import {
   SnapshotManager,
   type SnapshotAriaOptions,
@@ -73,6 +80,42 @@ export interface PageGuardHandle {
 export interface DriverOperationResult {
   status: "ok" | "blocked" | "cancelled" | "failed";
   code?: NativeErrorCode;
+}
+
+export interface DriverMainDocumentReadOptions {
+  /** Exact approved main-document URL to navigate to before reading. */
+  url?: string;
+  signal?: AbortSignal;
+}
+
+export interface DriverMainDocumentReadOk {
+  status: "ok";
+  url: string;
+  text: string;
+  links: readonly MainDocumentLink[];
+  truncated: boolean;
+  navigated: boolean;
+}
+
+export type DriverMainDocumentResult =
+  | DriverMainDocumentReadOk
+  | { status: "blocked" | "cancelled" | "failed"; code?: NativeErrorCode };
+
+export interface MainDocumentReadRequest {
+  tabId?: string;
+  /** Exact approved main-document URL; omitted reads the current approved page. */
+  url?: string;
+  signal?: AbortSignal;
+}
+
+export interface MainDocumentReadOutcome {
+  tabId: string;
+  generation: number;
+  source: string;
+  text: string;
+  links: readonly MainDocumentLink[];
+  truncated: boolean;
+  bytes: number;
 }
 
 export interface PopupEvent {
@@ -115,6 +158,18 @@ export interface SessionDriver {
   onFault(listener: (fault: DriverFaultKind) => void): () => void;
   /** Stable public Playwright Page-shaped source for snapshot and locator tools. */
   getSnapshotSource?(page: NativePageHandle): SnapshotPage | null;
+  /** Explicit capabilities supported only for main-document-only read sessions. */
+  readonly mainDocumentCapabilities?: readonly string[];
+  /** Revalidate the owned main frame/URL without reading content or child frames. */
+  verifyMainDocument?(
+    page: NativePageHandle,
+    options?: { allowBlank?: boolean },
+  ): DriverOperationResult | Promise<DriverOperationResult>;
+  /** Bounded fixed-selector main-frame read; never enumerates child frames. */
+  readMainDocument?(
+    page: NativePageHandle,
+    options: DriverMainDocumentReadOptions,
+  ): Promise<DriverMainDocumentResult>;
 }
 
 export const NATIVE_SESSION_DEFAULTS = Object.freeze({
@@ -279,6 +334,7 @@ export interface NativeSession {
   scroll(request: ScrollRequest): Promise<ActionOutcome>;
   wait(request: WaitRequest): Promise<ActionOutcome>;
   screenshot(request?: ScreenshotRequest): Promise<ScreenshotOutcome>;
+  readMainDocument(request?: MainDocumentReadRequest): Promise<MainDocumentReadOutcome>;
   pause(options?: SessionOperationOptions): Promise<void>;
   resume(options?: SessionOperationOptions): Promise<void>;
   close(options?: SessionOperationOptions): Promise<CleanupReport>;
@@ -310,6 +366,7 @@ const KNOWN_ERROR_CODES = new Set<NativeErrorCode>([
   "timeout",
   "cancelled",
   "stale_ref",
+  "main_document_changed",
   "unconfirmed_cleanup",
   "unexpected_error",
 ]);
@@ -1988,6 +2045,185 @@ class NativeSessionImpl implements NativeSession {
     });
   }
 
+  readMainDocument(request?: MainDocumentReadRequest): Promise<MainDocumentReadOutcome> {
+    const input: unknown = request === undefined ? {} : request;
+    const signal = isRecord(input) && input.signal instanceof AbortSignal ? input.signal : undefined;
+    const auditTab =
+      isRecord(input) && typeof input.tabId === "string" ? input.tabId : this.activeTabId;
+    return this.#serialize("read_main_document", auditTab, signal, async () => {
+      if (!isRecord(input)) throw invalidConfiguration("Invalid main document read request");
+      if (input.signal !== undefined && !(input.signal instanceof AbortSignal)) {
+        throw invalidConfiguration("Invalid abort signal");
+      }
+      this.#assertActive();
+      this.#requireCapability("read_main_document");
+      if (!this.#policy.mainDocumentOnly) {
+        throw new NativeSessionError("policy_denied", "Main-document-only read mode is not enabled");
+      }
+      const tabId = validateOptionalTabId(input.tabId);
+      if (input.url !== undefined && typeof input.url !== "string") {
+        throw invalidConfiguration("Invalid main document URL");
+      }
+      const requestedUrl = input.url as string | undefined;
+      if (requestedUrl !== undefined) {
+        const targetDecision = evaluateMainDocumentUrl(this.#policy, requestedUrl);
+        if (!targetDecision.allowed) {
+          throw new NativeSessionError("policy_denied", "Main document URL is not approved by policy");
+        }
+      }
+      const targetId = tabId ?? this.activeTabId;
+      if (!targetId) throw new NativeSessionError("ownership_lost", "No active owned tab");
+      const verified = this.#context.ownership.verifyForOperation(targetId, this.id);
+      if (!verified.ok) throw new NativeSessionError(verified.code, verified.message);
+      const targetPage = verified.tab.page;
+      if (requestedUrl === undefined) {
+        let currentUrl: unknown;
+        try {
+          currentUrl = targetPage.url();
+        } catch {
+          throw new NativeSessionError("ownership_lost", "Main document identity could not be verified");
+        }
+        const currentDecision = evaluateMainDocumentUrl(this.#policy, currentUrl);
+        if (!currentDecision.allowed) {
+          throw new NativeSessionError("policy_denied", "Main document URL is not approved by policy");
+        }
+      }
+      const driver = this.#context.driver;
+      if (
+        typeof driver.readMainDocument !== "function" ||
+        typeof driver.verifyMainDocument !== "function"
+      ) {
+        throw new NativeSessionError(
+          "unsupported_enforcement",
+          "Main-document read driver support is unavailable",
+        );
+      }
+      if (requestedUrl !== undefined) {
+        const preDispatch = await this.#dispatchCall(false, targetId, signal, () =>
+          Promise.resolve(driver.verifyMainDocument!(targetPage, { allowBlank: true })),
+        );
+        const preDispatchError = this.#driverResultError(preDispatch);
+        if (preDispatchError) throw preDispatchError;
+      }
+      this.#invalidateSnapshots("navigation", targetId);
+      let rawResult: DriverMainDocumentResult;
+      try {
+        rawResult = await this.#dispatchCall(
+          requestedUrl !== undefined,
+          targetId,
+          signal,
+          (opSignal) =>
+            driver.readMainDocument!(targetPage, {
+              ...(requestedUrl === undefined ? {} : { url: requestedUrl }),
+              signal: opSignal,
+            }),
+        );
+      } catch (error) {
+        this.#invalidateSnapshots("navigation", targetId);
+        throw error;
+      }
+      const resultError = this.#driverResultError(rawResult as unknown as DriverOperationResult);
+      if (resultError) {
+        if (requestedUrl !== undefined && resultError.code === "outcome_unknown") {
+          this.#context.ownership.markUncertain(targetId, this.id);
+        }
+        throw resultError;
+      }
+      const raw: unknown = rawResult;
+      if (!isRecord(raw) || raw.status !== "ok") {
+        throw new NativeSessionError("unexpected_error", "Native driver returned an invalid result");
+      }
+      if (
+        typeof raw.url !== "string" ||
+        typeof raw.text !== "string" ||
+        typeof raw.truncated !== "boolean" ||
+        typeof raw.navigated !== "boolean" ||
+        !Array.isArray(raw.links)
+      ) {
+        throw new NativeSessionError("unexpected_error", "Native driver returned an invalid result");
+      }
+      const resultUrl = raw.url;
+      const resultText = raw.text;
+      const resultTruncated = raw.truncated;
+      const resultNavigated = raw.navigated;
+      const resultLinks = raw.links;
+      const resultDecision = evaluateMainDocumentUrl(this.#policy, resultUrl);
+      if (!resultDecision.allowed) {
+        throw new NativeSessionError("policy_denied", "Main document URL is not approved by policy");
+      }
+      const safeLinks: MainDocumentLink[] = [];
+      const seenUrls = new Set<string>();
+      for (const link of resultLinks) {
+        if (!isRecord(link) || typeof link.url !== "string") {
+          throw new NativeSessionError("unexpected_error", "Native driver returned an invalid result");
+        }
+        const canonical = canonicalizeMainDocumentLink(link.url, resultUrl, this.#policy);
+        if (!canonical || seenUrls.has(canonical)) continue;
+        const rawText = typeof link.text === "string" ? link.text : canonical;
+        const normalized = rawText.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+        if (normalized.length === 0) continue;
+        seenUrls.add(canonical);
+        safeLinks.push({
+          text: normalized.slice(0, 200),
+          url: canonical,
+        });
+      }
+      const verifiedAfter = this.#context.ownership.verifyForOperation(targetId, this.id);
+      if (!verifiedAfter.ok) {
+        throw new NativeSessionError(verifiedAfter.code, verifiedAfter.message);
+      }
+      if (verifiedAfter.tab.page !== targetPage) {
+        throw new NativeSessionError("ownership_lost", "Page identity could not be verified");
+      }
+      let currentUrl: unknown;
+      try {
+        currentUrl = targetPage.url();
+      } catch {
+        throw new NativeSessionError("ownership_lost", "Main document identity could not be verified");
+      }
+      if (currentUrl !== resultUrl) {
+        throw new NativeSessionError(
+          "main_document_changed",
+          "Main document changed while it was being read",
+        );
+      }
+      let bounded;
+      try {
+        bounded = boundMainDocumentExtraction(this.#policy, {
+          url: resultUrl,
+          text: resultText,
+          links: safeLinks,
+          truncated: resultTruncated,
+        });
+      } catch (error) {
+        if (error instanceof MainDocumentReadError) {
+          throw new NativeSessionError(error.code, "Main document content could not be bounded safely");
+        }
+        throw new NativeSessionError("unexpected_error", "Main document content could not be bounded safely");
+      }
+      let generation = verifiedAfter.tab.info.generation;
+      if (resultNavigated) {
+        const bumped = this.#context.ownership.bumpGeneration(targetId, this.id);
+        if (!bumped.ok) throw new NativeSessionError(bumped.code, bumped.message);
+        generation = bumped.tab.generation;
+      }
+      this.#invalidateSnapshots("navigation", targetId);
+      return {
+        value: {
+          tabId: targetId,
+          generation,
+          source: bounded.source,
+          text: bounded.text,
+          links: bounded.links,
+          truncated: bounded.truncated,
+          bytes: bounded.bytes,
+        },
+        outputBytes: bounded.bytes,
+        truncated: bounded.truncated,
+      };
+    });
+  }
+
   pause(options?: SessionOperationOptions): Promise<void> {
     const signal = this.#operationSignal(options);
     return this.#serialize("pause", null, signal, async () => {
@@ -2021,6 +2257,31 @@ class NativeSessionImpl implements NativeSession {
             currentUrl = verified.tab.page.url();
           } catch {
             throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+          }
+          if (this.#policy.mainDocumentOnly) {
+            const mainDecision = evaluateMainDocumentUrl(this.#policy, currentUrl);
+            if (!mainDecision.allowed) {
+              throw new NativeSessionError(
+                "policy_denied",
+                "Main document URL is not approved by policy after handback",
+              );
+            }
+            const driver = this.#context.driver;
+            if (typeof driver.verifyMainDocument !== "function") {
+              throw new NativeSessionError(
+                "unsupported_enforcement",
+                "Main-document read driver support is unavailable",
+              );
+            }
+            let verifiedResult: DriverOperationResult;
+            try {
+              verifiedResult = await Promise.resolve(driver.verifyMainDocument(verified.tab.page));
+            } catch {
+              throw new NativeSessionError("unexpected_error", "Page state could not be verified");
+            }
+            const verifyError = this.#driverResultError(verifiedResult);
+            if (verifyError) throw verifyError;
+            continue;
           }
           const decision = this.#evaluateTopLevelOrigin(currentUrl);
           if (!decision.allowed) {
@@ -2265,19 +2526,49 @@ export class NativeSessionEngine {
           `Missing required action/content enforcement: ${missingAction.join(", ")}`,
         );
       }
-      if (!Array.isArray(this.#driver.actionContentCapabilities)) {
-        throw new NativeSessionError("unsupported_enforcement", "Action/content capabilities are unavailable");
-      }
-      const supported = new Set<string>();
-      for (const capability of this.#driver.actionContentCapabilities) {
-        if (typeof capability === "string") supported.add(capability);
-      }
-      for (const capability of parsed.policy.capabilities) {
-        if (!supported.has(capability)) {
+      if (parsed.policy.mainDocumentOnly) {
+        if (
+          typeof this.#driver.readMainDocument !== "function" ||
+          typeof this.#driver.verifyMainDocument !== "function"
+        ) {
           throw new NativeSessionError(
             "unsupported_capability",
-            "Capability is not supported by the driver in action/content enforcement mode",
+            "Main-document read operations are not supported by the driver",
           );
+        }
+        if (!Array.isArray(this.#driver.mainDocumentCapabilities)) {
+          throw new NativeSessionError(
+            "unsupported_capability",
+            "Main-document capabilities are unavailable",
+          );
+        }
+        const supported = new Set<string>();
+        for (const capability of this.#driver.mainDocumentCapabilities) {
+          if (typeof capability === "string") supported.add(capability);
+        }
+        for (const capability of parsed.policy.capabilities) {
+          if (!supported.has(capability)) {
+            throw new NativeSessionError(
+              "unsupported_capability",
+              "Capability is not supported by the driver in main-document-only read mode",
+            );
+          }
+        }
+      } else {
+        if (!Array.isArray(this.#driver.actionContentCapabilities)) {
+          throw new NativeSessionError("unsupported_enforcement", "Action/content capabilities are unavailable");
+        }
+        const supported = new Set<string>();
+        for (const capability of this.#driver.actionContentCapabilities) {
+          if (typeof capability === "string") supported.add(capability);
+        }
+        for (const capability of parsed.policy.capabilities) {
+          if (!supported.has(capability)) {
+            throw new NativeSessionError(
+              "unsupported_capability",
+              "Capability is not supported by the driver in action/content enforcement mode",
+            );
+          }
         }
       }
     } else {

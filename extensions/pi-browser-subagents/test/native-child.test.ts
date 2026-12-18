@@ -41,12 +41,20 @@ import {
   PLAYWRIGHT_PER_PAGE_ENFORCEMENT,
 } from "../src/native/playwright-driver.ts";
 import {
+  evaluateMainDocumentUrl,
   NATIVE_ACTION_CONTENT_CAPABILITIES,
+  NATIVE_MAIN_DOCUMENT_CAPABILITIES,
   normalizeNativePolicy,
   type ActionContentEnforcementSupport,
   type EnforcementSupport,
   type NormalizedNativePolicy,
 } from "../src/native/policy.ts";
+import {
+  MAIN_DOCUMENT_LINK_SELECTOR,
+  MAIN_DOCUMENT_TEXT_SELECTOR,
+  readMainDocumentFrame,
+  type MainDocumentLocator,
+} from "../src/native/main-document.ts";
 import type { NativePageHandle } from "../src/native/ownership.ts";
 import {
   NativeSessionEngine,
@@ -66,6 +74,15 @@ const ACTION_CONTENT_POLICY = Object.freeze({
   allowedOrigins: ["https://fixture.invalid"],
   allowedSchemes: ["https"],
   maxOutputBytes: 16_384,
+  enforcementMode: "action-content",
+});
+
+const MAIN_DOCUMENT_POLICY = Object.freeze({
+  capabilities: ["read_main_document"],
+  allowedOrigins: ["https://fixture.invalid"],
+  allowedMainDocumentUrls: ["https://fixture.invalid/doc"],
+  allowedSchemes: ["https"],
+  maxOutputBytes: 4_096,
   enforcementMode: "action-content",
 });
 
@@ -255,10 +272,14 @@ class SyntheticDriver implements SessionDriver {
   forwardCalls = 0;
   #counter = 0;
 
+  createPage(identity: string): SyntheticPage {
+    return new SyntheticPage(identity);
+  }
+
   async createFreshPage(): Promise<{ page: NativePageHandle; identity: string }> {
     this.#counter += 1;
     const identity = `synthetic_pwpage_${this.#counter}`;
-    const page = new SyntheticPage(identity);
+    const page = this.createPage(identity);
     this.identities.set(page, identity);
     this.pages.push(page);
     return { page, identity };
@@ -316,6 +337,254 @@ class SyntheticDriver implements SessionDriver {
   }
 }
 
+class SyntheticMainDocumentLocator implements MainDocumentLocator {
+  readonly frame: SyntheticMainDocumentFrame;
+  readonly selector: string;
+  readonly index: number;
+
+  constructor(frame: SyntheticMainDocumentFrame, selector: string, index: number) {
+    this.frame = frame;
+    this.selector = selector;
+    this.index = index;
+  }
+
+  async count(): Promise<number> {
+    return this.frame.entriesFor(this.selector).length;
+  }
+
+  nth(index: number): MainDocumentLocator {
+    return new SyntheticMainDocumentLocator(this.frame, this.selector, index);
+  }
+
+  async textContent(): Promise<string | null> {
+    if (this.selector === MAIN_DOCUMENT_TEXT_SELECTOR) {
+      return this.frame.texts[this.index] ?? null;
+    }
+    if (this.selector === MAIN_DOCUMENT_LINK_SELECTOR) {
+      return this.frame.links[this.index]?.text ?? null;
+    }
+    return null;
+  }
+
+  async getAttribute(name: string): Promise<string | null> {
+    if (this.selector === MAIN_DOCUMENT_LINK_SELECTOR && name === "href") {
+      return this.frame.links[this.index]?.href ?? null;
+    }
+    return null;
+  }
+}
+
+class SyntheticMainDocumentFrame {
+  readonly page: SyntheticMainDocumentPage;
+  urlValue: string;
+  texts: string[] = [];
+  links: Array<{ href: string; text: string }> = [];
+  readonly selectors: string[] = [];
+
+  constructor(page: SyntheticMainDocumentPage, urlValue: string) {
+    this.page = page;
+    this.urlValue = urlValue;
+  }
+
+  url(): string {
+    return this.urlValue;
+  }
+
+  locator(selector: string): MainDocumentLocator {
+    this.selectors.push(selector);
+    if (selector !== MAIN_DOCUMENT_TEXT_SELECTOR && selector !== MAIN_DOCUMENT_LINK_SELECTOR) {
+      throw new Error("RAW_SECRET_UNEXPECTED_SELECTOR");
+    }
+    return new SyntheticMainDocumentLocator(this, selector, -1);
+  }
+
+  entriesFor(selector: string): unknown[] {
+    if (selector === MAIN_DOCUMENT_TEXT_SELECTOR) return this.texts;
+    if (selector === MAIN_DOCUMENT_LINK_SELECTOR) return this.links;
+    return [];
+  }
+
+  isDetached(): boolean {
+    return false;
+  }
+
+  parentFrame(): null {
+    return null;
+  }
+}
+
+class SyntheticMainDocumentPage extends SyntheticPage {
+  readonly frame: SyntheticMainDocumentFrame;
+  readonly childFrame = {
+    locatorCalls: 0,
+    isDetached: () => false,
+    parentFrame: (): null => null,
+    url: (): string => "https://third-party.invalid/embed",
+    locator: (): unknown => {
+      this.childFrame.locatorCalls += 1;
+      return new SyntheticMainDocumentLocator(this.frame, MAIN_DOCUMENT_TEXT_SELECTOR, -1);
+    },
+  };
+  readonly eventListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  gotoCalls = 0;
+  framesCalls = 0;
+  ariaCalls = 0;
+
+  constructor(identity: string) {
+    super(identity);
+    this.frame = new SyntheticMainDocumentFrame(this, "about:blank");
+  }
+
+  override setUrl(url: string): void {
+    super.setUrl(url);
+    this.frame.urlValue = url;
+    if (url === "https://fixture.invalid/doc") {
+      this.frame.texts = [
+        "Synthetic approved heading",
+        "Synthetic approved paragraph with token=RAW_SECRET_TEXT and https://denied.invalid/x?token=RAW_SECRET_URL",
+      ];
+      this.frame.links = [
+        { href: "/post/1?token=RAW_SECRET_LINK&utm=keep", text: "Approved post" },
+        { href: "https://denied.invalid/steal", text: "Denied post" },
+      ];
+    }
+  }
+
+  mainFrame(): SyntheticMainDocumentFrame {
+    return this.frame;
+  }
+
+  override frames(): Array<{
+    isDetached(): boolean;
+    parentFrame(): null;
+    url(): string;
+  }> {
+    this.framesCalls += 1;
+    return [this.frame, this.childFrame];
+  }
+
+  override async ariaSnapshotJSON(): Promise<unknown> {
+    this.ariaCalls += 1;
+    return [{ role: "main", children: [{ role: "iframe", name: "THIRD_PARTY_MARKER" }] }];
+  }
+
+  on(event: string, listener: (...args: unknown[]) => void): this {
+    let set = this.eventListeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.eventListeners.set(event, set);
+    }
+    set.add(listener);
+    return this;
+  }
+
+  off(event: string, listener: (...args: unknown[]) => void): this {
+    this.eventListeners.get(event)?.delete(listener);
+    return this;
+  }
+
+  async goto(url: string): Promise<void> {
+    this.gotoCalls += 1;
+    this.setUrl(url);
+    for (const listener of [...(this.eventListeners.get("framenavigated") ?? [])]) {
+      listener(this.frame);
+    }
+  }
+}
+
+class SyntheticMainDocumentDriver extends SyntheticDriver {
+  readonly mainDocumentCapabilities = NATIVE_MAIN_DOCUMENT_CAPABILITIES;
+  readonly #mainPolicy: NormalizedNativePolicy;
+  readMainDocumentCalls = 0;
+  #counter = 0;
+
+  constructor(policy: NormalizedNativePolicy) {
+    super();
+    this.#mainPolicy = policy;
+  }
+
+  override createPage(identity: string): SyntheticPage {
+    return new SyntheticMainDocumentPage(identity);
+  }
+
+  override async createFreshPage(): Promise<{ page: NativePageHandle; identity: string }> {
+    this.#counter += 1;
+    const identity = `synthetic_pwpage_${this.#counter}`;
+    const page = this.createPage(identity) as SyntheticMainDocumentPage;
+    this.identities.set(page, identity);
+    this.pages.push(page);
+    return { page, identity };
+  }
+
+  verifyMainDocument(
+    page: NativePageHandle,
+    options: { allowBlank?: boolean } = {},
+  ): DriverOperationResult {
+    const identity = this.identities.get(page);
+    if (!identity || this.verifyPage(page, identity) !== true) {
+      return { status: "blocked", code: "ownership_lost" };
+    }
+    const synthetic = page as unknown as SyntheticMainDocumentPage;
+    const pageUrl = synthetic.url();
+    const mainUrl = synthetic.mainFrame().url();
+    if (options.allowBlank === true && pageUrl === "about:blank" && mainUrl === "about:blank") {
+      return { status: "ok" };
+    }
+    if (
+      !evaluateMainDocumentUrl(this.#mainPolicy, pageUrl).allowed ||
+      !evaluateMainDocumentUrl(this.#mainPolicy, mainUrl).allowed ||
+      pageUrl !== mainUrl
+    ) {
+      return { status: "blocked", code: "policy_denied" };
+    }
+    return { status: "ok" };
+  }
+
+  async readMainDocument(
+    page: NativePageHandle,
+    options: { url?: string; signal?: AbortSignal },
+  ): Promise<Record<string, unknown>> {
+    this.readMainDocumentCalls += 1;
+    if (options.signal?.aborted) return { status: "cancelled" };
+    const synthetic = page as unknown as SyntheticMainDocumentPage;
+    let navigated = false;
+    if (options.url !== undefined) {
+      if (!evaluateMainDocumentUrl(this.#mainPolicy, options.url).allowed) {
+        return { status: "blocked", code: "policy_denied" };
+      }
+      await synthetic.goto(options.url);
+      navigated = true;
+    }
+    const verification = this.verifyMainDocument(page);
+    if (verification.status !== "ok") {
+      return { status: "blocked", code: verification.code ?? "policy_denied" };
+    }
+    try {
+      const extraction = await readMainDocumentFrame(synthetic.mainFrame(), this.#mainPolicy, {
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      return {
+        status: "ok",
+        url: extraction.url,
+        text: extraction.text,
+        links: extraction.links,
+        truncated: extraction.truncated,
+        navigated,
+      };
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+          ? (error as { code: string }).code
+          : "unexpected_error";
+      if (code === "cancelled") return { status: "cancelled" };
+      if (code === "policy_denied" || code === "ownership_lost") {
+        return { status: "blocked", code };
+      }
+      return { status: "failed", code };
+    }
+  }
+}
+
 function isToolResultMessage(value: unknown, toolName: string): value is {
   role: "toolResult";
   toolName: string;
@@ -348,6 +617,7 @@ interface ChildScenarioConfig {
   scenario:
     | "active"
     | "paused"
+    | "main-document"
     | "invalid-policy"
     | "unsupported-capability"
     | "activation-fail";
@@ -384,7 +654,9 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
               allowedOrigins: ["https://fixture.invalid"],
               enforcementMode: "action-content",
             }
-          : ACTION_CONTENT_POLICY;
+          : scenario === "main-document"
+            ? MAIN_DOCUMENT_POLICY
+            : ACTION_CONTENT_POLICY;
 
     const settingsManager = SettingsManager.inMemory({
       compaction: { enabled: false },
@@ -417,7 +689,7 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
     let detachCalls = 0;
     let disposeCalls = 0;
     const resourcesRef: {
-      driver: SyntheticDriver | null;
+      driver: SyntheticDriver | SyntheticMainDocumentDriver | null;
       engine: NativeSessionEngine | null;
       session: NativeSession | null;
     } = { driver: null, engine: null, session: null };
@@ -434,7 +706,10 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
         if (scenario === "activation-fail") {
           throw new Error("RAW_SECRET_ACTIVATION_DETAIL");
         }
-        const createdDriver = new SyntheticDriver();
+        const createdDriver =
+          scenario === "main-document"
+            ? new SyntheticMainDocumentDriver(validatedPolicy)
+            : new SyntheticDriver();
         const createdEngine = new NativeSessionEngine({ driver: createdDriver });
         const createdSession = await createdEngine.createSession({ policy: validatedPolicy });
         resourcesRef.driver = createdDriver;
@@ -502,8 +777,9 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
 
     const toolEvents: Array<Record<string, unknown>> = [];
     let rawResultLeak = false;
+    let thirdPartyMarkerLeak = false;
     let eventsUnsubscribe: (() => void) | null = null;
-    if (scenario === "active" || scenario === "paused") {
+    if (scenario === "active" || scenario === "paused" || scenario === "main-document") {
       eventsUnsubscribe = session.subscribe((event: any) => {
         if (event?.type !== "tool_execution_end") return;
         const result = event.result;
@@ -517,12 +793,15 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
                 .join(" ")
             : "";
         if (contentText.includes("RAW_SECRET")) rawResultLeak = true;
+        if (contentText.includes("THIRD_PARTY_MARKER")) thirdPartyMarkerLeak = true;
         toolEvents.push({
           toolName: typeof event.toolName === "string" ? event.toolName : null,
           isError: event.isError === true || result?.isError === true,
           status: typeof details?.status === "string" ? details.status : null,
           code: typeof error?.code === "string" ? error.code : null,
           operation: typeof details?.operation === "string" ? details.operation : null,
+          scope: typeof details?.scope === "string" ? details.scope : null,
+          linkCount: Array.isArray(details?.links) ? details.links.length : null,
           bytes: typeof details?.bytes === "number" ? details.bytes : null,
           truncated: typeof details?.truncated === "boolean" ? details.truncated : null,
         });
@@ -558,6 +837,13 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
       if (!resourcesRef.session) throw new Error("session not active");
       await resourcesRef.session.pause();
       await promptTool("browser_open", { url: "https://fixture.invalid/paused" });
+    } else if (scenario === "main-document") {
+      await promptTool("browser_read_main_document", { url: "https://fixture.invalid/doc" });
+      await promptTool("browser_read_main_document", {
+        url: "https://denied.invalid/secret?token=RAW_SECRET_URL",
+      });
+      await promptTool("browser_read_main_document", { selector: "#RAW_SECRET_SELECTOR" });
+      await promptTool("browser_click", { ref: "r1" });
     }
 
     if (eventsUnsubscribe) eventsUnsubscribe();
@@ -568,6 +854,12 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
 
     const activeDriver = resourcesRef.driver;
     const page = activeDriver?.pages[0] ?? null;
+    const mainDocumentPage =
+      scenario === "main-document" ? (page as unknown as SyntheticMainDocumentPage | null) : null;
+    const mainDocumentDriver =
+      scenario === "main-document"
+        ? (activeDriver as unknown as SyntheticMainDocumentDriver | null)
+        : null;
     const report = cleanupReports[0] ?? null;
     const tempFileCount = await countFiles(root);
     const summary = {
@@ -587,6 +879,7 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
       sessionFileIsNull,
       mockProviderCalls: faux.state.callCount,
       rawResultLeak,
+      thirdPartyMarkerLeak,
       toolEvents,
       snapshotRefFound: snapshotRef !== null,
       driver: activeDriver
@@ -598,6 +891,11 @@ async function runSdkChildScenario(config: ChildScenarioConfig): Promise<Record<
             closeCalls: page?.closeCalls ?? 0,
             closed: page?.closed ?? false,
             fillCount: page?.fillCount ?? 0,
+            readMainDocumentCalls: mainDocumentDriver?.readMainDocumentCalls ?? 0,
+            gotoCalls: mainDocumentPage?.gotoCalls ?? 0,
+            framesCalls: mainDocumentPage?.framesCalls ?? 0,
+            childLocatorCalls: mainDocumentPage?.childFrame.locatorCalls ?? 0,
+            ariaCalls: mainDocumentPage?.ariaCalls ?? 0,
           }
         : null,
       tempFileCount,
@@ -1179,6 +1477,63 @@ if (IS_CHILD_MODE) {
     assert.equal(cleanup.unconfirmed, false);
     assert.equal(result.sessionResourceState, "closed");
     assert.equal(result.engineDisposed, true);
+  });
+
+  test("isolated Pi SDK child dispatch reads the main document with only the read tool", async () => {
+    const { result, stdout, stderr } = await runSdkSubprocess("main-document");
+    assert.equal(stderr, "");
+    assert.equal(stdout.includes("RAW_SECRET"), false);
+    assert.equal(result.ok, true);
+    assert.equal(result.thirdPartyMarkerLeak, false);
+    assert.deepEqual(result.activeToolsBeforeBind, []);
+    assert.deepEqual(result.activeToolsAfterBind, ["browser_read_main_document"]);
+    assert.deepEqual(result.registeredNames, ["browser_read_main_document"]);
+    assert.equal(result.openCount, 1);
+    assert.equal(result.sessionPersisted, false);
+    assert.equal(result.sessionFileIsNull, true);
+    assert.equal(result.tempFileCount, 0);
+    assert.equal(result.rawResultLeak, false);
+    const driver = result.driver as Record<string, unknown>;
+    assert.equal(driver.readMainDocumentCalls, 1, "denied and malformed calls never dispatch");
+    assert.equal(driver.gotoCalls, 1);
+    assert.equal(driver.framesCalls, 0, "child frames are never enumerated");
+    assert.equal(driver.childLocatorCalls, 0, "third-party frame is never read");
+    assert.equal(driver.ariaCalls, 0, "AI snapshots with iframe content are never used");
+    assert.equal(driver.closeCalls, 1);
+    assert.equal(driver.closed, true);
+    const events = result.toolEvents as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      events.map((entry) => entry.toolName),
+      [
+        "browser_read_main_document",
+        "browser_read_main_document",
+        "browser_read_main_document",
+        "browser_click",
+      ],
+    );
+    assert.equal(events[0]?.isError, false);
+    assert.equal(events[0]?.operation, "browser_read_main_document");
+    assert.equal(events[0]?.scope, "main-document-only");
+    assert.equal(events[0]?.linkCount, 1);
+    assert.equal(typeof events[0]?.bytes === "number" && (events[0]?.bytes as number) <= 4_096, true);
+    assert.equal(events[0]?.truncated, false);
+    assert.equal(events[1]?.isError, true);
+    assert.equal(events[1]?.code, "policy_denied");
+    assert.equal(events[2]?.isError, true);
+    assert.equal(events[2]?.code, "invalid_configuration");
+    assert.equal(events[3]?.isError, true, "interaction tools are absent in main-document mode");
+    assert.equal(result.cleanupReportCount, 1);
+    assert.equal(result.detachCalls, 1);
+    assert.equal(result.disposeCalls, 1);
+    assert.deepEqual(result.blockedMessages, []);
+    const report = result.report as Record<string, unknown>;
+    assert.equal(report.closeAttempted, true);
+    assert.equal(report.closeCompleted, true);
+    assert.equal(report.detachCompleted, true);
+    const cleanup = report.cleanup as Record<string, unknown>;
+    assert.equal(cleanup.closed, 1);
+    assert.equal(cleanup.unconfirmed, false);
+    assert.equal(result.sessionResourceState, "closed");
   });
 
   test("isolated Pi SDK child preserves paused sessions on shutdown", async () => {

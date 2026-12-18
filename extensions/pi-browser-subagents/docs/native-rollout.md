@@ -2484,3 +2484,113 @@ isolation and separate-principal/VNC checks; wire child integration into
 production registration only after qualification gates and explicit approval;
 run real paired MCP/native per-agent qualification/canaries, then decide default
 switch and later legacy removal separately.
+
+## Native main-document-only read mode (local code only; base `fdb6d01`; not qualification)
+
+Status: reusable explicit opt-in read-only main-document mode added through the
+existing Playwright driver, session engine, tool layer and isolated Pi child
+extension path. Local code only; no production registration in `index.ts`, no
+real agent/config/setup edits, no live VM, external access, permission, profile
+or extension-removal changes, and no live Reddit smoke in this slice. Strict
+`pre-request` and normal `action-content` behavior remain unchanged. Existing
+temporary harnesses under `/tmp` and the pre-existing untracked
+`agents/slack/index.md` were preserved. All live gates remain blocked/pending;
+all six agents remain unqualified (`0/6`).
+
+### Policy and defaults
+
+- Explicit policy: `enforcementMode: "action-content"`,
+  `capabilities: ["read_main_document"]` (sole capability),
+  `allowedMainDocumentUrls: [exact normalized http(s) URLs]`, plus existing
+  `allowedOrigins`/`allowedSchemes`/`blockedOrigins`/`maxOutputBytes`.
+- `read_main_document` mixed with any other capability is rejected
+  `unsupported_capability`; missing/empty/malformed `allowedMainDocumentUrls`,
+  credentials, queries, fragments, non-normalized URLs, >8 URLs, non-allowed or
+  blocked origins, non-action-content mode, or `allowedMainDocumentUrls` without
+  the capability are rejected `invalid_configuration`. No existing strict or
+  action-content policy is silently downgraded or changed.
+- `src/native/main-document.ts` defaults:
+  `MAIN_DOCUMENT_READ_DEFAULTS = { navigationTimeoutMs: 15000,
+  locatorTimeoutMs: 3000, maxElements: 80, maxTextChars: 8192, maxLinks: 32,
+  maxLinkTextChars: 200, maxUrlLength: 2048 }`; fixed
+  `MAIN_DOCUMENT_TEXT_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, blockquote, figcaption, [role='heading']"`
+  and `MAIN_DOCUMENT_LINK_SELECTOR = "a[href]"`.
+- Public helpers/exports: `readMainDocumentFrame`,
+  `canonicalizeMainDocumentLink`, `boundMainDocumentExtraction`,
+  `sanitizeMainDocumentText`, `serializeMainDocumentPayload`,
+  `MainDocumentReadError`; policy `NATIVE_MAIN_DOCUMENT_CAPABILITIES`,
+  `evaluateMainDocumentUrl`, error code `main_document_changed`; driver
+  `PLAYWRIGHT_MAIN_DOCUMENT_CAPABILITIES`, `PLAYWRIGHT_MAIN_DOCUMENT_DEFAULTS`,
+  `PLAYWRIGHT_MAIN_DOCUMENT_LIMITATION`, `verifyMainDocument`,
+  `readMainDocument`; session `readMainDocument({ tabId?, url?, signal? })`;
+  tool `MAIN_DOCUMENT_TOOL_NAME = "browser_read_main_document"` with
+  `{ tabId?, url? }`; child map `browser_read_main_document -> read_main_document`.
+- Tool output content is a bounded JSON payload
+  `{ status: "ok", scope: "main-document-only", source, text,
+  links: [{ text, url }], truncated }`; details expose operation, tabId,
+  generation, scope, text, links, bytes and truncated. No refs, snapshot IDs or
+  cursors are emitted; normal sessions keep the existing 12-tool contract and
+  main-document sessions expose only `browser_read_main_document`.
+
+### Security behavior and limitations
+
+Only public `page.mainFrame()` CSS locators with the two fixed selectors are used.
+AI snapshots (which include iframe content), child-frame enumeration/reads,
+evaluation, raw CDP, screenshots, clicks, typing and form actions are never used
+or available in this mode. Owned main-frame identity and exact approved URL are
+validated before/after navigation and at each locator step; main-frame navigation
+including the same URL invalidates with `main_document_changed`; unknown/replaced
+main frame or closed page fails with `ownership_lost`; denied URL/origin/link
+fails with `policy_denied`; paused sessions deny reads and handback revalidates
+the approved main URL before returning active. Links are filtered by scheme,
+allowed/blocked origins, credentials and fragments; sensitive query parameters
+are stripped and safe public links deduplicated; text/link text redacts controls,
+out-of-policy URLs and sensitive assignments. Complete payloads are bounded by
+`policy.maxOutputBytes`; raw errors and URLs/query strings do not appear in
+results or audit records.
+
+Limitations: action/content enforcement only, not pre-request/network isolation
+(browser-generated requests and third-party frames can load before checks; frame
+content is still never read). Generic readable text/links are limited to the
+fixed heading/paragraph/list/quote/caption/anchor selectors, exact allowed
+document URLs without queries/fragments, and allowed http(s) link origins; no
+arbitrary selectors, interactions, screenshots, snapshots, frame reads or
+queries/fragments are supported. This is local synthetic evidence, not live
+qualification.
+
+### Offline verification and focused tests
+
+Added `test/main-document.test.ts` covering policy opt-in/incompatible grants,
+exact URL validation, link filtering/sensitive parameter stripping, text
+redaction, bounded payloads, actual `PlaywrightSessionDriver` + engine + tool
+positive path, third-party iframe marker exclusion, denied targets/current URL,
+same-URL and denied navigation races, replaced frame identity, raw error
+redaction, pause/handback, output bounds, and child permission gating.
+`test/native-child.test.ts` adds a separate-process isolated Pi SDK child
+scenario dispatching only `browser_read_main_document` (denied target and
+malformed args never dispatch; no iframe read/screenshot/snapshot calls; cleanup
+once). `test/*.test.ts` existing strict/action-content regressions remain
+unchanged.
+
+### Exercising through a Pi child for live Reddit (not run in this slice)
+
+In an isolated child harness outside production registration, use
+`createNativeChildPlaywrightExtension({ agent, policy, connect, ... })` (or
+`createNativeChildExtension` with a guarded `openResources`) with:
+
+```js
+{
+  enforcementMode: "action-content",
+  capabilities: ["read_main_document"],
+  allowedOrigins: ["https://www.reddit.com"],
+  allowedMainDocumentUrls: ["https://www.reddit.com/r/programming/"],
+  allowedSchemes: ["https"],
+  maxOutputBytes: 16384,
+}
+```
+
+The model then sees only `browser_read_main_document`; call it with
+`{"url":"https://www.reddit.com/r/programming/"}` on the fresh blank owned tab
+(or `{}` to re-read the current approved page). Keep any live VM smoke in a
+temporary harness with explicit guards, without editing production registration,
+agent definitions or existing `/tmp` harnesses.

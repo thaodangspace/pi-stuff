@@ -31,11 +31,13 @@ import type { Browser, BrowserContext, Page } from "playwright-core";
 import { PLAYWRIGHT_CORE_PIN, type NativeBrowserConnection } from "./connection.ts";
 import type { NativePageHandle } from "./ownership.ts";
 import {
+  evaluateMainDocumentUrl,
   evaluateNavigation,
   evaluatePageContentOrigins,
   missingActionContentEnforcement,
   missingEnforcement,
   NATIVE_ACTION_CONTENT_CAPABILITIES,
+  NATIVE_MAIN_DOCUMENT_CAPABILITIES,
   normalizeNativePolicy,
   requiredActionContentEnforcement,
   requiredEnforcement,
@@ -47,8 +49,16 @@ import {
   type NormalizedNativePolicy,
 } from "./policy.ts";
 import {
+  MAIN_DOCUMENT_READ_DEFAULTS,
+  readMainDocumentFrame,
+  MainDocumentReadError,
+  type MainDocumentFrame,
+} from "./main-document.ts";
+import {
   NativeSessionError,
   type DriverFaultKind,
+  type DriverMainDocumentReadOptions,
+  type DriverMainDocumentResult,
   type DriverOperationResult,
   type FreshPage,
   type PageGuardHandle,
@@ -67,8 +77,14 @@ export const PLAYWRIGHT_DRIVER_DEFAULTS = Object.freeze({
 
 export const PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES = NATIVE_ACTION_CONTENT_CAPABILITIES;
 
+export const PLAYWRIGHT_MAIN_DOCUMENT_CAPABILITIES = NATIVE_MAIN_DOCUMENT_CAPABILITIES;
+
 export const PLAYWRIGHT_ACTION_CONTENT_DEFAULTS = Object.freeze({
   navigationTimeoutMs: 15_000,
+});
+
+export const PLAYWRIGHT_MAIN_DOCUMENT_DEFAULTS = Object.freeze({
+  navigationTimeoutMs: MAIN_DOCUMENT_READ_DEFAULTS.navigationTimeoutMs,
 });
 
 export const PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT: Readonly<ActionContentEnforcementSupport> =
@@ -87,6 +103,9 @@ export const PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT: Readonly<ActionContentEnforc
 
 export const PLAYWRIGHT_ACTION_CONTENT_LIMITATION =
   "Action/content enforcement validates explicit navigation URLs before dispatch, rechecks actual page and relevant frame origins after navigation/redirect, immediately before individually granted ref click/type/select dispatch and before content reads, screenshot and action output, and invalidates on mutation/navigation. It is not pre-request or network isolation: browser-generated requests (including redirects, service workers, subframes and popup initial requests) can reach other origins before detection. History destinations, popups, press/scroll/wait, tab management, close, evaluation, transfers and arbitrary actions are excluded and fail closed.";
+
+export const PLAYWRIGHT_MAIN_DOCUMENT_LIMITATION =
+  "Main-document-only read mode uses fixed public mainFrame CSS locators on the exact policy-approved main document URL and never reads child-frame content, evaluates JavaScript, uses raw CDP, captures screenshots or emits interaction refs. Links are filtered by scheme/origin policy with sensitive query parameters stripped, and output is bounded. It is action/content enforcement, not pre-request or network isolation: browser-generated requests and third-party frames can still load before checks, and generic readable-text extraction is limited to fixed heading/paragraph/list/quote/caption selectors rather than arbitrary page structure or model-supplied selectors.";
 
 export interface PlaywrightEnforcementLimitation {
   readonly supported: false;
@@ -308,7 +327,11 @@ export function preflightPlaywrightDriver(policyInput: unknown): PlaywrightDrive
       message: `Playwright action/content enforcement is incomplete: ${missingActionContent.join(", ")}`,
     });
   }
-  const supportedContentCapabilities = new Set<string>(PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES);
+  const supportedContentCapabilities = new Set<string>(
+    parsed.policy.mainDocumentOnly
+      ? PLAYWRIGHT_MAIN_DOCUMENT_CAPABILITIES
+      : PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES,
+  );
   const unsupportedCapabilities = parsed.policy.capabilities.filter(
     (capability) => !supportedContentCapabilities.has(capability),
   );
@@ -391,6 +414,23 @@ function isPlaywrightPage(value: unknown): value is Page {
 
 function snapshotPageOf(page: Page): SnapshotPage {
   return page as unknown as SnapshotPage;
+}
+
+function currentFrameOf(
+  rawPage: unknown,
+  mainFrameRef: unknown,
+  pageRecord: Record<string, unknown>,
+): MainDocumentFrame {
+  let main: unknown;
+  try {
+    main = (pageRecord.mainFrame as () => unknown).call(rawPage);
+  } catch {
+    throw new MainDocumentReadError("ownership_lost", "Page identity could not be verified");
+  }
+  if (main !== mainFrameRef) {
+    throw new MainDocumentReadError("ownership_lost", "Page identity could not be verified");
+  }
+  return main as MainDocumentFrame;
 }
 
 interface PlaywrightContentState {
@@ -738,6 +778,7 @@ export class PlaywrightSessionDriver implements SessionDriver {
   readonly enforcementMode = "action-content" as const;
   readonly actionContentEnforcement = PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT;
   readonly actionContentCapabilities = PLAYWRIGHT_ACTION_CONTENT_CAPABILITIES;
+  readonly mainDocumentCapabilities = PLAYWRIGHT_MAIN_DOCUMENT_CAPABILITIES;
   readonly #policy: NormalizedNativePolicy;
   readonly #registry: PlaywrightOwnedPageRegistry;
   readonly #lifecycle: PlaywrightConnectionLifecycle;
@@ -896,6 +937,328 @@ export class PlaywrightSessionDriver implements SessionDriver {
       // Best-effort local unsubscription.
     }
     this.#lifecycle.dispose();
+  }
+
+  verifyMainDocument(
+    page: NativePageHandle,
+    options: { allowBlank?: boolean } = {},
+  ): DriverOperationResult {
+    if (!this.#policy.mainDocumentOnly) {
+      return { status: "blocked", code: "policy_denied" };
+    }
+    const rawPage = this.#ownedRawPage(page);
+    if (!rawPage) return { status: "blocked", code: "ownership_lost" };
+    const pageRecord = rawPage as unknown as Record<string, unknown>;
+    if (typeof pageRecord.mainFrame !== "function" || typeof pageRecord.url !== "function") {
+      return { status: "blocked", code: "unsupported_enforcement" };
+    }
+    let mainFrame: unknown;
+    let pageUrl: unknown;
+    try {
+      mainFrame = (pageRecord.mainFrame as () => unknown).call(rawPage);
+      pageUrl = (pageRecord.url as () => unknown).call(rawPage);
+    } catch {
+      return { status: "blocked", code: "ownership_lost" };
+    }
+    if (
+      !isRecord(mainFrame) ||
+      typeof mainFrame.url !== "function" ||
+      typeof mainFrame.locator !== "function"
+    ) {
+      return { status: "blocked", code: "ownership_lost" };
+    }
+    if (typeof mainFrame.isDetached === "function") {
+      try {
+        if ((mainFrame.isDetached as () => unknown).call(mainFrame) === true) {
+          return { status: "blocked", code: "ownership_lost" };
+        }
+      } catch {
+        return { status: "blocked", code: "ownership_lost" };
+      }
+    }
+    let mainUrl: unknown;
+    try {
+      mainUrl = (mainFrame.url as () => unknown).call(mainFrame);
+    } catch {
+      return { status: "blocked", code: "ownership_lost" };
+    }
+    if (options.allowBlank === true && pageUrl === "about:blank" && mainUrl === "about:blank") {
+      return { status: "ok" };
+    }
+    if (
+      !evaluateMainDocumentUrl(this.#policy, pageUrl).allowed ||
+      !evaluateMainDocumentUrl(this.#policy, mainUrl).allowed ||
+      pageUrl !== mainUrl
+    ) {
+      return { status: "blocked", code: "policy_denied" };
+    }
+    return { status: "ok" };
+  }
+
+  async readMainDocument(
+    page: NativePageHandle,
+    options: DriverMainDocumentReadOptions,
+  ): Promise<DriverMainDocumentResult> {
+    const signal = options?.signal;
+    if (!isRecord(options) || (signal !== undefined && !(signal instanceof AbortSignal))) {
+      return { status: "failed", code: "invalid_configuration" };
+    }
+    if (signal?.aborted) return { status: "cancelled" };
+    if (!this.#policy.mainDocumentOnly) {
+      return { status: "blocked", code: "policy_denied" };
+    }
+    const rawPage = this.#ownedRawPage(page);
+    if (!rawPage) return { status: "blocked", code: "ownership_lost" };
+    const rawRequestedUrl = (options as Record<string, unknown>).url;
+    if (rawRequestedUrl !== undefined && typeof rawRequestedUrl !== "string") {
+      return { status: "failed", code: "invalid_configuration" };
+    }
+    const requestedUrl = rawRequestedUrl as string | undefined;
+    if (requestedUrl !== undefined) {
+      const targetDecision = evaluateMainDocumentUrl(this.#policy, requestedUrl);
+      if (!targetDecision.allowed) return { status: "blocked", code: "policy_denied" };
+    }
+    const pageRecord = rawPage as unknown as Record<string, unknown>;
+    if (
+      typeof pageRecord.mainFrame !== "function" ||
+      typeof pageRecord.on !== "function" ||
+      typeof pageRecord.off !== "function" ||
+      typeof pageRecord.url !== "function"
+    ) {
+      return { status: "blocked", code: "unsupported_enforcement" };
+    }
+    let initialMain: unknown;
+    let initialMainUrl: unknown;
+    let initialPageUrl: unknown;
+    try {
+      initialMain = (pageRecord.mainFrame as () => unknown).call(rawPage);
+      if (!isRecord(initialMain) || typeof initialMain.url !== "function" || typeof initialMain.locator !== "function") {
+        return { status: "blocked", code: "ownership_lost" };
+      }
+      initialMainUrl = (initialMain.url as () => unknown).call(initialMain);
+      initialPageUrl = (pageRecord.url as () => unknown).call(rawPage);
+    } catch {
+      return { status: "blocked", code: "ownership_lost" };
+    }
+    if (requestedUrl === undefined) {
+      if (
+        typeof initialMainUrl !== "string" ||
+        typeof initialPageUrl !== "string" ||
+        initialMainUrl !== initialPageUrl ||
+        !evaluateMainDocumentUrl(this.#policy, initialMainUrl).allowed
+      ) {
+        return { status: "blocked", code: "policy_denied" };
+      }
+    } else {
+      const allowedCurrent = (value: unknown): boolean =>
+        value === "about:blank" || evaluateMainDocumentUrl(this.#policy, value).allowed;
+      if (!allowedCurrent(initialMainUrl) || !allowedCurrent(initialPageUrl)) {
+        return { status: "blocked", code: "policy_denied" };
+      }
+    }
+
+    const mainFrameRef = initialMain;
+    let navEpoch = 0;
+    let reading = false;
+    let readInvalidated = false;
+    const onNavigate = (frame: unknown): void => {
+      let currentMain: unknown = null;
+      try {
+        currentMain = (pageRecord.mainFrame as () => unknown).call(rawPage);
+      } catch {
+        currentMain = null;
+      }
+      if (frame === mainFrameRef || (currentMain !== null && frame === currentMain)) {
+        navEpoch += 1;
+        if (reading) readInvalidated = true;
+      }
+    };
+    const onClose = (): void => {
+      if (reading) readInvalidated = true;
+    };
+    const on = pageRecord.on as (event: string, listener: (...args: unknown[]) => void) => unknown;
+    const off = pageRecord.off as (event: string, listener: (...args: unknown[]) => void) => unknown;
+    try {
+      on.call(rawPage, "framenavigated", onNavigate);
+      on.call(rawPage, "close", onClose);
+    } catch {
+      try {
+        off.call(rawPage, "framenavigated", onNavigate);
+      } catch {
+        // Best-effort cleanup after partial listener registration.
+      }
+      try {
+        off.call(rawPage, "close", onClose);
+      } catch {
+        // Best-effort cleanup after partial listener registration.
+      }
+      return { status: "blocked", code: "unsupported_enforcement" };
+    }
+    try {
+      let expectedUrl: string;
+      let expectedEpoch: number;
+      let navigated = false;
+      if (requestedUrl !== undefined) {
+        const targetUrl: string = requestedUrl;
+        const gotoFn = pageRecord.goto;
+        if (typeof gotoFn !== "function") {
+          return { status: "blocked", code: "unsupported_enforcement" };
+        }
+        if (signal?.aborted) return { status: "cancelled" };
+        try {
+          await (gotoFn as (url: string, options: Record<string, unknown>) => Promise<unknown>).call(
+            rawPage,
+            targetUrl,
+            {
+              waitUntil: "domcontentloaded",
+              timeout: PLAYWRIGHT_MAIN_DOCUMENT_DEFAULTS.navigationTimeoutMs,
+              ...(signal ? { signal } : {}),
+            },
+          );
+        } catch {
+          if (signal?.aborted) return { status: "cancelled" };
+          return { status: "failed", code: "outcome_unknown" };
+        }
+        navigated = true;
+        if (signal?.aborted) return { status: "cancelled" };
+        if (this.#ownedRawPage(page) !== rawPage) {
+          return { status: "blocked", code: "ownership_lost" };
+        }
+        let currentMain: unknown;
+        let currentMainUrl: unknown;
+        let currentPageUrl: unknown;
+        try {
+          currentMain = (pageRecord.mainFrame as () => unknown).call(rawPage);
+          if (!isRecord(currentMain) || typeof currentMain.url !== "function") {
+            return { status: "blocked", code: "ownership_lost" };
+          }
+          currentMainUrl = (currentMain.url as () => unknown).call(currentMain);
+          currentPageUrl = (pageRecord.url as () => unknown).call(rawPage);
+        } catch {
+          return { status: "blocked", code: "ownership_lost" };
+        }
+        if (currentMain !== mainFrameRef) {
+          return { status: "blocked", code: "ownership_lost" };
+        }
+        if (
+          typeof currentMainUrl !== "string" ||
+          typeof currentPageUrl !== "string" ||
+          currentMainUrl !== currentPageUrl ||
+          !evaluateMainDocumentUrl(this.#policy, currentMainUrl).allowed
+        ) {
+          return { status: "blocked", code: "policy_denied" };
+        }
+        expectedUrl = currentMainUrl;
+        expectedEpoch = navEpoch;
+      } else {
+        expectedUrl = initialMainUrl as string;
+        expectedEpoch = navEpoch;
+      }
+
+      const checkState = (): void => {
+        if (signal?.aborted) {
+          throw new MainDocumentReadError("cancelled", "Main document read was cancelled");
+        }
+        if (readInvalidated || navEpoch !== expectedEpoch) {
+          throw new MainDocumentReadError(
+            "main_document_changed",
+            "Main document navigation invalidated the read",
+          );
+        }
+        if (this.#ownedRawPage(page) !== rawPage) {
+          throw new MainDocumentReadError("ownership_lost", "Page identity could not be verified");
+        }
+        let currentMain: unknown;
+        let currentMainUrl: unknown;
+        let currentPageUrl: unknown;
+        try {
+          currentMain = (pageRecord.mainFrame as () => unknown).call(rawPage);
+          if (!isRecord(currentMain) || typeof currentMain.url !== "function") {
+            throw new Error("main frame unavailable");
+          }
+          currentMainUrl = (currentMain.url as () => unknown).call(currentMain);
+          currentPageUrl = (pageRecord.url as () => unknown).call(rawPage);
+        } catch {
+          throw new MainDocumentReadError("ownership_lost", "Page identity could not be verified");
+        }
+        if (currentMain !== mainFrameRef) {
+          throw new MainDocumentReadError("ownership_lost", "Page identity could not be verified");
+        }
+        if (
+          typeof currentMainUrl !== "string" ||
+          typeof currentPageUrl !== "string" ||
+          currentMainUrl !== expectedUrl ||
+          currentPageUrl !== expectedUrl
+        ) {
+          if (
+            typeof currentMainUrl === "string" &&
+            typeof currentPageUrl === "string" &&
+            currentMainUrl === currentPageUrl &&
+            evaluateMainDocumentUrl(this.#policy, currentMainUrl).allowed
+          ) {
+            throw new MainDocumentReadError(
+              "main_document_changed",
+              "Main document navigation invalidated the read",
+            );
+          }
+          throw new MainDocumentReadError("policy_denied", "Main document URL is not approved by policy");
+        }
+        if (!evaluateMainDocumentUrl(this.#policy, currentMainUrl).allowed) {
+          throw new MainDocumentReadError("policy_denied", "Main document URL is not approved by policy");
+        }
+      };
+
+      reading = true;
+      readInvalidated = false;
+      const readEpoch = navEpoch;
+      if (readEpoch !== expectedEpoch) {
+        throw new MainDocumentReadError(
+          "main_document_changed",
+          "Main document navigation invalidated the read",
+        );
+      }
+      const extraction = await readMainDocumentFrame(
+        currentFrameOf(rawPage, mainFrameRef, pageRecord),
+        this.#policy,
+        { signal, check: checkState },
+      );
+      checkState();
+      return {
+        status: "ok",
+        url: extraction.url,
+        text: extraction.text,
+        links: extraction.links,
+        truncated: extraction.truncated,
+        navigated,
+      };
+    } catch (error) {
+      if (error instanceof MainDocumentReadError) {
+        if (error.code === "cancelled") return { status: "cancelled" };
+        if (
+          error.code === "main_document_changed" ||
+          error.code === "timeout" ||
+          error.code === "outcome_unknown" ||
+          error.code === "unexpected_error" ||
+          error.code === "connection_unavailable"
+        ) {
+          return { status: "failed", code: error.code };
+        }
+        return { status: "blocked", code: error.code };
+      }
+      return { status: "failed", code: "unexpected_error" };
+    } finally {
+      reading = false;
+      try {
+        off.call(rawPage, "framenavigated", onNavigate);
+      } catch {
+        // Best-effort local listener cleanup; no page resource is closed.
+      }
+      try {
+        off.call(rawPage, "close", onClose);
+      } catch {
+        // Best-effort local listener cleanup; no page resource is closed.
+      }
+    }
   }
 
   #ownedRawPage(page: NativePageHandle): Page | null {

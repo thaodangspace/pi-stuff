@@ -16,6 +16,10 @@ import {
   type NativeErrorCode,
 } from "./policy.ts";
 import {
+  serializeMainDocumentPayload,
+  type MainDocumentLink,
+} from "./main-document.ts";
+import {
   NATIVE_ACTION_DEFAULTS,
   NATIVE_WAIT_STATES,
   NativeSessionError,
@@ -42,7 +46,9 @@ export const NATIVE_TOOL_NAMES = Object.freeze([
   "browser_screenshot",
 ] as const);
 
-export type NativeToolName = (typeof NATIVE_TOOL_NAMES)[number];
+export const MAIN_DOCUMENT_TOOL_NAME = "browser_read_main_document" as const;
+
+export type NativeToolName = (typeof NATIVE_TOOL_NAMES)[number] | typeof MAIN_DOCUMENT_TOOL_NAME;
 
 export interface NativeToolError {
   code: NativeErrorCode;
@@ -81,6 +87,8 @@ export interface NativeToolDetails {
   selected?: number;
   mimeType?: "image/png";
   fullPage?: boolean;
+  scope?: "main-document-only";
+  links?: MainDocumentLink[];
   error?: NativeToolError;
 }
 
@@ -112,6 +120,7 @@ const RECOVERY: Readonly<Record<NativeErrorCode, string>> = Object.freeze({
   timeout: "Verify page state with a fresh snapshot before deciding whether to retry.",
   cancelled: "Operation was cancelled; do not replay it implicitly.",
   stale_ref: "Request a fresh browser_snapshot and use only its new refs or continuation cursor.",
+  main_document_changed: "Re-read the approved main document from the start; do not reuse previous output.",
   unconfirmed_cleanup: "Report unconfirmed cleanup; do not retry close blindly.",
   unexpected_error: "Report the failure without replaying; inspect page state with a fresh snapshot.",
 });
@@ -499,7 +508,82 @@ const ScreenshotParams = Type.Object({
   ),
 });
 
+const MainDocumentParams = Type.Object({
+  tabId: TabIdOptional,
+  url: Type.Optional(
+    Type.String({
+      description: "Exact policy-approved main document URL to open before reading; omit to read the current approved page",
+      minLength: 1,
+      maxLength: MAX_URL_LENGTH,
+    }),
+  ),
+});
+
+function isMainDocumentOnlyPolicy(policy: NativeSession["policy"]): boolean {
+  return policy.mainDocumentOnly === true;
+}
+
+/**
+ * Main-document-only read tool. It exposes no selector, ref, cursor or action
+ * parameters and returns bounded readable text plus verified public links; no
+ * interaction, screenshot or snapshot fallback is available in this mode.
+ */
+export function createMainDocumentToolDefinition(session: NativeSession): NativeToolDefinition {
+  return {
+    name: MAIN_DOCUMENT_TOOL_NAME,
+    label: "Browser Read Main Document",
+    description:
+      "Read bounded readable text and verified public links from the exact policy-approved main document of an owned tab only. Uses fixed main-frame CSS locators, ignores third-party frames without reading them, strips sensitive query parameters from links, and returns no refs. Never clicks, types, submits, evaluates scripts or captures screenshots.",
+    parameters: MainDocumentParams,
+    async execute(_toolCallId, params, signal) {
+      try {
+        const input = requireParams(params);
+        for (const key of Object.keys(input)) {
+          if (key !== "tabId" && key !== "url") throw invalid("Unexpected main document read argument");
+        }
+        const tabId = optionalTabId(input.tabId);
+        const url =
+          input.url === undefined ? undefined : validateString(input.url, "main document URL", MAX_URL_LENGTH, 1);
+        if (!isMainDocumentOnlyPolicy(session.policy)) {
+          throw new NativeSessionError("policy_denied", "Main-document-only read mode is not enabled");
+        }
+        const result = await session.readMainDocument({
+          ...(tabId === undefined ? {} : { tabId }),
+          ...(url === undefined ? {} : { url }),
+          ...(signal === undefined ? {} : { signal }),
+        });
+        const payload = serializeMainDocumentPayload(
+          result.source,
+          result.text,
+          result.links,
+          result.truncated,
+        );
+        const details: NativeToolDetails = {
+          status: "ok",
+          operation: MAIN_DOCUMENT_TOOL_NAME,
+          tabId: result.tabId,
+          generation: result.generation,
+          scope: "main-document-only",
+          text: result.text,
+          links: [...result.links],
+          bytes: payload.bytes,
+          truncated: result.truncated,
+        };
+        return {
+          content: [{ type: "text", text: payload.payload }],
+          details,
+        };
+      } catch (error) {
+        return errorResult(session, params, error);
+      }
+    },
+  };
+}
+
 export function createNativeToolDefinitions(session: NativeSession): NativeToolDefinition[] {
+  if (isMainDocumentOnlyPolicy(session.policy)) {
+    return [createMainDocumentToolDefinition(session)];
+  }
   const definitions: NativeToolDefinition[] = [
     {
       name: "browser_open",

@@ -18,6 +18,7 @@ export type NativeErrorCode =
   | "timeout"
   | "cancelled"
   | "stale_ref"
+  | "main_document_changed"
   | "unconfirmed_cleanup"
   | "unexpected_error";
 
@@ -36,6 +37,7 @@ export const NATIVE_CAPABILITIES = [
   "tabs",
   "close",
   "screenshot",
+  "read_main_document",
 ] as const;
 
 export type NativeCapability = (typeof NATIVE_CAPABILITIES)[number];
@@ -83,7 +85,18 @@ export const NATIVE_ACTION_CONTENT_CAPABILITIES = Object.freeze([
 
 export type NativeActionContentCapability = (typeof NATIVE_ACTION_CONTENT_CAPABILITIES)[number];
 
+/**
+ * Explicit opt-in read-only main-document mode. It is never granted implicitly
+ * and cannot be combined with any other capability; grants are rejected as
+ * incompatible rather than silently downgraded.
+ */
+export const NATIVE_MAIN_DOCUMENT_CAPABILITIES = Object.freeze(["read_main_document"] as const);
+
+export type NativeMainDocumentCapability = (typeof NATIVE_MAIN_DOCUMENT_CAPABILITIES)[number];
+
+const MAIN_DOCUMENT_CAPABILITY_SET = new Set<string>(NATIVE_MAIN_DOCUMENT_CAPABILITIES);
 const ACTION_CONTENT_CAPABILITY_SET = new Set<string>(NATIVE_ACTION_CONTENT_CAPABILITIES);
+const MAX_MAIN_DOCUMENT_URLS = 8;
 
 export const NATIVE_POLICY_DEFAULTS: Readonly<{
   allowedSchemes: readonly ("http" | "https")[];
@@ -100,6 +113,11 @@ export const NATIVE_OUTPUT_LIMITS = Object.freeze({
   maxBytes: 1_048_576,
 });
 
+export const NATIVE_MAIN_DOCUMENT_LIMITS = Object.freeze({
+  maxUrls: MAX_MAIN_DOCUMENT_URLS,
+  maxUrlLength: MAX_URL_LENGTH,
+});
+
 export interface NativePolicyInput {
   capabilities: readonly string[];
   allowedOrigins: readonly string[];
@@ -108,6 +126,8 @@ export interface NativePolicyInput {
   maxOutputBytes?: number;
   /** Omission stays strict pre-request; action/content is an explicit trusted opt-in. */
   enforcementMode?: EnforcementMode;
+  /** Explicit exact main-document URLs; only valid with read_main_document alone. */
+  allowedMainDocumentUrls?: readonly string[];
 }
 
 export interface NormalizedNativePolicy {
@@ -117,6 +137,8 @@ export interface NormalizedNativePolicy {
   readonly allowedSchemes: readonly ("http" | "https")[];
   readonly maxOutputBytes: number;
   readonly enforcementMode: EnforcementMode;
+  readonly mainDocumentOnly: boolean;
+  readonly allowedMainDocumentUrls: readonly string[];
 }
 
 export type PolicyParseResult =
@@ -328,7 +350,13 @@ export function normalizeNativePolicy(input: unknown): PolicyParseResult {
         );
         continue;
       }
-      if (enforcementMode === "action-content" && !ACTION_CONTENT_CAPABILITY_SET.has(item)) {
+      if (MAIN_DOCUMENT_CAPABILITY_SET.has(item)) {
+        if (enforcementMode !== "action-content") {
+          unsupportedCapability = true;
+          issues.push("main-document read capability requires explicit action-content enforcement");
+          continue;
+        }
+      } else if (enforcementMode === "action-content" && !ACTION_CONTENT_CAPABILITY_SET.has(item)) {
         unsupportedCapability = true;
         issues.push("capability is not supported in action/content enforcement mode");
         continue;
@@ -386,6 +414,82 @@ export function normalizeNativePolicy(input: unknown): PolicyParseResult {
     }
   }
 
+  const mainDocumentRequested = capabilities.includes("read_main_document");
+  let allowedMainDocumentUrls: string[] = [];
+  const rawMainDocumentUrls = input.allowedMainDocumentUrls;
+  if (mainDocumentRequested) {
+    if (capabilities.length !== 1) {
+      unsupportedCapability = true;
+      issues.push("main-document-only read mode does not allow other capabilities");
+    }
+    if (rawMainDocumentUrls === undefined) {
+      issues.push("allowedMainDocumentUrls is required for main-document-only read mode");
+    } else if (
+      !Array.isArray(rawMainDocumentUrls) ||
+      rawMainDocumentUrls.length === 0 ||
+      rawMainDocumentUrls.length > MAX_MAIN_DOCUMENT_URLS
+    ) {
+      issues.push("allowedMainDocumentUrls must be a bounded non-empty array");
+    } else {
+      const seenUrls = new Set<string>();
+      for (const rawUrl of rawMainDocumentUrls) {
+        if (
+          typeof rawUrl !== "string" ||
+          rawUrl.length === 0 ||
+          rawUrl.length > MAX_URL_LENGTH ||
+          /[\u0000-\u0020\u007f]/.test(rawUrl) ||
+          rawUrl.includes("\\")
+        ) {
+          issues.push("invalid allowedMainDocumentUrls entry");
+          continue;
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(rawUrl);
+        } catch {
+          issues.push("invalid allowedMainDocumentUrls entry");
+          continue;
+        }
+        if (parsed.href !== rawUrl) {
+          issues.push("allowedMainDocumentUrls entries must be exact normalized URLs");
+          continue;
+        }
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          issues.push("invalid allowedMainDocumentUrls entry");
+          continue;
+        }
+        if (parsed.username !== "" || parsed.password !== "") {
+          issues.push("invalid allowedMainDocumentUrls entry");
+          continue;
+        }
+        if (parsed.search !== "" || parsed.hash !== "") {
+          issues.push("allowedMainDocumentUrls entries cannot include query strings or fragments");
+          continue;
+        }
+        const scheme = parsed.protocol === "https:" ? "https" : "http";
+        if (!allowedSchemes.includes(scheme)) {
+          issues.push("allowedMainDocumentUrls entry scheme is not permitted");
+          continue;
+        }
+        if (compiledMatches(blockedOrigins, parsed, scheme)) {
+          issues.push("allowedMainDocumentUrls entry origin is blocked");
+          continue;
+        }
+        if (!compiledMatches(allowedOrigins, parsed, scheme)) {
+          issues.push("allowedMainDocumentUrls entry origin is not permitted");
+          continue;
+        }
+        if (seenUrls.has(rawUrl)) continue;
+        seenUrls.add(rawUrl);
+        allowedMainDocumentUrls.push(rawUrl);
+      }
+    }
+  } else if (rawMainDocumentUrls !== undefined) {
+    if (!Array.isArray(rawMainDocumentUrls) || rawMainDocumentUrls.length > 0) {
+      issues.push("allowedMainDocumentUrls requires the explicit read_main_document capability");
+    }
+  }
+
   if (issues.length > 0) {
     return {
       ok: false,
@@ -394,6 +498,8 @@ export function normalizeNativePolicy(input: unknown): PolicyParseResult {
     };
   }
 
+  const mainDocumentOnly =
+    capabilities.length === 1 && capabilities[0] === "read_main_document";
   const policy: NormalizedNativePolicy = {
     capabilities: Object.freeze([...capabilities]),
     allowedOrigins: Object.freeze([...allowedOrigins]),
@@ -401,6 +507,8 @@ export function normalizeNativePolicy(input: unknown): PolicyParseResult {
     allowedSchemes: Object.freeze([...allowedSchemes]),
     maxOutputBytes,
     enforcementMode,
+    mainDocumentOnly,
+    allowedMainDocumentUrls: Object.freeze([...allowedMainDocumentUrls]),
   };
   return { ok: true, policy: Object.freeze(policy) };
 }
@@ -511,6 +619,49 @@ export function evaluateDocumentOrigin(policy: NormalizedNativePolicy, url: unkn
     capabilities: Object.freeze(probeCapabilities),
   };
   return evaluateNavigation(probePolicy, url);
+}
+
+/**
+ * Validate an exact policy-approved main document URL for main-document-only
+ * read mode. Denials stay generic and never echo the URL or query string.
+ */
+export function evaluateMainDocumentUrl(
+  policy: NormalizedNativePolicy,
+  url: unknown,
+): PolicyDecision {
+  if (!policy.mainDocumentOnly) {
+    return denied("Main-document-only read mode is not enabled");
+  }
+  if (
+    typeof url !== "string" ||
+    url.length === 0 ||
+    url.length > MAX_URL_LENGTH ||
+    /[\u0000-\u0020\u007f]/.test(url) ||
+    url.includes("\\")
+  ) {
+    return denied("URL is not an approved main document");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return denied("URL is not an approved main document");
+  }
+  if (
+    parsed.href !== url ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return denied("URL is not an approved main document");
+  }
+  if (!policy.allowedMainDocumentUrls.includes(url)) {
+    return denied("URL is not an approved main document");
+  }
+  const allowed = allowUrl(policy, url);
+  if (!allowed.allowed) return denied("URL is not an approved main document");
+  return { allowed: true, normalizedUrl: url, origin: parsed.origin };
 }
 
 export interface PageContentOriginInput {
