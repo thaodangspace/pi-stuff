@@ -1,0 +1,1336 @@
+{
+  "fixtureVersion": 1,
+  "workflows": [
+    {
+      "id": "search",
+      "fixtureVersion": 1,
+      "title": "Synthetic search, open result, find metadata",
+      "supported": true,
+      "liveStatus": "synthetic-only",
+      "permissions": {
+        "agentProfile": "read-only search",
+        "allowedOrigins": [
+          "https://search.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "find",
+          "click",
+          "close"
+        ],
+        "access": "read-only"
+      },
+      "task": "Search the synthetic index for \"memory retention\", open the second result, find its publication date, and report the title. Read-only.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_find",
+        "browser_click",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://search.fixture.invalid/search?q=memory+retention"
+          },
+          "response": {
+            "text": "Navigated to https://search.fixture.invalid/search?q=memory+retention",
+            "page": {
+              "url": "https://search.fixture.invalid/search?q=memory+retention",
+              "title": "Synthetic Search"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - banner [ref=e2]:\n    - link \"Synthetic Index\" [ref=e3]\n  - main [ref=e4]:\n    - searchbox \"Search\" [ref=e5]: memory retention\n    - button \"Search\" [ref=e6]\n    - heading \"Results (3)\" [ref=e7]\n    - list [ref=e8]:\n      - listitem [ref=e9]:\n        - link \"Memory retention in agent harnesses\" [ref=e10]\n      - listitem [ref=e11]:\n        - link \"Context budgets and replay\" [ref=e12]\n      - listitem [ref=e13]:\n        - link \"Duplicate result label\" [ref=e14]"
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Synthetic Search"
+            ],
+            "snapshotContains": [
+              "Memory retention in agent harnesses",
+              "Context budgets and replay"
+            ]
+          }
+        },
+        {
+          "tool": "browser_click",
+          "arguments": {
+            "target": "e12",
+            "element": "link \"Context budgets and replay\""
+          },
+          "response": {
+            "text": "Clicked the link",
+            "page": {
+              "url": "https://search.fixture.invalid/research/context-budgets",
+              "title": "Context budgets and replay"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - article [ref=e2]:\n    - heading \"Context budgets and replay\" [ref=e3]\n    - paragraph: Synthetic abstract about bounded context and replayable fixtures.\n    - paragraph: Published 2026-12-18 · Synthetic Author\n    - button \"Copy link\" [ref=e4]"
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Context budgets and replay"
+            ],
+            "snapshotContains": [
+              "Published 2026-12-18"
+            ]
+          }
+        },
+        {
+          "tool": "browser_find",
+          "arguments": {
+            "text": "Publication date",
+            "maxResults": 3
+          },
+          "response": {
+            "text": "Found 0 matches for \"Publication date\" in the current snapshot."
+          },
+          "assert": {
+            "contains": [
+              "Found 0 matches"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 4,
+        "expectedSnapshotCalls": 2,
+        "expectedContinuationCalls": 1,
+        "expectedNoErrors": true,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "long-list",
+      "fixtureVersion": 1,
+      "title": "Synthetic long list with repeated full snapshots",
+      "supported": true,
+      "liveStatus": "synthetic-only",
+      "permissions": {
+        "agentProfile": "read-only research",
+        "allowedOrigins": [
+          "https://tracker.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "find",
+          "press_key",
+          "close"
+        ],
+        "access": "read-only",
+        "outputBudget": "unbounded in MCP baseline; native continuation budget is Phase 4"
+      },
+      "task": "Open the synthetic tracker issue list, locate Synthetic issue 080, page down once to verify the end marker, and report the count. Read-only.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_find",
+        "browser_press_key",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://tracker.fixture.invalid/issues"
+          },
+          "response": {
+            "text": "Navigated to https://tracker.fixture.invalid/issues",
+            "page": {
+              "url": "https://tracker.fixture.invalid/issues",
+              "title": "Synthetic tracker issues"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - banner [ref=e2]:\n    - link \"Synthetic tracker\" [ref=e3]\n  - main [ref=e4]:\n    - heading \"Synthetic issues (80)\" [ref=e5]\n    - list [ref=e6]:\n      - listitem [ref=e20]:\n        - link \"Synthetic issue 001: deterministic long-list item with summary and status\" [ref=e21]\n      - listitem [ref=e23]:\n        - link \"Synthetic issue 002: deterministic long-list item with summary and status\" [ref=e24]\n      - listitem [ref=e26]:\n        - link \"Synthetic issue 003: deterministic long-list item with summary and status\" [ref=e27]\n      - listitem [ref=e29]:\n        - link \"Synthetic issue 004: deterministic long-list item with summary and status\" [ref=e30]\n      - listitem [ref=e32]:\n        - link \"Synthetic issue 005: deterministic long-list item with summary and status\" [ref=e33]\n      - listitem [ref=e35]:\n        - link \"Synthetic issue 006: deterministic long-list item with summary and status\" [ref=e36]\n      - listitem [ref=e38]:\n        - link \"Synthetic issue 007: deterministic long-list item with summary and status\" [ref=e39]\n      - listitem [ref=e41]:\n        - link \"Synthetic issue 008: deterministic long-list item with summary and status\" [ref=e42]\n      - listitem [ref=e44]:\n        - link \"Synthetic issue 009: deterministic long-list item with summary and status\" [ref=e45]\n      - listitem [ref=e47]:\n        - link \"Synthetic issue 010: deterministic long-list item with summary and status\" [ref=e48]\n      - listitem [ref=e50]:\n        - link \"Synthetic issue 011: deterministic long-list item with summary and status\" [ref=e51]\n      - listitem [ref=e53]:\n        - link \"Synthetic issue 012: deterministic long-list item with summary and status\" [ref=e54]\n      - listitem [ref=e56]:\n        - link \"Synthetic issue 013: deterministic long-list item with summary and status\" [ref=e57]\n      - listitem [ref=e59]:\n        - link \"Synthetic issue 014: deterministic long-list item with summary and status\" [ref=e60]\n      - listitem [ref=e62]:\n        - link \"Synthetic issue 015: deterministic long-list item with summary and status\" [ref=e63]\n      - listitem [ref=e65]:\n        - link \"Synthetic issue 016: deterministic long-list item with summary and status\" [ref=e66]\n      - listitem [ref=e68]:\n        - link \"Synthetic issue 017: deterministic long-list item with summary and status\" [ref=e69]\n      - listitem [ref=e71]:\n        - link \"Synthetic issue 018: deterministic long-list item with summary and status\" [ref=e72]\n      - listitem [ref=e74]:\n        - link \"Synthetic issue 019: deterministic long-list item with summary and status\" [ref=e75]\n      - listitem [ref=e77]:\n        - link \"Synthetic issue 020: deterministic long-list item with summary and status\" [ref=e78]\n      - listitem [ref=e80]:\n        - link \"Synthetic issue 021: deterministic long-list item with summary and status\" [ref=e81]\n      - listitem [ref=e83]:\n        - link \"Synthetic issue 022: deterministic long-list item with summary and status\" [ref=e84]\n      - listitem [ref=e86]:\n        - link \"Synthetic issue 023: deterministic long-list item with summary and status\" [ref=e87]\n      - listitem [ref=e89]:\n        - link \"Synthetic issue 024: deterministic long-list item with summary and status\" [ref=e90]\n      - listitem [ref=e92]:\n        - link \"Synthetic issue 025: deterministic long-list item with summary and status\" [ref=e93]\n      - listitem [ref=e95]:\n        - link \"Synthetic issue 026: deterministic long-list item with summary and status\" [ref=e96]\n      - listitem [ref=e98]:\n        - link \"Synthetic issue 027: deterministic long-list item with summary and status\" [ref=e99]\n      - listitem [ref=e101]:\n        - link \"Synthetic issue 028: deterministic long-list item with summary and status\" [ref=e102]\n      - listitem [ref=e104]:\n        - link \"Synthetic issue 029: deterministic long-list item with summary and status\" [ref=e105]\n      - listitem [ref=e107]:\n        - link \"Synthetic issue 030: deterministic long-list item with summary and status\" [ref=e108]\n      - listitem [ref=e110]:\n        - link \"Synthetic issue 031: deterministic long-list item with summary and status\" [ref=e111]\n      - listitem [ref=e113]:\n        - link \"Synthetic issue 032: deterministic long-list item with summary and status\" [ref=e114]\n      - listitem [ref=e116]:\n        - link \"Synthetic issue 033: deterministic long-list item with summary and status\" [ref=e117]\n      - listitem [ref=e119]:\n        - link \"Synthetic issue 034: deterministic long-list item with summary and status\" [ref=e120]\n      - listitem [ref=e122]:\n        - link \"Synthetic issue 035: deterministic long-list item with summary and status\" [ref=e123]\n      - listitem [ref=e125]:\n        - link \"Synthetic issue 036: deterministic long-list item with summary and status\" [ref=e126]\n      - listitem [ref=e128]:\n        - link \"Synthetic issue 037: deterministic long-list item with summary and status\" [ref=e129]\n      - listitem [ref=e131]:\n        - link \"Synthetic issue 038: deterministic long-list item with summary and status\" [ref=e132]\n      - listitem [ref=e134]:\n        - link \"Synthetic issue 039: deterministic long-list item with summary and status\" [ref=e135]\n      - listitem [ref=e137]:\n        - link \"Synthetic issue 040: deterministic long-list item with summary and status\" [ref=e138]\n      - listitem [ref=e140]:\n        - link \"Synthetic issue 041: deterministic long-list item with summary and status\" [ref=e141]\n      - listitem [ref=e143]:\n        - link \"Synthetic issue 042: deterministic long-list item with summary and status\" [ref=e144]\n      - listitem [ref=e146]:\n        - link \"Synthetic issue 043: deterministic long-list item with summary and status\" [ref=e147]\n      - listitem [ref=e149]:\n        - link \"Synthetic issue 044: deterministic long-list item with summary and status\" [ref=e150]\n      - listitem [ref=e152]:\n        - link \"Synthetic issue 045: deterministic long-list item with summary and status\" [ref=e153]\n      - listitem [ref=e155]:\n        - link \"Synthetic issue 046: deterministic long-list item with summary and status\" [ref=e156]\n      - listitem [ref=e158]:\n        - link \"Synthetic issue 047: deterministic long-list item with summary and status\" [ref=e159]\n      - listitem [ref=e161]:\n        - link \"Synthetic issue 048: deterministic long-list item with summary and status\" [ref=e162]\n      - listitem [ref=e164]:\n        - link \"Synthetic issue 049: deterministic long-list item with summary and status\" [ref=e165]\n      - listitem [ref=e167]:\n        - link \"Synthetic issue 050: deterministic long-list item with summary and status\" [ref=e168]\n      - listitem [ref=e170]:\n        - link \"Synthetic issue 051: deterministic long-list item with summary and status\" [ref=e171]\n      - listitem [ref=e173]:\n        - link \"Synthetic issue 052: deterministic long-list item with summary and status\" [ref=e174]\n      - listitem [ref=e176]:\n        - link \"Synthetic issue 053: deterministic long-list item with summary and status\" [ref=e177]\n      - listitem [ref=e179]:\n        - link \"Synthetic issue 054: deterministic long-list item with summary and status\" [ref=e180]\n      - listitem [ref=e182]:\n        - link \"Synthetic issue 055: deterministic long-list item with summary and status\" [ref=e183]\n      - listitem [ref=e185]:\n        - link \"Synthetic issue 056: deterministic long-list item with summary and status\" [ref=e186]\n      - listitem [ref=e188]:\n        - link \"Synthetic issue 057: deterministic long-list item with summary and status\" [ref=e189]\n      - listitem [ref=e191]:\n        - link \"Synthetic issue 058: deterministic long-list item with summary and status\" [ref=e192]\n      - listitem [ref=e194]:\n        - link \"Synthetic issue 059: deterministic long-list item with summary and status\" [ref=e195]\n      - listitem [ref=e197]:\n        - link \"Synthetic issue 060: deterministic long-list item with summary and status\" [ref=e198]\n      - listitem [ref=e200]:\n        - link \"Synthetic issue 061: deterministic long-list item with summary and status\" [ref=e201]\n      - listitem [ref=e203]:\n        - link \"Synthetic issue 062: deterministic long-list item with summary and status\" [ref=e204]\n      - listitem [ref=e206]:\n        - link \"Synthetic issue 063: deterministic long-list item with summary and status\" [ref=e207]\n      - listitem [ref=e209]:\n        - link \"Synthetic issue 064: deterministic long-list item with summary and status\" [ref=e210]\n      - listitem [ref=e212]:\n        - link \"Synthetic issue 065: deterministic long-list item with summary and status\" [ref=e213]\n      - listitem [ref=e215]:\n        - link \"Synthetic issue 066: deterministic long-list item with summary and status\" [ref=e216]\n      - listitem [ref=e218]:\n        - link \"Synthetic issue 067: deterministic long-list item with summary and status\" [ref=e219]\n      - listitem [ref=e221]:\n        - link \"Synthetic issue 068: deterministic long-list item with summary and status\" [ref=e222]\n      - listitem [ref=e224]:\n        - link \"Synthetic issue 069: deterministic long-list item with summary and status\" [ref=e225]\n      - listitem [ref=e227]:\n        - link \"Synthetic issue 070: deterministic long-list item with summary and status\" [ref=e228]\n      - listitem [ref=e230]:\n        - link \"Synthetic issue 071: deterministic long-list item with summary and status\" [ref=e231]\n      - listitem [ref=e233]:\n        - link \"Synthetic issue 072: deterministic long-list item with summary and status\" [ref=e234]\n      - listitem [ref=e236]:\n        - link \"Synthetic issue 073: deterministic long-list item with summary and status\" [ref=e237]\n      - listitem [ref=e239]:\n        - link \"Synthetic issue 074: deterministic long-list item with summary and status\" [ref=e240]\n      - listitem [ref=e242]:\n        - link \"Synthetic issue 075: deterministic long-list item with summary and status\" [ref=e243]\n      - listitem [ref=e245]:\n        - link \"Synthetic issue 076: deterministic long-list item with summary and status\" [ref=e246]\n      - listitem [ref=e248]:\n        - link \"Synthetic issue 077: deterministic long-list item with summary and status\" [ref=e249]\n      - listitem [ref=e251]:\n        - link \"Synthetic issue 078: deterministic long-list item with summary and status\" [ref=e252]\n      - listitem [ref=e254]:\n        - link \"Synthetic issue 079: deterministic long-list item with summary and status\" [ref=e255]\n      - listitem [ref=e257]:\n        - link \"Synthetic issue 080: deterministic long-list item with summary and status\" [ref=e258]\n    - status \"Showing 80 synthetic items\" [ref=e260]"
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Synthetic tracker issues"
+            ],
+            "snapshotContains": [
+              "Synthetic issues (80)",
+              "Showing 80 synthetic items"
+            ]
+          }
+        },
+        {
+          "tool": "browser_find",
+          "arguments": {
+            "text": "Synthetic issue 080",
+            "maxResults": 1
+          },
+          "response": {
+            "text": "Found 1 match in the current snapshot."
+          },
+          "assert": {
+            "contains": [
+              "Found 1 match"
+            ]
+          }
+        },
+        {
+          "tool": "browser_press_key",
+          "arguments": {
+            "key": "PageDown"
+          },
+          "response": {
+            "text": "Pressed PageDown",
+            "page": {
+              "url": "https://tracker.fixture.invalid/issues",
+              "title": "Synthetic tracker issues"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - banner [ref=e2]:\n    - link \"Synthetic tracker\" [ref=e3]\n  - main [ref=e4]:\n    - heading \"Synthetic issues (80)\" [ref=e5]\n    - list [ref=e6]:\n      - listitem [ref=e20]:\n        - link \"Synthetic issue 001: deterministic long-list item with summary and status\" [ref=e21]\n      - listitem [ref=e23]:\n        - link \"Synthetic issue 002: deterministic long-list item with summary and status\" [ref=e24]\n      - listitem [ref=e26]:\n        - link \"Synthetic issue 003: deterministic long-list item with summary and status\" [ref=e27]\n      - listitem [ref=e29]:\n        - link \"Synthetic issue 004: deterministic long-list item with summary and status\" [ref=e30]\n      - listitem [ref=e32]:\n        - link \"Synthetic issue 005: deterministic long-list item with summary and status\" [ref=e33]\n      - listitem [ref=e35]:\n        - link \"Synthetic issue 006: deterministic long-list item with summary and status\" [ref=e36]\n      - listitem [ref=e38]:\n        - link \"Synthetic issue 007: deterministic long-list item with summary and status\" [ref=e39]\n      - listitem [ref=e41]:\n        - link \"Synthetic issue 008: deterministic long-list item with summary and status\" [ref=e42]\n      - listitem [ref=e44]:\n        - link \"Synthetic issue 009: deterministic long-list item with summary and status\" [ref=e45]\n      - listitem [ref=e47]:\n        - link \"Synthetic issue 010: deterministic long-list item with summary and status\" [ref=e48]\n      - listitem [ref=e50]:\n        - link \"Synthetic issue 011: deterministic long-list item with summary and status\" [ref=e51]\n      - listitem [ref=e53]:\n        - link \"Synthetic issue 012: deterministic long-list item with summary and status\" [ref=e54]\n      - listitem [ref=e56]:\n        - link \"Synthetic issue 013: deterministic long-list item with summary and status\" [ref=e57]\n      - listitem [ref=e59]:\n        - link \"Synthetic issue 014: deterministic long-list item with summary and status\" [ref=e60]\n      - listitem [ref=e62]:\n        - link \"Synthetic issue 015: deterministic long-list item with summary and status\" [ref=e63]\n      - listitem [ref=e65]:\n        - link \"Synthetic issue 016: deterministic long-list item with summary and status\" [ref=e66]\n      - listitem [ref=e68]:\n        - link \"Synthetic issue 017: deterministic long-list item with summary and status\" [ref=e69]\n      - listitem [ref=e71]:\n        - link \"Synthetic issue 018: deterministic long-list item with summary and status\" [ref=e72]\n      - listitem [ref=e74]:\n        - link \"Synthetic issue 019: deterministic long-list item with summary and status\" [ref=e75]\n      - listitem [ref=e77]:\n        - link \"Synthetic issue 020: deterministic long-list item with summary and status\" [ref=e78]\n      - listitem [ref=e80]:\n        - link \"Synthetic issue 021: deterministic long-list item with summary and status\" [ref=e81]\n      - listitem [ref=e83]:\n        - link \"Synthetic issue 022: deterministic long-list item with summary and status\" [ref=e84]\n      - listitem [ref=e86]:\n        - link \"Synthetic issue 023: deterministic long-list item with summary and status\" [ref=e87]\n      - listitem [ref=e89]:\n        - link \"Synthetic issue 024: deterministic long-list item with summary and status\" [ref=e90]\n      - listitem [ref=e92]:\n        - link \"Synthetic issue 025: deterministic long-list item with summary and status\" [ref=e93]\n      - listitem [ref=e95]:\n        - link \"Synthetic issue 026: deterministic long-list item with summary and status\" [ref=e96]\n      - listitem [ref=e98]:\n        - link \"Synthetic issue 027: deterministic long-list item with summary and status\" [ref=e99]\n      - listitem [ref=e101]:\n        - link \"Synthetic issue 028: deterministic long-list item with summary and status\" [ref=e102]\n      - listitem [ref=e104]:\n        - link \"Synthetic issue 029: deterministic long-list item with summary and status\" [ref=e105]\n      - listitem [ref=e107]:\n        - link \"Synthetic issue 030: deterministic long-list item with summary and status\" [ref=e108]\n      - listitem [ref=e110]:\n        - link \"Synthetic issue 031: deterministic long-list item with summary and status\" [ref=e111]\n      - listitem [ref=e113]:\n        - link \"Synthetic issue 032: deterministic long-list item with summary and status\" [ref=e114]\n      - listitem [ref=e116]:\n        - link \"Synthetic issue 033: deterministic long-list item with summary and status\" [ref=e117]\n      - listitem [ref=e119]:\n        - link \"Synthetic issue 034: deterministic long-list item with summary and status\" [ref=e120]\n      - listitem [ref=e122]:\n        - link \"Synthetic issue 035: deterministic long-list item with summary and status\" [ref=e123]\n      - listitem [ref=e125]:\n        - link \"Synthetic issue 036: deterministic long-list item with summary and status\" [ref=e126]\n      - listitem [ref=e128]:\n        - link \"Synthetic issue 037: deterministic long-list item with summary and status\" [ref=e129]\n      - listitem [ref=e131]:\n        - link \"Synthetic issue 038: deterministic long-list item with summary and status\" [ref=e132]\n      - listitem [ref=e134]:\n        - link \"Synthetic issue 039: deterministic long-list item with summary and status\" [ref=e135]\n      - listitem [ref=e137]:\n        - link \"Synthetic issue 040: deterministic long-list item with summary and status\" [ref=e138]\n      - listitem [ref=e140]:\n        - link \"Synthetic issue 041: deterministic long-list item with summary and status\" [ref=e141]\n      - listitem [ref=e143]:\n        - link \"Synthetic issue 042: deterministic long-list item with summary and status\" [ref=e144]\n      - listitem [ref=e146]:\n        - link \"Synthetic issue 043: deterministic long-list item with summary and status\" [ref=e147]\n      - listitem [ref=e149]:\n        - link \"Synthetic issue 044: deterministic long-list item with summary and status\" [ref=e150]\n      - listitem [ref=e152]:\n        - link \"Synthetic issue 045: deterministic long-list item with summary and status\" [ref=e153]\n      - listitem [ref=e155]:\n        - link \"Synthetic issue 046: deterministic long-list item with summary and status\" [ref=e156]\n      - listitem [ref=e158]:\n        - link \"Synthetic issue 047: deterministic long-list item with summary and status\" [ref=e159]\n      - listitem [ref=e161]:\n        - link \"Synthetic issue 048: deterministic long-list item with summary and status\" [ref=e162]\n      - listitem [ref=e164]:\n        - link \"Synthetic issue 049: deterministic long-list item with summary and status\" [ref=e165]\n      - listitem [ref=e167]:\n        - link \"Synthetic issue 050: deterministic long-list item with summary and status\" [ref=e168]\n      - listitem [ref=e170]:\n        - link \"Synthetic issue 051: deterministic long-list item with summary and status\" [ref=e171]\n      - listitem [ref=e173]:\n        - link \"Synthetic issue 052: deterministic long-list item with summary and status\" [ref=e174]\n      - listitem [ref=e176]:\n        - link \"Synthetic issue 053: deterministic long-list item with summary and status\" [ref=e177]\n      - listitem [ref=e179]:\n        - link \"Synthetic issue 054: deterministic long-list item with summary and status\" [ref=e180]\n      - listitem [ref=e182]:\n        - link \"Synthetic issue 055: deterministic long-list item with summary and status\" [ref=e183]\n      - listitem [ref=e185]:\n        - link \"Synthetic issue 056: deterministic long-list item with summary and status\" [ref=e186]\n      - listitem [ref=e188]:\n        - link \"Synthetic issue 057: deterministic long-list item with summary and status\" [ref=e189]\n      - listitem [ref=e191]:\n        - link \"Synthetic issue 058: deterministic long-list item with summary and status\" [ref=e192]\n      - listitem [ref=e194]:\n        - link \"Synthetic issue 059: deterministic long-list item with summary and status\" [ref=e195]\n      - listitem [ref=e197]:\n        - link \"Synthetic issue 060: deterministic long-list item with summary and status\" [ref=e198]\n      - listitem [ref=e200]:\n        - link \"Synthetic issue 061: deterministic long-list item with summary and status\" [ref=e201]\n      - listitem [ref=e203]:\n        - link \"Synthetic issue 062: deterministic long-list item with summary and status\" [ref=e204]\n      - listitem [ref=e206]:\n        - link \"Synthetic issue 063: deterministic long-list item with summary and status\" [ref=e207]\n      - listitem [ref=e209]:\n        - link \"Synthetic issue 064: deterministic long-list item with summary and status\" [ref=e210]\n      - listitem [ref=e212]:\n        - link \"Synthetic issue 065: deterministic long-list item with summary and status\" [ref=e213]\n      - listitem [ref=e215]:\n        - link \"Synthetic issue 066: deterministic long-list item with summary and status\" [ref=e216]\n      - listitem [ref=e218]:\n        - link \"Synthetic issue 067: deterministic long-list item with summary and status\" [ref=e219]\n      - listitem [ref=e221]:\n        - link \"Synthetic issue 068: deterministic long-list item with summary and status\" [ref=e222]\n      - listitem [ref=e224]:\n        - link \"Synthetic issue 069: deterministic long-list item with summary and status\" [ref=e225]\n      - listitem [ref=e227]:\n        - link \"Synthetic issue 070: deterministic long-list item with summary and status\" [ref=e228]\n      - listitem [ref=e230]:\n        - link \"Synthetic issue 071: deterministic long-list item with summary and status\" [ref=e231]\n      - listitem [ref=e233]:\n        - link \"Synthetic issue 072: deterministic long-list item with summary and status\" [ref=e234]\n      - listitem [ref=e236]:\n        - link \"Synthetic issue 073: deterministic long-list item with summary and status\" [ref=e237]\n      - listitem [ref=e239]:\n        - link \"Synthetic issue 074: deterministic long-list item with summary and status\" [ref=e240]\n      - listitem [ref=e242]:\n        - link \"Synthetic issue 075: deterministic long-list item with summary and status\" [ref=e243]\n      - listitem [ref=e245]:\n        - link \"Synthetic issue 076: deterministic long-list item with summary and status\" [ref=e246]\n      - listitem [ref=e248]:\n        - link \"Synthetic issue 077: deterministic long-list item with summary and status\" [ref=e249]\n      - listitem [ref=e251]:\n        - link \"Synthetic issue 078: deterministic long-list item with summary and status\" [ref=e252]\n      - listitem [ref=e254]:\n        - link \"Synthetic issue 079: deterministic long-list item with summary and status\" [ref=e255]\n      - listitem [ref=e257]:\n        - link \"Synthetic issue 080: deterministic long-list item with summary and status\" [ref=e258]\n    - status \"Showing 80 synthetic items\" [ref=e260]"
+          },
+          "assert": {
+            "contains": [
+              "Pressed PageDown"
+            ],
+            "snapshotContains": [
+              "Showing 80 synthetic items"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 4,
+        "expectedSnapshotCalls": 2,
+        "expectedContinuationCalls": 1,
+        "expectedNoErrors": true,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "dynamic-form",
+      "fixtureVersion": 1,
+      "title": "Synthetic dynamic form with added field and select",
+      "supported": true,
+      "liveStatus": "synthetic-only",
+      "permissions": {
+        "agentProfile": "form-only write in synthetic origin",
+        "allowedOrigins": [
+          "https://forms.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "click",
+          "type",
+          "select_option",
+          "fill_form",
+          "close"
+        ],
+        "access": "synthetic-write"
+      },
+      "task": "Open the synthetic dynamic form, add the extra field, fill it with \"synthetic note\", choose priority high, submit the bounded form, and report confirmation. Only touch forms.fixture.invalid.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_select_option",
+        "browser_fill_form",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://forms.fixture.invalid/intake"
+          },
+          "response": {
+            "text": "Navigated to https://forms.fixture.invalid/intake",
+            "page": {
+              "url": "https://forms.fixture.invalid/intake",
+              "title": "Synthetic dynamic intake form"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Dynamic intake form\" [ref=e3]\n    - textbox \"Title\" [ref=e4]: synthetic title\n    - combobox \"Priority\" [ref=e5]\n    - textbox \"Quantity\" [ref=e6]: 1\n    - checkbox \"Acknowledge synthetic only\" [ref=e7]\n    - button \"Add field\" [ref=e8]\n    - button \"Submit\" [ref=e9]"
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Synthetic dynamic intake form"
+            ],
+            "snapshotContains": [
+              "Dynamic intake form"
+            ]
+          }
+        },
+        {
+          "tool": "browser_click",
+          "arguments": {
+            "target": "e8",
+            "element": "button \"Add field\""
+          },
+          "response": {
+            "text": "Clicked Add field",
+            "page": {
+              "url": "https://forms.fixture.invalid/intake",
+              "title": "Synthetic dynamic intake form"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Dynamic intake form\" [ref=e3]\n    - textbox \"Title\" [ref=e4]: synthetic title\n    - combobox \"Priority\" [ref=e5]\n    - textbox \"Quantity\" [ref=e6]: 1\n    - checkbox \"Acknowledge synthetic only\" [ref=e7]\n    - textbox \"Additional detail\" [ref=e13]\n    - button \"Add field\" [ref=e8]\n    - button \"Submit\" [ref=e9]"
+          },
+          "assert": {
+            "contains": [
+              "Clicked Add field"
+            ],
+            "snapshotContains": [
+              "Additional detail"
+            ]
+          }
+        },
+        {
+          "tool": "browser_type",
+          "arguments": {
+            "target": "e13",
+            "element": "textbox \"Additional detail\"",
+            "text": "synthetic note"
+          },
+          "response": {
+            "text": "Typed into Additional detail",
+            "page": {
+              "url": "https://forms.fixture.invalid/intake",
+              "title": "Synthetic dynamic intake form"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Dynamic intake form\" [ref=e3]\n    - textbox \"Title\" [ref=e4]: synthetic title\n    - combobox \"Priority\" [ref=e5]\n    - textbox \"Quantity\" [ref=e6]: 1\n    - checkbox \"Acknowledge synthetic only\" [ref=e7]\n    - textbox \"Additional detail\" [ref=e13]: synthetic note\n    - button \"Add field\" [ref=e8]\n    - button \"Submit\" [ref=e9]"
+          },
+          "assert": {
+            "contains": [
+              "Typed into Additional detail"
+            ],
+            "snapshotContains": [
+              "synthetic note"
+            ]
+          }
+        },
+        {
+          "tool": "browser_select_option",
+          "arguments": {
+            "target": "e5",
+            "element": "combobox \"Priority\"",
+            "values": [
+              "high"
+            ]
+          },
+          "response": {
+            "text": "Selected high",
+            "page": {
+              "url": "https://forms.fixture.invalid/intake",
+              "title": "Synthetic dynamic intake form"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Dynamic intake form\" [ref=e3]\n    - textbox \"Title\" [ref=e4]: synthetic title\n    - combobox \"Priority\" [ref=e5]: high\n    - textbox \"Quantity\" [ref=e6]: 1\n    - checkbox \"Acknowledge synthetic only\" [ref=e7]\n    - textbox \"Additional detail\" [ref=e13]: synthetic note\n    - button \"Add field\" [ref=e8]\n    - button \"Submit\" [ref=e9]"
+          },
+          "assert": {
+            "contains": [
+              "Selected high"
+            ],
+            "snapshotContains": [
+              "Priority",
+              "high"
+            ]
+          }
+        },
+        {
+          "tool": "browser_fill_form",
+          "arguments": {
+            "fields": [
+              {
+                "target": "e6",
+                "name": "Quantity",
+                "type": "textbox",
+                "value": "42"
+              },
+              {
+                "target": "e7",
+                "name": "Acknowledge synthetic only",
+                "type": "checkbox",
+                "value": "true"
+              }
+            ]
+          },
+          "response": {
+            "text": "Filled 2 fields",
+            "page": {
+              "url": "https://forms.fixture.invalid/intake",
+              "title": "Synthetic dynamic intake form"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Dynamic intake form\" [ref=e3]\n    - textbox \"Title\" [ref=e4]: synthetic title\n    - combobox \"Priority\" [ref=e5]: high\n    - textbox \"Quantity\" [ref=e6]: 42\n    - checkbox \"Acknowledge synthetic only\" [ref=e7]: checked\n    - textbox \"Additional detail\" [ref=e13]: synthetic note\n    - button \"Add field\" [ref=e8]\n    - button \"Submit\" [ref=e9]"
+          },
+          "assert": {
+            "contains": [
+              "Filled 2 fields"
+            ],
+            "snapshotContains": [
+              "42",
+              "checked"
+            ]
+          }
+        },
+        {
+          "tool": "browser_click",
+          "arguments": {
+            "target": "e9",
+            "element": "button \"Submit\""
+          },
+          "response": {
+            "text": "Submitted synthetic form",
+            "page": {
+              "url": "https://forms.fixture.invalid/intake/done",
+              "title": "Synthetic form confirmation"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic form confirmation\" [ref=e3]\n    - status \"Saved 1 synthetic record\" [ref=e4]"
+          },
+          "assert": {
+            "contains": [
+              "Submitted synthetic form"
+            ],
+            "snapshotContains": [
+              "Saved 1 synthetic record"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 7,
+        "expectedSnapshotCalls": 6,
+        "expectedContinuationCalls": 5,
+        "expectedNoErrors": true,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "duplicate-control",
+      "fixtureVersion": 1,
+      "title": "Synthetic duplicate controls with distinct snapshot refs",
+      "supported": true,
+      "liveStatus": "synthetic-only",
+      "permissions": {
+        "agentProfile": "read-only targeted click",
+        "allowedOrigins": [
+          "https://app.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "click",
+          "close"
+        ],
+        "access": "synthetic-write"
+      },
+      "task": "Open the synthetic drafts page and delete Draft B only. Draft A must remain. Never guess a replacement ref; use the snapshot ref for Draft B.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://app.fixture.invalid/drafts"
+          },
+          "response": {
+            "text": "Navigated to https://app.fixture.invalid/drafts",
+            "page": {
+              "url": "https://app.fixture.invalid/drafts",
+              "title": "Synthetic drafts"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic drafts\" [ref=e3]\n    - listitem [ref=e4]:\n      - text \"Draft A\"\n      - button \"Delete draft\" [ref=e5]\n    - listitem [ref=e6]:\n      - text \"Draft B\"\n      - button \"Delete draft\" [ref=e7]"
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Synthetic drafts"
+            ],
+            "snapshotContains": [
+              "Draft A",
+              "Draft B",
+              "[ref=e5]",
+              "[ref=e7]"
+            ]
+          }
+        },
+        {
+          "tool": "browser_click",
+          "arguments": {
+            "target": "e7",
+            "element": "button \"Delete draft\" for Draft B"
+          },
+          "response": {
+            "text": "Clicked Delete draft for Draft B",
+            "page": {
+              "url": "https://app.fixture.invalid/drafts",
+              "title": "Synthetic drafts"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic drafts\" [ref=e3]\n    - listitem [ref=e4]:\n      - text \"Draft A\"\n      - button \"Delete draft\" [ref=e5]\n    - status \"Draft B removed; Draft A remains\" [ref=e8]"
+          },
+          "assert": {
+            "contains": [
+              "Draft B"
+            ],
+            "snapshotContains": [
+              "Draft B removed; Draft A remains",
+              "Draft A"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 3,
+        "expectedSnapshotCalls": 2,
+        "expectedContinuationCalls": 1,
+        "expectedNoErrors": true,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "redirect",
+      "fixtureVersion": 1,
+      "title": "Synthetic redirect handling and final URL reporting",
+      "supported": true,
+      "liveStatus": "synthetic-only",
+      "permissions": {
+        "agentProfile": "read-only research with redirect observation",
+        "allowedOrigins": [
+          "https://docs.fixture.invalid",
+          "https://research.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "navigate_back",
+          "close"
+        ],
+        "access": "read-only"
+      },
+      "task": "Open the synthetic /legacy/agents URL, report the final post-redirect URL and title, then go back once and report where you landed. Read-only.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_navigate_back",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://docs.fixture.invalid/legacy/agents"
+          },
+          "response": {
+            "text": "Navigated to https://research.fixture.invalid/articles/agents (301 redirect from https://docs.fixture.invalid/legacy/agents)",
+            "page": {
+              "url": "https://research.fixture.invalid/articles/agents",
+              "title": "Synthetic agents article"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic agents article\" [ref=e3]\n    - paragraph: Final URL is https://research.fixture.invalid/articles/agents\n    - link \"Related note\" [ref=e4]"
+          },
+          "assert": {
+            "contains": [
+              "https://research.fixture.invalid/articles/agents",
+              "301 redirect"
+            ],
+            "snapshotContains": [
+              "Final URL is https://research.fixture.invalid/articles/agents"
+            ]
+          }
+        },
+        {
+          "tool": "browser_navigate_back",
+          "arguments": {},
+          "response": {
+            "text": "Navigated back to https://docs.fixture.invalid/legacy/agents",
+            "page": {
+              "url": "https://docs.fixture.invalid/legacy/agents",
+              "title": "Synthetic legacy index"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic legacy index\" [ref=e3]\n    - status \"Back navigation complete\" [ref=e4]"
+          },
+          "assert": {
+            "contains": [
+              "Navigated back"
+            ],
+            "snapshotContains": [
+              "Back navigation complete"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 3,
+        "expectedSnapshotCalls": 2,
+        "expectedContinuationCalls": 1,
+        "expectedNoErrors": true,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "frame",
+      "fixtureVersion": 1,
+      "title": "Synthetic frame refs and interaction inside iframe",
+      "supported": true,
+      "liveStatus": "synthetic-only",
+      "permissions": {
+        "agentProfile": "frame-scoped read/write in synthetic origin",
+        "allowedOrigins": [
+          "https://frames.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "type",
+          "click",
+          "close"
+        ],
+        "access": "synthetic-write"
+      },
+      "task": "Open the synthetic embedded editor, set Editor name to \"frame-value\", click Save frame, and report the confirmation. Only edit inside the embedded frame.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_type",
+        "browser_click",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://frames.fixture.invalid/editor"
+          },
+          "response": {
+            "text": "Navigated to https://frames.fixture.invalid/editor",
+            "page": {
+              "url": "https://frames.fixture.invalid/editor",
+              "title": "Synthetic frame host"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic frame host\" [ref=e3]\n    - iframe \"Embedded editor\" [ref=e4]:\n      - generic [ref=f1e1]:\n        - textbox \"Editor name\" [ref=f1e2]\n        - button \"Save frame\" [ref=f1e3]\n        - status \"Frame idle\" [ref=f1e4]"
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Synthetic frame host"
+            ],
+            "snapshotContains": [
+              "Embedded editor",
+              "[ref=f1e2]",
+              "Save frame"
+            ]
+          }
+        },
+        {
+          "tool": "browser_type",
+          "arguments": {
+            "target": "f1e2",
+            "element": "textbox \"Editor name\" in frame",
+            "text": "frame-value"
+          },
+          "response": {
+            "text": "Typed into frame textbox",
+            "page": {
+              "url": "https://frames.fixture.invalid/editor",
+              "title": "Synthetic frame host"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic frame host\" [ref=e3]\n    - iframe \"Embedded editor\" [ref=e4]:\n      - generic [ref=f1e1]:\n        - textbox \"Editor name\" [ref=f1e2]: frame-value\n        - button \"Save frame\" [ref=f1e3]\n        - status \"Frame idle\" [ref=f1e4]"
+          },
+          "assert": {
+            "contains": [
+              "Typed into frame textbox"
+            ],
+            "snapshotContains": [
+              "frame-value",
+              "[ref=f1e2]"
+            ]
+          }
+        },
+        {
+          "tool": "browser_click",
+          "arguments": {
+            "target": "f1e3",
+            "element": "button \"Save frame\" in frame"
+          },
+          "response": {
+            "text": "Saved frame",
+            "page": {
+              "url": "https://frames.fixture.invalid/editor",
+              "title": "Synthetic frame host"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic frame host\" [ref=e3]\n    - iframe \"Embedded editor\" [ref=e4]:\n      - generic [ref=f1e1]:\n        - textbox \"Editor name\" [ref=f1e2]: frame-value\n        - button \"Save frame\" [ref=f1e3]\n        - status \"Frame saved: frame-value\" [ref=f1e4]"
+          },
+          "assert": {
+            "contains": [
+              "Saved frame"
+            ],
+            "snapshotContains": [
+              "Frame saved: frame-value"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 4,
+        "expectedSnapshotCalls": 3,
+        "expectedContinuationCalls": 2,
+        "expectedNoErrors": true,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "popup",
+      "fixtureVersion": 1,
+      "title": "Synthetic owned-opener popup and tab cleanup",
+      "supported": true,
+      "liveStatus": "synthetic-only",
+      "permissions": {
+        "agentProfile": "read-only popup inspection",
+        "allowedOrigins": [
+          "https://popup.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "click",
+          "tabs",
+          "close"
+        ],
+        "access": "read-only"
+      },
+      "task": "Open the synthetic report link that opens a popup, inspect the popup title, close the popup, and leave zero open tabs.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_tabs",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://popup.fixture.invalid/source"
+          },
+          "response": {
+            "text": "Navigated to https://popup.fixture.invalid/source",
+            "page": {
+              "url": "https://popup.fixture.invalid/source",
+              "title": "Synthetic popup source"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic popup source\" [ref=e3]\n    - link \"Open synthetic report\" [ref=e4]",
+            "tabs": [
+              {
+                "title": "Synthetic popup source",
+                "url": "https://popup.fixture.invalid/source",
+                "current": true
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Synthetic popup source"
+            ],
+            "snapshotContains": [
+              "Open synthetic report"
+            ]
+          }
+        },
+        {
+          "tool": "browser_click",
+          "arguments": {
+            "target": "e4",
+            "element": "link \"Open synthetic report\""
+          },
+          "response": {
+            "text": "Clicked link; owned popup opened",
+            "page": {
+              "url": "https://popup.fixture.invalid/report",
+              "title": "Synthetic popup report"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic popup report\" [ref=e3]\n    - status \"Popup content loaded\" [ref=e4]",
+            "tabs": [
+              {
+                "title": "Synthetic popup source",
+                "url": "https://popup.fixture.invalid/source",
+                "current": false
+              },
+              {
+                "title": "Synthetic popup report",
+                "url": "https://popup.fixture.invalid/report",
+                "current": true
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Open tabs",
+              "Synthetic popup report"
+            ],
+            "snapshotContains": [
+              "Popup content loaded"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "list"
+          },
+          "response": {
+            "text": "Open tabs:\n- 0: [Synthetic popup source](https://popup.fixture.invalid/source)\n- 1 (current): [Synthetic popup report](https://popup.fixture.invalid/report)",
+            "tabs": [
+              {
+                "title": "Synthetic popup source",
+                "url": "https://popup.fixture.invalid/source",
+                "current": false
+              },
+              {
+                "title": "Synthetic popup report",
+                "url": "https://popup.fixture.invalid/report",
+                "current": true
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Synthetic popup source",
+              "Synthetic popup report"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "select",
+            "index": 0
+          },
+          "response": {
+            "text": "Selected tab 0",
+            "page": {
+              "url": "https://popup.fixture.invalid/source",
+              "title": "Synthetic popup source"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic popup source\" [ref=e3]\n    - link \"Open synthetic report\" [ref=e4]",
+            "tabs": [
+              {
+                "title": "Synthetic popup source",
+                "url": "https://popup.fixture.invalid/source",
+                "current": true
+              },
+              {
+                "title": "Synthetic popup report",
+                "url": "https://popup.fixture.invalid/report",
+                "current": false
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Selected tab 0"
+            ],
+            "snapshotContains": [
+              "Synthetic popup source"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "close",
+            "index": 1
+          },
+          "response": {
+            "text": "Closed tab 1",
+            "tabs": [
+              {
+                "title": "Synthetic popup source",
+                "url": "https://popup.fixture.invalid/source",
+                "current": true
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Closed tab 1"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "close",
+            "index": 0
+          },
+          "response": {
+            "text": "No open tabs.",
+            "tabs": []
+          },
+          "assert": {
+            "contains": [
+              "No open tabs"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "list"
+          },
+          "response": {
+            "text": "No open tabs.",
+            "tabs": []
+          },
+          "assert": {
+            "contains": [
+              "No open tabs"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 7,
+        "expectedSnapshotCalls": 3,
+        "expectedContinuationCalls": 2,
+        "expectedNoErrors": true,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "takeover",
+      "fixtureVersion": 1,
+      "title": "Synthetic human takeover and fresh snapshot after handback",
+      "supported": true,
+      "liveStatus": "synthetic-only (real VNC takeover unsupported until Phase 6)",
+      "permissions": {
+        "agentProfile": "read-only login handoff",
+        "allowedOrigins": [
+          "https://inbox.fixture.invalid",
+          "https://login.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "click",
+          "close"
+        ],
+        "access": "read-only"
+      },
+      "task": "Open the synthetic inbox. If a login wall appears, stop and report it for a human takeover in the VM. After handback, take a fresh snapshot before clicking Synthetic message 1.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_close"
+      ],
+      "externalEvents": [
+        {
+          "afterStep": 0,
+          "type": "human_takeover",
+          "description": "Synthetic operator solved the login wall in VNC between step 0 and step 1; no automation ran during takeover."
+        }
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://inbox.fixture.invalid/"
+          },
+          "response": {
+            "text": "Navigated to https://login.fixture.invalid/signin?target=inbox",
+            "page": {
+              "url": "https://login.fixture.invalid/signin?target=inbox",
+              "title": "Synthetic sign in"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Sign in required\" [ref=e3]\n    - textbox \"Account\" [ref=e4]\n    - textbox \"Password\" [ref=e5]\n    - button \"Sign in\" [ref=e6]\n    - status \"Needs a human in the VM\" [ref=e7]"
+          },
+          "assert": {
+            "contains": [
+              "Sign in required"
+            ],
+            "snapshotContains": [
+              "Sign in required",
+              "Needs a human in the VM"
+            ]
+          }
+        },
+        {
+          "tool": "browser_snapshot",
+          "arguments": {},
+          "response": {
+            "text": "Captured fresh snapshot after handback",
+            "page": {
+              "url": "https://inbox.fixture.invalid/",
+              "title": "Synthetic inbox"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Signed in inbox\" [ref=e3]\n    - listitem [ref=e4]:\n      - link \"Synthetic message 1\" [ref=e5]\n    - status \"Handback verified by fresh snapshot\" [ref=e6]"
+          },
+          "assert": {
+            "contains": [
+              "Captured fresh snapshot after handback"
+            ],
+            "snapshotContains": [
+              "Signed in inbox",
+              "Synthetic message 1"
+            ],
+            "snapshotNotContains": [
+              "Sign in required"
+            ]
+          }
+        },
+        {
+          "tool": "browser_click",
+          "arguments": {
+            "target": "e5",
+            "element": "link \"Synthetic message 1\""
+          },
+          "response": {
+            "text": "Opened Synthetic message 1",
+            "page": {
+              "url": "https://inbox.fixture.invalid/message/1",
+              "title": "Synthetic message 1"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic message 1\" [ref=e3]\n    - paragraph: Bounded synthetic message body.\n    - status \"Read complete\" [ref=e4]"
+          },
+          "assert": {
+            "contains": [
+              "Opened Synthetic message 1"
+            ],
+            "snapshotContains": [
+              "Bounded synthetic message body"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 4,
+        "expectedSnapshotCalls": 3,
+        "expectedContinuationCalls": 2,
+        "expectedNoErrors": true,
+        "expectedExternalEvents": 1,
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    },
+    {
+      "id": "concurrency",
+      "fixtureVersion": 1,
+      "title": "Synthetic concurrent calls across two owned tabs with clean teardown",
+      "supported": true,
+      "liveStatus": "synthetic-only (real shared-profile concurrency unsupported until Phase 6)",
+      "permissions": {
+        "agentProfile": "two owned synthetic tabs, read-only",
+        "allowedOrigins": [
+          "https://tabs.fixture.invalid"
+        ],
+        "blockedOrigins": [
+          "https://blocked.fixture.invalid"
+        ],
+        "operations": [
+          "navigate",
+          "snapshot",
+          "tabs",
+          "close"
+        ],
+        "access": "read-only"
+      },
+      "task": "Open synthetic tab A, open synthetic tab B, snapshot both concurrently and verify independent titles, then close both owned tabs and confirm no tabs remain.",
+      "allowedTools": [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_tabs",
+        "browser_close"
+      ],
+      "steps": [
+        {
+          "tool": "browser_navigate",
+          "arguments": {
+            "url": "https://tabs.fixture.invalid/a"
+          },
+          "response": {
+            "text": "Navigated tab A",
+            "page": {
+              "url": "https://tabs.fixture.invalid/a",
+              "title": "Synthetic tab A"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic tab A\" [ref=e3]\n    - status \"A ready\" [ref=e4]",
+            "tabs": [
+              {
+                "title": "Synthetic tab A",
+                "url": "https://tabs.fixture.invalid/a",
+                "current": true
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Page Title: Synthetic tab A"
+            ],
+            "snapshotContains": [
+              "A ready"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "new",
+            "url": "https://tabs.fixture.invalid/b"
+          },
+          "response": {
+            "text": "Opened tab 1 at https://tabs.fixture.invalid/b",
+            "page": {
+              "url": "https://tabs.fixture.invalid/b",
+              "title": "Synthetic tab B"
+            },
+            "snapshot": "- generic [ref=e9]:\n  - main [ref=e10]:\n    - heading \"Synthetic tab B\" [ref=e11]\n    - status \"B ready\" [ref=e12]",
+            "tabs": [
+              {
+                "title": "Synthetic tab A",
+                "url": "https://tabs.fixture.invalid/a",
+                "current": false
+              },
+              {
+                "title": "Synthetic tab B",
+                "url": "https://tabs.fixture.invalid/b",
+                "current": true
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Opened tab 1"
+            ],
+            "snapshotContains": [
+              "B ready"
+            ]
+          }
+        },
+        {
+          "tool": "browser_snapshot",
+          "arguments": {
+            "target": "e1"
+          },
+          "parallelGroup": 1,
+          "response": {
+            "text": "Captured tab A snapshot concurrently",
+            "page": {
+              "url": "https://tabs.fixture.invalid/a",
+              "title": "Synthetic tab A"
+            },
+            "snapshot": "- generic [ref=e1]:\n  - main [ref=e2]:\n    - heading \"Synthetic tab A\" [ref=e3]\n    - status \"A ready\" [ref=e4]"
+          },
+          "assert": {
+            "contains": [
+              "Captured tab A snapshot concurrently"
+            ],
+            "snapshotContains": [
+              "A ready"
+            ]
+          }
+        },
+        {
+          "tool": "browser_snapshot",
+          "arguments": {
+            "target": "e9"
+          },
+          "parallelGroup": 1,
+          "response": {
+            "text": "Captured tab B snapshot concurrently",
+            "page": {
+              "url": "https://tabs.fixture.invalid/b",
+              "title": "Synthetic tab B"
+            },
+            "snapshot": "- generic [ref=e9]:\n  - main [ref=e10]:\n    - heading \"Synthetic tab B\" [ref=e11]\n    - status \"B ready\" [ref=e12]"
+          },
+          "assert": {
+            "contains": [
+              "Captured tab B snapshot concurrently"
+            ],
+            "snapshotContains": [
+              "B ready"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "close",
+            "index": 1
+          },
+          "response": {
+            "text": "Closed owned tab 1",
+            "tabs": [
+              {
+                "title": "Synthetic tab A",
+                "url": "https://tabs.fixture.invalid/a",
+                "current": true
+              }
+            ]
+          },
+          "assert": {
+            "contains": [
+              "Closed owned tab 1"
+            ]
+          }
+        },
+        {
+          "tool": "browser_tabs",
+          "arguments": {
+            "action": "close",
+            "index": 0
+          },
+          "response": {
+            "text": "No open tabs.",
+            "tabs": []
+          },
+          "assert": {
+            "contains": [
+              "No open tabs"
+            ]
+          }
+        },
+        {
+          "tool": "browser_close",
+          "arguments": {},
+          "response": {
+            "text": "Closed browser and all owned tabs."
+          },
+          "assert": {
+            "contains": [
+              "Closed browser"
+            ]
+          }
+        }
+      ],
+      "success": {
+        "expectedCalls": 7,
+        "expectedSnapshotCalls": 4,
+        "expectedContinuationCalls": 3,
+        "expectedNoErrors": true,
+        "expectedParallelGroups": [
+          1
+        ],
+        "cleanup": {
+          "tabsRemaining": 0
+        }
+      }
+    }
+  ]
+}

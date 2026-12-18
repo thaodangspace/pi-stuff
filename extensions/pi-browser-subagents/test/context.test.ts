@@ -5,13 +5,17 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  TOKENIZER,
   agentLabel,
   buildSnapshot,
+  countTokensExact,
   declaredTools,
   diffSnapshots,
   estimateTokens,
   formatAgentTable,
+  formatProjection,
   formatReport,
+  formatTools,
   isToolAllowed,
   matchesToolPattern,
   mcpServerOf,
@@ -19,6 +23,8 @@ import {
   projectAgent,
   summarize,
   summarizeLabel,
+  toolTokenTable,
+  totalTokensExact,
   type SessionSample,
 } from "../bench/context.ts";
 
@@ -297,6 +303,114 @@ test("snapshots diff by tool and by agent", () => {
   assert.ok(lines.some((line) => line.startsWith("~ mcp__browser__browser_click")));
   assert.ok(lines.some((line) => line.startsWith("~ agent reddit: 400 → 250 tok")));
   assert.deepEqual(diffSnapshots(after, after), []);
+});
+
+test("countTokensExact pins the tokenizer and counts fixed samples exactly", () => {
+  assert.deepEqual(TOKENIZER, { name: "gpt-tokenizer", version: "4.1.2", encoding: "o200k_base" });
+  assert.equal(countTokensExact(""), 0);
+  assert.equal(countTokensExact("hello world"), 2);
+  assert.equal(countTokensExact("x".repeat(400)), 50);
+  assert.equal(countTokensExact("x".repeat(1600)), 200);
+});
+
+test("parseSession records exact token counts beside the character estimator", async () => {
+  const dir = await scratch();
+  const file = path.join(dir, "exact.jsonl");
+  await writeFile(
+    file,
+    sessionFile(
+      { preamble: 400, rules: 1600 },
+      [
+        { name: "read", chars: 400 },
+        { name: "mcp__browser__browser_click", chars: 800 },
+        { name: "mcp__browser__browser_close", chars: 200 },
+      ],
+      { userChars: 200, usage: 2000 },
+    ),
+  );
+  const sample = parseSession(file, "reddit");
+  assert.ok(sample);
+  assert.equal(sample.systemTokensExact, 250);
+  assert.deepEqual(
+    sample.tools.map((tool) => [tool.name, tool.tokens]),
+    [
+      ["read", 58],
+      ["mcp__browser__browser_click", 114],
+      ["mcp__browser__browser_close", 39],
+    ],
+  );
+  assert.equal(totalTokensExact(sample), 461);
+  const summary = summarizeLabel("reddit", [sample]);
+  assert.deepEqual(summary.exact, {
+    systemTokens: 250,
+    builtinTokens: 58,
+    mcpTokens: { browser: 153 },
+    totalTokens: 461,
+  });
+  assert.equal(summary.systemTokens, 500);
+});
+
+test("summaries without exact counts report exact=null instead of guessing", () => {
+  const samples: SessionSample[] = [
+    {
+      file: "a",
+      label: "reddit",
+      mtimeMs: 0,
+      sections: { rules: 4000 },
+      tools: [{ name: "read", chars: 400 }],
+      toolChars: 400,
+      actualInput: 1000,
+      userTokens: 100,
+    },
+  ];
+  assert.equal(summarizeLabel("reddit", samples).exact, null);
+  assert.equal(totalTokensExact(samples[0]!), null);
+  assert.deepEqual(toolTokenTable(samples), {});
+});
+
+test("snapshots retain exact tool tokens and projections expose exact totals", async () => {
+  const dir = await scratch();
+  const sample: SessionSample = {
+    file: "a",
+    label: "reddit",
+    mtimeMs: 0,
+    sections: { rules: 400 },
+    systemTokensExact: 50,
+    tools: [
+      { name: "read", chars: 432, tokens: 58 },
+      { name: "mcp__browser__browser_click", chars: 855, tokens: 114 },
+    ],
+    toolChars: 1287,
+    actualInput: 1200,
+    userTokens: 50,
+  };
+  const snapshot = buildSnapshot([sample]);
+  assert.deepEqual(snapshot.tokenizer, TOKENIZER);
+  assert.deepEqual(snapshot.toolTokens, { read: 58, "mcp__browser__browser_click": 114 });
+  assert.equal(snapshot.labels[0]?.exact?.totalTokens, 222);
+
+  const agentFile = path.join(dir, "reddit", "index.md");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(path.dirname(agentFile), { recursive: true });
+  await writeFile(
+    agentFile,
+    ["---", "name: reddit", "tools:", "  - read", "  - mcp__browser__browser_click", "browser: true", "---", "# Reddit", "", "Do the thing."].join("\n"),
+  );
+  const projection = projectAgent(agentFile, { read: 432, "mcp__browser__browser_click": 855 }, 4, {
+    read: 58,
+    "mcp__browser__browser_click": 114,
+  });
+  assert.equal(projection.exactSchemaTokens, 172);
+  assert.equal(projection.bodyTokens, 7);
+  assert.equal(projection.exactTotalTokens, 179);
+  assert.match(formatProjection(projection), /exact projected 179 tok \(o200k_base\)/);
+  assert.match(formatTools([sample]), /exact/);
+  const table = formatAgentTable([projection], snapshot.labels);
+  assert.match(table.split("\n")[0] ?? "", /projected\s+measured\s+exact/);
+
+  const partial = projectAgent(agentFile, { read: 432, "mcp__browser__browser_click": 855 }, 4, { read: 58 });
+  assert.equal(partial.exactSchemaTokens, null);
+  assert.equal(partial.exactTotalTokens, null);
 });
 
 test("formatReport keeps a stable header for every MCP server seen", () => {

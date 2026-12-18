@@ -1,0 +1,59 @@
+{
+  "fixtureVersion": 1,
+  "frozenAt": "2026-12-18",
+  "description": "Synthetic deterministic MCP baseline fixtures. No Chrome, no Chrome profile, no installed agent definitions, no network.",
+  "tokenizer": {
+    "name": "gpt-tokenizer",
+    "version": "4.1.2",
+    "encoding": "o200k_base"
+  },
+  "versions": {
+    "node": ">=22",
+    "typescript": "5.9.3",
+    "playwrightMcp": "0.0.86",
+    "playwrightCore": "1.66.0-alpha-2026-11-18",
+    "piCodingAgent": "1.10.0"
+  },
+  "permissions": {
+    "network": "none: fixture tool calls are answered locally by bench/fixtures/mcp-fixture-server.mjs",
+    "browser": "none: Phase 1 never launches Chrome, attaches CDP, adopts tabs, or touches VM/human tabs",
+    "origins": [
+      "https://*.fixture.invalid"
+    ],
+    "operations": "workflow-scoped allowlists recorded per workflow in workflows.json"
+  },
+  "resetProcedure": "Each trial spawns a fresh fixture MCP server process (deterministic in-memory state from workflows.json), performs initialize + tools/list, then executes the frozen step script. No files, profiles, cookies, or external processes are touched. Repeatability requires identical call transcript digest across trials.",
+  "successAssertions": "Every step assertion (isError, contains, notContains, snapshotContains, snapshotNotContains) must pass; call count must equal expectedCalls; snapshot/continuation counts and cleanup tabsRemaining must match; transcript digest must be identical across trials.",
+  "unsupportedCases": [
+    {
+      "id": "evaluate",
+      "reason": "browser_evaluate is allowlisted by browser-vm, reddit, threads, appstoreconnect and engineering and used by appstoreconnect/engineering/reddit memory for DOM extraction and click workarounds; native contract forbids model-supplied JS, so dependent workflows need separate capability review and are not in the Phase 1 synthetic baseline."
+    },
+    {
+      "id": "upload",
+      "reason": "browser_file_upload is allowlisted by browser-vm and appstoreconnect, though appstoreconnect treats uploads as outside its job; file transfer needs separate capability review and is not in the Phase 1 synthetic baseline."
+    },
+    {
+      "id": "hover",
+      "reason": "browser_hover is allowlisted by browser-vm, reddit, threads, appstoreconnect and engineering but no inventory prompt/memory requires hover for a workflow; not exercised in Phase 1."
+    },
+    {
+      "id": "dialog",
+      "reason": "browser_handle_dialog is allowlisted by browser-vm and appstoreconnect; browser JavaScript dialogs need native dialog/takeover semantics; only DOM dialogs appear in inventory notes and are not exercised in Phase 1."
+    },
+    {
+      "id": "real-vm-chrome",
+      "reason": "Real VM Chrome attachment, profile compatibility and tunnel isolation are Phase 2 feasibility and forbidden in Phase 1."
+    },
+    {
+      "id": "real-vnc-takeover",
+      "reason": "Real VNC takeover cannot be exercised without human/VM Chrome; takeover fixture is synthetic only."
+    },
+    {
+      "id": "real-shared-profile-concurrency",
+      "reason": "Shared-profile cross-agent interference needs live paired qualification in Phase 6; concurrency fixture is synthetic protocol/tab simulation only."
+    }
+  ],
+  "workflowsFile": "workflows.json",
+  "toolsFile": "mcp-tools.json"
+}

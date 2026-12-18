@@ -315,7 +315,9 @@ npm test
 
 The tests use no real Chrome, token, or network. They cover config/token
 validation, Playwright argv construction, memory locking/bounds/redaction, tool
-registration, prompt injection, and the context bench's estimator.
+registration, prompt injection, the context bench's estimator and exact
+`gpt-tokenizer@4.1.2` (`o200k_base`) counts, and the synthetic browser bench's
+reset/negative cases.
 
 ## Bench: init context
 
@@ -345,7 +347,10 @@ visible. `--agent`/`--agents-dir` price an agent file that has never run by
 reusing the largest observed declaration per tool: that is the number to check
 before adding a browser agent or a new MCP server. A file without a `tools:`
 list shows `-` instead of a projection, because assuming every tool makes a
-child look bigger than it is.
+child look bigger than it is. The `exact` columns (and `--tools`' `exact` column =
+count assertions in the tests) use the pinned `gpt-tokenizer@4.1.2`
+`o200k_base` tokenizer over the actual serialized declarations and recorded
+prompt sections; they sit next to — not instead of — the chars/4 estimator.
 
 Measured on this machine after the curated lists above (system and built-in
 schema measured, MCP schema projected from the new `tools:` entries):
@@ -365,6 +370,34 @@ node bench/context.ts --save before.json
 # run the agent(s) that changed, then:
 node bench/context.ts --baseline before.json
 ```
+
+## Bench: browser baseline (Phase 1)
+
+`bench/browser.ts` runs the frozen synthetic MCP baseline without launching
+Chrome, attaching to the VM, adopting tabs, reading a profile/token, or opening
+a network socket. Each trial spawns a fresh `bench/fixtures/mcp-fixture-server.mjs`,
+returns the frozen `@playwright/mcp@0.0.86` `tools/list` serialization, and executes
+the scripted workflow fixtures in `bench/fixtures/workflows.json`:
+
+```bash
+npm run bench:browser -- --backend mcp --trials 10
+npm run bench:browser -- --backend mcp --trials 1 --workflow search --json
+```
+
+Workflows cover search, long-list, dynamic-form, duplicate-control, redirect,
+frame, popup, takeover, and concurrency. For every workflow it measures exact
+schema tokens (serialized pi declarations), task tokens, snapshot tokens,
+continuation snapshot tokens, full-task tokens, failures, extra calls, and
+measured startup/action/cleanup latency. It also records fixture digests,
+tokenizer/version pins, the reset procedure, and explicit unsupported cases in
+[`docs/native-rollout.md`](docs/native-rollout.md).
+
+`bench/fixtures/manifest.json` pins fixture version 1, tokenizer
+`gpt-tokenizer@4.1.2` (`o200k_base`), `@playwright/mcp@0.0.86`, permissions
+(synthetic origins only; no browser/network), and reset/success assertions.
+`loadFixtures()` and the tests fail closed on tokenizer/schema/workflow drift or
+an unmet assertion. Real VM attachment, real VNC takeover, and real
+shared-profile concurrency are explicitly unsupported until later phases.
 
 ## Troubleshooting
 

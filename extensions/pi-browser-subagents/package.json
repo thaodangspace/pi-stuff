@@ -20,7 +20,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "bench:context": "node bench/context.ts"
+    "bench:context": "node bench/context.ts",
+    "bench:browser": "node bench/browser.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.5.0",
@@ -29,6 +30,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.5.2",
     "@types/node": "22.20.5",
+    "gpt-tokenizer": "4.1.2",
     "typebox": "1.3.27",
     "typescript": "5.9.3"
   }

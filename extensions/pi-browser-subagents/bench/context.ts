@@ -16,19 +16,46 @@
  *
  * Estimation is `chars / charsPerToken` (default 4) and is always reported next
  * to the measured `usage.input`, so the error stays visible instead of being
- * hidden behind a plausible-looking number.
+ * hidden behind a plausible-looking number. Exact token counts for the serialized
+ * declarations/sections use the pinned tokenizer in `TOKENIZER`
+ * (`gpt-tokenizer@4.1.2`, `o200k_base`).
  */
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { encode as encodeO200kBase } from "gpt-tokenizer/encoding/o200k_base";
+
 export const DEFAULT_CHARS_PER_TOKEN = 4;
 export const DEFAULT_DAYS = 30;
+
+/** Pinned tokenizer for exact counts reported next to the chars/4 estimator. */
+export const TOKENIZER = {
+  name: "gpt-tokenizer",
+  version: "4.1.2",
+  encoding: "o200k_base",
+} as const;
+
+export interface TokenizerPin {
+  name: string;
+  version: string;
+  encoding: string;
+}
 
 export interface ToolSize {
   name: string;
   chars: number;
+  /** Exact tokens of the serialized declaration, when computed. */
+  tokens?: number;
+}
+
+export interface ExactTokenSummary {
+  systemTokens: number;
+  builtinTokens: number;
+  /** Exact MCP tool tokens per server name (`mcp__<server>__<tool>`). */
+  mcpTokens: Record<string, number>;
+  totalTokens: number;
 }
 
 export interface SessionSample {
@@ -45,6 +72,8 @@ export interface SessionSample {
   actualInput: number | null;
   /** Estimated tokens of the user's first message, subtracted from actualInput. */
   userTokens: number;
+  /** Exact tokens of the recorded system-prompt sections, when computed. */
+  systemTokensExact?: number | null;
 }
 
 export interface LabelSummary {
@@ -56,19 +85,29 @@ export interface LabelSummary {
   mcpTokens: Record<string, number>;
   totalTokens: number;
   actualTokens: number | null;
+  /** Exact token medians; null when the samples were built without exact counts. */
+  exact: ExactTokenSummary | null;
 }
 
 export interface Snapshot {
   version: 1;
   generatedAt: string;
   charsPerToken: number;
+  tokenizer?: TokenizerPin;
   /** Largest observed declaration per tool name, in characters. */
   tools: Record<string, number>;
+  /** Largest observed declaration per tool name, in exact tokens. */
+  toolTokens?: Record<string, number>;
   labels: LabelSummary[];
 }
 
 function round(value: number): number {
   return Math.round(value);
+}
+
+/** Exact token count with the pinned tokenizer (`o200k_base`). */
+export function countTokensExact(text: string): number {
+  return encodeO200kBase(text).length;
 }
 
 export function estimateTokens(chars: number, charsPerToken = DEFAULT_CHARS_PER_TOKEN): number {
@@ -164,6 +203,7 @@ export function parseSession(file: string, label: string, charsPerToken = DEFAUL
   }
 
   let sections: Record<string, number> | null = null;
+  let systemTokensExact: number | null = null;
   let tools: ToolSize[] = [];
   let firstUsage: Record<string, unknown> | null = null;
   let userChars: number | null = null;
@@ -184,8 +224,11 @@ export function parseSession(file: string, label: string, charsPerToken = DEFAUL
     if (role === "system" && sections === null) {
       const recorded = asRecord(message.sections) ?? {};
       sections = {};
+      systemTokensExact = 0;
       for (const [key, value] of Object.entries(recorded)) {
-        if (typeof value === "string") sections[key] = value.length;
+        if (typeof value !== "string") continue;
+        sections[key] = value.length;
+        systemTokensExact += countTokensExact(value);
       }
       const declared = message.toolsAdded;
       if (Array.isArray(declared)) {
@@ -193,7 +236,8 @@ export function parseSession(file: string, label: string, charsPerToken = DEFAUL
           const record = asRecord(entry);
           const name = record?.name;
           if (!record || typeof name !== "string") return [];
-          return [{ name, chars: JSON.stringify(record).length }];
+          const serialized = JSON.stringify(record);
+          return [{ name, chars: serialized.length, tokens: countTokensExact(serialized) }];
         });
       }
     } else if (role === "user" && userChars === null) {
@@ -221,11 +265,24 @@ export function parseSession(file: string, label: string, charsPerToken = DEFAUL
     toolChars: tools.reduce((sum, tool) => sum + tool.chars, 0),
     actualInput: billed > 0 ? billed : null,
     userTokens,
+    systemTokensExact,
   };
 }
 
 export function totalTokens(sample: SessionSample, charsPerToken = DEFAULT_CHARS_PER_TOKEN): number {
   return estimateTokens(sample.toolChars + Object.values(sample.sections).reduce((sum, chars) => sum + chars, 0), charsPerToken);
+}
+
+/** Exact token total for one sample, or null when exact counts are incomplete. */
+export function totalTokensExact(sample: SessionSample): number | null {
+  const system = sample.systemTokensExact;
+  if (typeof system !== "number") return null;
+  let tools = 0;
+  for (const tool of sample.tools) {
+    if (typeof tool.tokens !== "number") return null;
+    tools += tool.tokens;
+  }
+  return system + tools;
 }
 
 function median(values: number[]): number {
@@ -241,6 +298,11 @@ export function summarizeLabel(label: string, samples: SessionSample[], cpt = DE
   const mcp: Record<string, number[]> = {};
   const total: number[] = [];
   const actual: number[] = [];
+  const exactSystem: number[] = [];
+  const exactBuiltin: number[] = [];
+  const exactMcp: Record<string, number[]> = {};
+  const exactTotal: number[] = [];
+  let exactComplete = true;
 
   for (const sample of samples) {
     system.push(estimateTokens(Object.values(sample.sections).reduce((sum, chars) => sum + chars, 0), cpt));
@@ -255,6 +317,24 @@ export function summarizeLabel(label: string, samples: SessionSample[], cpt = DE
     for (const [server, chars] of Object.entries(perServer)) (mcp[server] ??= []).push(estimateTokens(chars, cpt));
     total.push(totalTokens(sample, cpt));
     if (sample.actualInput !== null) actual.push(Math.max(0, sample.actualInput - sample.userTokens));
+
+    const sampleExactTotal = totalTokensExact(sample);
+    if (sampleExactTotal === null || typeof sample.systemTokensExact !== "number") {
+      exactComplete = false;
+      continue;
+    }
+    let exactBuiltinSample = 0;
+    const exactPerServer: Record<string, number> = {};
+    for (const tool of sample.tools) {
+      const tokens = tool.tokens ?? 0;
+      const server = mcpServerOf(tool.name);
+      if (server === null) exactBuiltinSample += tokens;
+      else exactPerServer[server] = (exactPerServer[server] ?? 0) + tokens;
+    }
+    exactSystem.push(sample.systemTokensExact);
+    exactBuiltin.push(exactBuiltinSample);
+    for (const [server, tokens] of Object.entries(exactPerServer)) (exactMcp[server] ??= []).push(tokens);
+    exactTotal.push(sampleExactTotal);
   }
 
   return {
@@ -265,6 +345,15 @@ export function summarizeLabel(label: string, samples: SessionSample[], cpt = DE
     mcpTokens: Object.fromEntries(Object.entries(mcp).map(([server, values]) => [server, median(values)])),
     totalTokens: median(total),
     actualTokens: actual.length === 0 ? null : median(actual),
+    exact:
+      exactComplete && exactSystem.length === samples.length && samples.length > 0
+        ? {
+            systemTokens: median(exactSystem),
+            builtinTokens: median(exactBuiltin),
+            mcpTokens: Object.fromEntries(Object.entries(exactMcp).map(([server, values]) => [server, median(values)])),
+            totalTokens: median(exactTotal),
+          }
+        : null,
   };
 }
 
@@ -289,6 +378,25 @@ export function toolTable(samples: SessionSample[]): Record<string, number> {
   return table;
 }
 
+/** Largest observed exact token count per tool name, when every declaration carries one. */
+export function toolTokenTable(samples: SessionSample[]): Record<string, number> {
+  const table: Record<string, number> = {};
+  const seen = new Set<string>();
+  const incomplete = new Set<string>();
+  for (const sample of samples) {
+    for (const tool of sample.tools) {
+      seen.add(tool.name);
+      if (typeof tool.tokens !== "number") {
+        incomplete.add(tool.name);
+        continue;
+      }
+      table[tool.name] = Math.max(table[tool.name] ?? 0, tool.tokens);
+    }
+  }
+  for (const name of seen) if (incomplete.has(name) || table[name] === undefined) delete table[name];
+  return table;
+}
+
 export interface Projection {
   agentFile: string;
   bodyChars: number;
@@ -304,6 +412,12 @@ export interface Projection {
   schemaChars: number;
   /** System prompt size estimate; the real one also carries rules/skills/docs. */
   totalChars: number;
+  /** Exact tokens of the agent body (pinned tokenizer). */
+  bodyTokens: number;
+  /** Exact tokens of resolved schemas, or null when a tool has no exact measurement. */
+  exactSchemaTokens: number | null;
+  /** Exact projected total (schemas + body), or null when schemas are incomplete. */
+  exactTotalTokens: number | null;
 }
 
 function splitFrontmatter(content: string): { frontmatter: string; body: string } {
@@ -359,7 +473,12 @@ export function declaredTools(frontmatter: string): string[] {
  * Tool schemas come from `table` (measured declarations), so a tool the table
  * has never seen is reported as unresolved instead of silently costing zero.
  */
-export function projectAgent(agentFile: string, table: Record<string, number>, cpt = DEFAULT_CHARS_PER_TOKEN): Projection {
+export function projectAgent(
+  agentFile: string,
+  table: Record<string, number>,
+  cpt = DEFAULT_CHARS_PER_TOKEN,
+  tokenTable: Record<string, number> = {},
+): Projection {
   const content = readFileSync(agentFile, "utf8");
   const { frontmatter, body } = splitFrontmatter(content);
   const declared = declaredTools(frontmatter);
@@ -373,7 +492,8 @@ export function projectAgent(agentFile: string, table: Record<string, number>, c
     if (!browserEnabled && name.startsWith("mcp__")) continue;
     const allowed = declared.length === 0 || isToolAllowed(declared, name);
     if (!allowed) continue;
-    resolved.push({ name, chars });
+    const tokens = tokenTable[name];
+    resolved.push(tokens === undefined ? { name, chars } : { name, chars, tokens });
   }
   // Patterns that match nothing measured are worth flagging: the agent will
   // request a tool the bench has no size for.
@@ -392,6 +512,15 @@ export function projectAgent(agentFile: string, table: Record<string, number>, c
     const server = mcpServerOf(tool.name);
     if (server !== null) mcpChars[server] = (mcpChars[server] ?? 0) + tool.chars;
   }
+  const bodyTokens = countTokensExact(body);
+  let exactSchemaTokens: number | null = 0;
+  for (const tool of resolved) {
+    if (typeof tool.tokens !== "number") {
+      exactSchemaTokens = null;
+      break;
+    }
+    exactSchemaTokens += tool.tokens;
+  }
   // The agent body is appended to a system prompt that already contains rules,
   // skills, docs and the agent catalog; that fixed part is reported separately
   // by `report`, not guessed here.
@@ -406,6 +535,9 @@ export function projectAgent(agentFile: string, table: Record<string, number>, c
     mcpChars,
     schemaChars,
     totalChars: schemaChars + body.length,
+    bodyTokens,
+    exactSchemaTokens,
+    exactTotalTokens: exactSchemaTokens === null ? null : exactSchemaTokens + bodyTokens,
   };
 }
 
@@ -499,11 +631,14 @@ export function discoverSamples(options: DiscoverOptions = {}, cpt = DEFAULT_CHA
 }
 
 export function buildSnapshot(samples: SessionSample[], cpt = DEFAULT_CHARS_PER_TOKEN): Snapshot {
+  const toolTokens = toolTokenTable(samples);
   return {
     version: 1,
     generatedAt: new Date().toISOString(),
     charsPerToken: cpt,
+    tokenizer: { ...TOKENIZER },
     tools: toolTable(samples),
+    ...(Object.keys(toolTokens).length === 0 ? {} : { toolTokens }),
     labels: summarize(samples, cpt),
   };
 }
@@ -514,7 +649,17 @@ function pad(value: string | number, width: number): string {
 
 export function formatReport(labels: LabelSummary[]): string {
   const servers = [...new Set(labels.flatMap((label) => Object.keys(label.mcpTokens)))].sort();
-  const header = ["agent", "n", "system", "builtin", ...servers.map((s) => `mcp:${s}`), "init", "measured"];
+  const hasExact = labels.some((label) => label.exact !== null);
+  const header = [
+    "agent",
+    "n",
+    "system",
+    "builtin",
+    ...servers.map((s) => `mcp:${s}`),
+    "init",
+    "measured",
+    ...(hasExact ? ["exact"] : []),
+  ];
   const rows = labels.map((label) => [
     label.label,
     label.sessions,
@@ -523,6 +668,7 @@ export function formatReport(labels: LabelSummary[]): string {
     ...servers.map((server) => label.mcpTokens[server] ?? "-"),
     label.totalTokens,
     label.actualTokens ?? "-",
+    ...(hasExact ? [label.exact?.totalTokens ?? "-"] : []),
   ]);
   const widths = header.map((cell, index) => Math.max(cell.length, ...rows.map((row) => String(row[index]).length)));
   const line = (cells: (string | number)[]) =>
@@ -533,19 +679,33 @@ export function formatReport(labels: LabelSummary[]): string {
 }
 
 export function formatTools(samples: SessionSample[], cpt = DEFAULT_CHARS_PER_TOKEN, limit = 40): string {
+  const exact = toolTokenTable(samples);
   const table = Object.entries(toolTable(samples))
-    .map(([name, chars]) => ({ name, chars, tokens: estimateTokens(chars, cpt), server: mcpServerOf(name) }))
+    .map(([name, chars]) => ({
+      name,
+      chars,
+      tokens: estimateTokens(chars, cpt),
+      exactTokens: exact[name] ?? null,
+      server: mcpServerOf(name),
+    }))
     .sort((a, b) => b.chars - a.chars)
     .slice(0, limit);
   const total = Object.values(toolTable(samples)).reduce((sum, chars) => sum + chars, 0);
-  const header = ["tool", "server", "tok"];
-  const rows = table.map((tool) => [tool.name, tool.server ?? "-", tool.tokens]);
+  const totalExact = Object.values(exact).reduce((sum, tokens) => sum + tokens, 0);
+  const header = ["tool", "server", "tok", ...(table.some((tool) => tool.exactTokens !== null) ? ["exact"] : [])];
+  const rows = table.map((tool) => [
+    tool.name,
+    tool.server ?? "-",
+    tool.tokens,
+    ...(header.includes("exact") ? [tool.exactTokens ?? "-"] : []),
+  ]);
   const widths = header.map((cell, index) => Math.max(cell.length, ...rows.map((row) => String(row[index]).length)));
   const line = (cells: (string | number)[]) =>
     cells
       .map((cell, index) => (index === 0 ? String(cell).padEnd(widths[index] ?? 0) : pad(cell, widths[index] ?? 0)))
       .join("  ");
-  return [...[line(header)], ...rows.map((row) => line(row)), "", `all declared tools: ${estimateTokens(total, cpt)} tok`].join("\n");
+  const exactSummary = Object.keys(exact).length === 0 ? "" : ` (exact ${totalExact} tok)`;
+  return [...[line(header)], ...rows.map((row) => line(row)), "", `all declared tools: ${estimateTokens(total, cpt)} tok${exactSummary}`].join("\n");
 }
 
 export function formatProjection(projection: Projection, cpt = DEFAULT_CHARS_PER_TOKEN): string {
@@ -565,6 +725,13 @@ export function formatProjection(projection: Projection, cpt = DEFAULT_CHARS_PER
       .map(([server, chars]) => `mcp:${server} schemas ${estimateTokens(chars, cpt)} tok`),
     `agent body      ${estimateTokens(projection.bodyChars, cpt)} tok`,
     `projected       ${estimateTokens(projection.totalChars, cpt)} tok (before rules/skills/docs)`,
+    ...(projection.exactTotalTokens === null
+      ? []
+      : [
+          `exact schemas   ${projection.exactSchemaTokens ?? 0} tok`,
+          `exact body      ${projection.bodyTokens} tok`,
+          `exact projected ${projection.exactTotalTokens} tok (${TOKENIZER.encoding})`,
+        ]),
   ];
   if (projection.unresolved.length > 0) {
     parts.push("", `no measured size for: ${projection.unresolved.join(", ")} — run an agent with them first`);
@@ -592,7 +759,17 @@ export function formatAgentTable(
   cpt = DEFAULT_CHARS_PER_TOKEN,
 ): string {
   const measured = new Map(labels.map((label) => [label.label, label]));
-  const header = ["agent", "mcp tools", "builtin", "mcp", "body", "projected", "measured"];
+  const hasExact = projections.some((projection) => projection.exactTotalTokens !== null);
+  const header = [
+    "agent",
+    "mcp tools",
+    "builtin",
+    "mcp",
+    "body",
+    "projected",
+    "measured",
+    ...(hasExact ? ["exact"] : []),
+  ];
   const rows = projections.map((projection) => {
     const label = measured.get(agentLabel(projection.agentFile));
     const hasList = projection.declaredTools.length > 0;
@@ -604,6 +781,7 @@ export function formatAgentTable(
       estimateTokens(projection.bodyChars, cpt),
       hasList ? estimateTokens(projection.totalChars, cpt) : "-",
       label?.totalTokens ?? "-",
+      ...(hasExact ? [projection.exactTotalTokens ?? "-"] : []),
     ];
   });
   const widths = header.map((cell, index) => Math.max(cell.length, ...rows.map((row) => String(row[index]).length)));
@@ -617,7 +795,8 @@ export function formatAgentTable(
     ...rows.map((row) => line(row)),
     "",
     "projected = tools from the agent file, measured = median of real sessions".padEnd(width),
-    "tool schemas only; rules/skills/docs and the agent catalog are separate".padEnd(width),
+    `exact = pinned ${TOKENIZER.name}@${TOKENIZER.version} (${TOKENIZER.encoding})`.padEnd(width),
+    "tool schemas and agent body only; rules/skills/docs and the agent catalog are separate".padEnd(width),
   ].join("\n");
 }
 
@@ -762,7 +941,9 @@ Options
   --baseline <file>       diff against a snapshot
 
 The estimator is chars / chars-per-token. "measured" is the real usage.input of
-the first request minus the user message, so the estimator error stays visible.`;
+the first request minus the user message, so the estimator error stays visible.
+The "exact" columns use ${TOKENIZER.name}@${TOKENIZER.version} (${TOKENIZER.encoding})
+over the serialized tool declarations and recorded prompt sections.`;
 
 function main(argv: string[]): number {
   const options = parseArgs(argv);
@@ -794,7 +975,7 @@ function main(argv: string[]): number {
 
   if (options.mode === "agent") {
     if (options.agentFile === null) throw new Error("--agent needs a path");
-    const projection = projectAgent(options.agentFile, snapshot.tools, cpt);
+    const projection = projectAgent(options.agentFile, snapshot.tools, cpt, snapshot.toolTokens ?? {});
     process.stdout.write(`${options.json ? JSON.stringify(projection, null, 2) : formatProjection(projection, cpt)}\n`);
     return 0;
   }
@@ -803,7 +984,7 @@ function main(argv: string[]): number {
     if (options.agentsDir === null) throw new Error("--agents-dir needs a path");
     const files = discoverAgentFiles(options.agentsDir);
     if (files.length === 0) throw new Error(`no agent definitions under ${options.agentsDir}`);
-    const projections = files.map((file) => projectAgent(file, snapshot.tools, cpt));
+    const projections = files.map((file) => projectAgent(file, snapshot.tools, cpt, snapshot.toolTokens ?? {}));
     process.stdout.write(
       `${options.json ? JSON.stringify(projections, null, 2) : formatAgentTable(projections, snapshot.labels, cpt)}\n`,
     );
