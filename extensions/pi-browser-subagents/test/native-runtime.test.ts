@@ -391,7 +391,7 @@ test("explicit native config resolves a policy constrained by tool allowlist and
   }
 });
 
-test("native config resolves wait/scroll only with explicit allowlisted tools and never grants press", async () => {
+test("native config resolves press/wait/scroll only with explicit allowlisted tools", async () => {
   const content = NATIVE_AGENT.replace(
     "  - browser_click\n",
     "  - browser_click\n  - browser_wait\n  - browser_scroll\n",
@@ -450,12 +450,42 @@ test("native config resolves wait/scroll only with explicit allowlisted tools an
     .replace("      - scroll\n", "      - scroll\n      - press\n");
   const pressFixture = await loadedNativeAgent(pressContent);
   try {
-    assert.ok(pressFixture.agent.browser?.nativeError);
+    assert.equal(pressFixture.agent.browser?.nativeError, null);
     const resolution = await resolveNativeRuntimePolicy(pressFixture.agent);
-    assert.equal(resolution.ok, false);
-    if (!resolution.ok) assert.equal(resolution.message.includes(SECRET_TOKEN), false);
+    assert.equal(resolution.ok, true, resolution.ok ? "" : resolution.message);
+    if (!resolution.ok) return;
+    assert.deepEqual(resolution.toolNames, [
+      "browser_open",
+      "browser_snapshot",
+      "browser_click",
+      "browser_press",
+      "browser_wait",
+      "browser_scroll",
+    ]);
+    assert.deepEqual([...resolution.policy.capabilities], [
+      "navigate",
+      "frames",
+      "snapshot",
+      "click",
+      "wait",
+      "scroll",
+      "press",
+    ]);
   } finally {
     await rm(pressFixture.root, { recursive: true, force: true });
+  }
+
+  const pressMissingTool = content.replace("      - scroll\n", "      - scroll\n      - press\n");
+  const missingPressFixture = await loadedNativeAgent(pressMissingTool);
+  try {
+    const resolution = await resolveNativeRuntimePolicy(missingPressFixture.agent);
+    assert.equal(resolution.ok, false);
+    if (!resolution.ok) {
+      assert.equal(resolution.code, "unsupported_capability");
+      assert.equal(resolution.message.includes(SECRET_TOKEN), false);
+    }
+  } finally {
+    await rm(missingPressFixture.root, { recursive: true, force: true });
   }
 });
 

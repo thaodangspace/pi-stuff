@@ -78,6 +78,9 @@ function nativeActivePrompt(
     if (capabilities.has("wait")) {
       lines.push("- You may wait boundedly for a declared element state on a current snapshot ref.");
     }
+    if (capabilities.has("press")) {
+      lines.push("- You may press only PageUp, PageDown, Home, End, ArrowUp or ArrowDown on a current snapshot state; never use it to type, submit, or send modifiers, Enter, Tab or Escape.");
+    }
     if (capabilities.has("scroll")) {
       lines.push("- You may scroll boundedly using a current snapshot ref; global wheel coordinates and arbitrary scroll are not used.");
     }
@@ -118,61 +121,22 @@ function nativeActivePrompt(
 
 function browserPrompt(browser: BrowserConfig, nativeRuntime?: NativePromptRuntimeStatus): string {
   const backend = resolveBrowserBackend(browser);
-  if (backend === "native") {
-    const active =
-      nativeRuntime?.active === true &&
-      browser.nativeError == null &&
-      browser.native != null &&
-      nativeRuntime.policy !== undefined;
-    if (active) {
-      return nativeActivePrompt(browser, nativeRuntime);
-    }
+  if (backend !== "native") {
     return blockedPrompt(
-      `This agent selected the native browser backend, but it is unavailable: ${browser.error ?? nativeRuntime?.reason ?? NATIVE_BACKEND_BLOCKED_REASON}. No native browser tools are registered and no browser connection is attempted.`,
+      `This agent's browser configuration is invalid: ${browser.error ?? 'browser.backend must be "native"'}. No browser tools are registered.`,
     );
   }
-  if (backend === null) {
-    return blockedPrompt(
-      `This agent's browser configuration is invalid: ${browser.error ?? 'browser.backend must be "mcp" or "native"'}. No browser tools are registered.`,
-    );
+  const active =
+    nativeRuntime?.active === true &&
+    browser.nativeError == null &&
+    browser.native != null &&
+    nativeRuntime.policy !== undefined;
+  if (active) {
+    return nativeActivePrompt(browser, nativeRuntime);
   }
-  if (browser.error || !browser.token) {
-    return blockedPrompt(
-      `This agent requires Playwright MCP, but it could not start: ${browser.error ?? "token unavailable"}.`,
-    );
-  }
-
-  const lines = [
-    "## Browser",
-    "",
-    "You are connected to the user's real Chrome profile through the Playwright extension. Cookies and existing logins are available in the tabs you own.",
-    "",
-    "- You may navigate, click, type, and submit when the task explicitly requires it.",
-    "- Do not post, reply, vote, send messages, purchase, or change account settings unless the task explicitly asks for that action.",
-    "- Never read or report cookies, tokens, passwords, or other credentials.",
-    "- Stay inside the task's scope; do not wander into unrelated accounts or sites.",
-    `- Session name: ${browser.sessionName}`,
-  ];
-  if (browser.profileDirName) lines.push(`- Chrome profile: ${browser.profileDirName}`);
-  if (browser.allowedOrigins.length > 0) {
-    lines.push(`- Allowed origins: ${browser.allowedOrigins.join(", ")}`);
-  }
-  if (browser.blockedOrigins.length > 0) {
-    lines.push(`- Blocked origins: ${browser.blockedOrigins.join(", ")}`);
-  }
-  if (browser.outputDir) {
-    lines.push(`- Save screenshots and generated files under: ${browser.outputDir}`);
-  }
-  lines.push(
-    "",
-    "The tab group belongs to this run. If a page needs the user's attention, stop and state exactly what is needed.",
+  return blockedPrompt(
+    `This agent selected the native browser backend, but it is unavailable: ${browser.error ?? nativeRuntime?.reason ?? NATIVE_BACKEND_BLOCKED_REASON}. No native browser tools are registered and no browser connection is attempted.`,
   );
-  if (browser.closeOnSettle && browser.controlDir) {
-    lines.push(
-      "Tabs you open are closed automatically when the turn ends. Do not ask the user to close them, and say so if the task was meant to leave a page open for them to look at.",
-    );
-  }
-  return lines.join("\n");
 }
 
 export async function buildAgentPrompt(

@@ -1590,7 +1590,7 @@ test("action/content mode requires explicit matching driver mode and guarantees 
   assert.equal(missingActionCapability.createFreshCalls, 0);
   missingActionEngine.dispose();
 
-  for (const capability of ["history", "popups", "press", "tabs", "close"]) {
+  for (const capability of ["history", "popups", "tabs", "close"]) {
     const driver = new SessionActionDriver();
     const engine = makeEngine(driver);
     await expectCode(

@@ -6,6 +6,7 @@ import type { BrowserConfig } from "../src/config.ts";
 
 function browser(overrides: Partial<BrowserConfig> = {}): BrowserConfig {
   return {
+    backend: "mcp",
     serverName: "browser",
     command: "npx",
     args: ["-y", "@playwright/mcp@latest"],

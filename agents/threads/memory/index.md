@@ -1,16 +1,21 @@
 # Browser runtime: the `browser` OrbStack VM
 
-Since 2026-12-04 every browser agent drives the Google Chrome (stable, headed)
-inside the `browser` VM through `~/.local/bin/pw-mcp-browser`, not a Mac Chrome
-profile. Consequences for everything below:
+The browser agents drive Google Chrome (stable, headed) inside the `browser` VM
+through the native Playwright connection (authenticated SSH tunnel to the
+loopback CDP port), not a Mac Chrome profile and not Playwright MCP. The active
+VM profile is `/home/dt/.config/pi-browser-native`; its own cookies/logins are
+as described below.
 
 - The VM's profile is **not** the Mac's `~/ChromePlaywright`/"Profile 22": no
   cookie or session carries over. A site is only logged in after the user signs
   in inside the VM over VNC (`ansible/browser/browser.sh open`); a login wall is
   a hand-off, not a retry.
-- Notes below that mention Profile 22, `chromeUserDataDir`, or "the profile is
-  logged in" describe the old Mac profile. Read them as history; the login state
-  they describe no longer applies.
+- Native tools are `browser_open`, `browser_snapshot`, `browser_click`,
+  `browser_type`, `browser_press` (PageUp/PageDown/Home/End/Arrows only),
+  `browser_wait`, `browser_scroll`. `browser_evaluate`, `browser_run_code_unsafe`,
+  `browser_find`, `browser_tabs`, `browser_back` and `browser_close` are
+  unavailable; treat DOM/evaluate recipes below as historical selector hints,
+  not tool calls.
 - A captcha / 2FA / login wall: stop, give the exact URL, and ask the user to
   solve it in the VM over the tailnet. Never bypass it.
 
@@ -20,13 +25,11 @@ Automation knowledge only: flows, control locations, blockers. Never page
 content — post text, handles, topic coverage, engagement counts, and dates are
 read from Threads each run, not remembered here.
 
-- Chrome profile "Profile 22" has the Playwright extension. As of 2026-12-04
-  (run 20261204T065747Z-af74cc) it is **logged in**: `/` is a real "For you"
-  feed with the full left nav. Test with `a[href^="/login"]` — if that node
-  exists, the session dropped and pages fall back to the logged-out teaser that
-  ends in a "Log in for more threads" panel.
-- `https://*.cdninstagram.com` and `https://*.fbcdn.net` must stay in
-  `allowedOrigins` or pages render unstyled and unhydrated.
+- The VM profile is **logged in** to Threads/Instagram when `/` renders the
+  full left nav. In native snapshots, a "Log in" link means the session dropped
+  and pages fall back to the logged-out teaser; report it instead of guessing.
+- `https://*.cdninstagram.com` and `https://*.fbcdn.net` remain in
+  `allowedOrigins` for the native content/frame policy.
 - Feed rows are virtualized; accumulate post hrefs while scrolling instead of
   reading the DOM once.
 

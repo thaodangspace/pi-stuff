@@ -81,7 +81,8 @@ pool. See
 - Node.js >= 22
 - pi: `curl -fsSL https://pi.dev/install.sh | sh`
 - `hc` (herdr-core) >= 0.1.16 — only needed by `pi-interactive-subagents`
-- Chrome/Edge with the Playwright extension — only needed by browser agents in
+- OrbStack `browser` machine with Chrome stable and loopback remote debugging
+  on port 9222 (SSH alias `browser@orb`) — only needed by browser agents in
   `pi-browser-subagents`
 - `junie` (Junie CLI) — only needed by `pi-junie-provider`; it reuses whatever
   auth the CLI already has
@@ -139,55 +140,34 @@ tool names), so Claude Code keeps its own copies in `~/.claude/agents/`.
 
 ## Browser subagents
 
-`extensions/pi-browser-subagents` adds two things to delegated pi children:
-
-- a Playwright MCP server attached to a **real Chrome profile** through the
-  Playwright extension and `PLAYWRIGHT_MCP_EXTENSION_TOKEN`;
-- per-agent persistent memory under `~/.pi/agent/agents/<name>/memory/`.
-
-The token is read from a `0600` file (never inherited through the child
-environment), the parent session does not get Playwright tools, and browser
-agents are still spawned with `interactive_subagent` (`hc_subagent` on older installs). See
+`extensions/pi-browser-subagents` adds native browser tools and persistent
+memory to delegated pi children. Browser agents run **native-only**: there is no
+Playwright MCP server, bridge extension, token file or MCP fallback. Playwright
+Core runs on the Mac and connects over a private, authenticated SSH tunnel to
+the loopback-only CDP endpoint of the `browser` OrbStack Chrome VM (`browser@orb`,
+port `9222`, profile `/home/dt/.config/pi-browser-native`). The parent session
+never gets browser tools; browser agents are spawned with
+`interactive_subagent` (`hc_subagent` on older installs). See
 [`extensions/pi-browser-subagents/README.md`](extensions/pi-browser-subagents/README.md)
-for the agent layout, token setup, browser options, and memory tools.
+for setup, trusted connection, policies, tools and memory.
 
-```bash
-mkdir -p ~/.pi/agent/secrets
-umask 077
-printf '%s\n' '<token-from-playwright-extension>' \
-  > ~/.pi/agent/secrets/playwright-browser.token
-chmod 600 ~/.pi/agent/secrets/playwright-browser.token
-```
+The installed browser agents are `browser-vm`, `engineering` (public HTTPS
+browsing), `reddit`, `threads`, `slack` and `appstoreconnect` (explicit domain
+restrictions). Agent frontmatter configures only explicit policy (capabilities,
+origins, output bounds); connection details and secrets are fixed in trusted
+package code and cannot be supplied by an agent definition.
 
-The installed browser agents (`browser-vm`, `reddit`, `x`, `threads`,
-`appstoreconnect`) point at that token and run Playwright MCP **inside the
-`browser` OrbStack machine** (`~/code/ansible/browser`), not in a Mac profile:
+The `browser` skill (`skills/browser`) tells the main agent when to delegate to
+a browser agent instead of using `curl` or web search. It is installed with the
+other skills.
 
-```yaml
-browser:
-  tokenFile: ~/.pi/agent/secrets/playwright-browser.token
-  command: /Users/dt/.local/bin/pw-mcp-browser   # orb -m browser … pw-mcp "$@"
-  args: []
-  profileDirName: "Default"
-```
-
-`browser.sh token` writes that file from the extension's own storage and
-`browser.sh wrapper` writes the wrapper. To use a Mac profile again, put back a
-`tokenFile`/`profileDirName` (and `chromeUserDataDir` for a dedicated profile)
-and drop `command`/`args`.
-
-The `browser` skill (`skills/browser`) tells the main agent when to delegate to a browser
-agent instead of using `curl` or web search. It is installed with the other skills.
-
-Then run setup; it links the example agent and the browser skill into pi's
+Then run setup; it links the agents and the browser skill into pi's
 directories:
 
 ```bash
 ./setup.sh
 # agents/reddit -> ~/.pi/agent/agents/reddit/{index.md,memory}   (one link per member)
-# agents/x      -> ~/.pi/agent/agents/x                          (X.com / Twitter scout)
-# agents/threads -> ~/.pi/agent/agents/threads/                  (Threads / Meta scout)
-# agents/appstoreconnect -> ~/.pi/agent/agents/appstoreconnect/  (App Store Connect operator)
+# agents/browser-vm, slack, engineering, threads, appstoreconnect -> ~/.pi/agent/agents/<name>/
 # skills/browser -> ~/.pi/agent/skills/browser
 ```
 

@@ -1003,6 +1003,7 @@ test("strict policies stay refused and action/content preflight exposes honest d
     "click",
     "type",
     "select",
+    "press",
     "wait",
     "scroll",
     "screenshot",
@@ -1015,6 +1016,7 @@ test("strict policies stay refused and action/content preflight exposes honest d
   assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /scrollIntoViewIfNeeded/);
   assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /page-global mouse wheel/);
   assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /keyboard press/);
+  assert.match(PLAYWRIGHT_ACTION_CONTENT_LIMITATION, /PageUp, PageDown/);
   for (const key of NATIVE_ACTION_CONTENT_ENFORCEMENT_KEYS) {
     assert.equal(PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT[key], true);
   }
@@ -1108,6 +1110,7 @@ test("strict policies stay refused and action/content preflight exposes honest d
     "click",
     "type",
     "select",
+    "press",
     "wait",
     "scroll",
     "screenshot",
@@ -1121,7 +1124,6 @@ test("strict policies stay refused and action/content preflight exposes honest d
   for (const capability of [
     "history",
     "popups",
-    "press",
     "tabs",
     "close",
   ]) {
@@ -1173,6 +1175,7 @@ test("action/content Playwright driver works end-to-end through the engine on a 
     "click",
     "type",
     "select",
+    "press",
     "wait",
     "scroll",
     "screenshot",

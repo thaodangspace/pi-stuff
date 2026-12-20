@@ -1,6 +1,5 @@
 /**
- * Config-to-native-child runtime binding (local development, production
- * fail-closed).
+ * Config-to-native-child runtime binding (native-only production runtime).
  *
  * This is the single shared extension factory used by the production package
  * entry and by isolated canary harnesses. It never opens a browser or reads a
@@ -18,10 +17,10 @@
  *   `createNativeChildExtension` / `createNativeChildPlaywrightExtension`
  *   factory and its existing `createNativeChildLifecycle`.
  *
- * The production entry passes no trusted binding, so native selection remains
- * fail-closed with no env/flag/config override and no fallback to MCP. Isolated
- * canaries inject a binding with a fake connection dependency and exercise the
- * exact same runtime path without real accounts.
+ * The production entry supplies the fixed trusted production binding for the
+ * six migrated agents; env/flags/config cannot override connection details and
+ * there is no fallback to MCP. Isolated tests can still inject a binding with a
+ * fake connection dependency through the same runtime path.
  */
 import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 
@@ -31,6 +30,7 @@ import type { NativeChildShutdownReport } from "./child.ts";
 import { NativeSessionError } from "./session.ts";
 import type { NativeAuditRecord } from "./session.ts";
 import type { NormalizedNativePolicy } from "./policy.ts";
+import type { NativePromptRuntimeStatus } from "../prompt.ts";
 
 export const NATIVE_RUNTIME_BLOCKED_REASON =
   "native browser backend is blocked: no trusted application binding for a qualified agent/session";
@@ -82,6 +82,8 @@ export interface NativeRuntimeExtensionOptions {
   readonly onCleanup?: (report: NativeChildShutdownReport) => void;
   readonly onAudit?: (record: NativeAuditRecord) => void;
   readonly onActivationBlocked?: (reason: string) => void;
+  /** Called with active policy/tool status after tool registration succeeds. */
+  readonly onRuntimeStatus?: (status: NativePromptRuntimeStatus) => void;
   /** Default true; production entry disables it because index reports its own warning. */
   readonly notifyUi?: boolean;
 }
@@ -143,6 +145,9 @@ function validateOptions(options: NativeRuntimeExtensionOptions): void {
   }
   if (options.onActivationBlocked !== undefined && typeof options.onActivationBlocked !== "function") {
     throw new NativeSessionError("invalid_configuration", "Invalid native runtime blocked callback");
+  }
+  if (options.onRuntimeStatus !== undefined && typeof options.onRuntimeStatus !== "function") {
+    throw new NativeSessionError("invalid_configuration", "Invalid native runtime status callback");
   }
   if (options.notifyUi !== undefined && typeof options.notifyUi !== "boolean") {
     throw new NativeSessionError("invalid_configuration", "Invalid native runtime notifyUi option");
@@ -286,7 +291,13 @@ function resolveBinding(
     candidate = provider;
   }
   if (!isRecord(candidate)) {
-    return { ok: false, reason: "native runtime binding is invalid" };
+    return {
+      ok: false,
+      reason:
+        candidate === null || candidate === undefined
+          ? "native runtime binding is not qualified for this agent"
+          : "native runtime binding is invalid",
+    };
   }
   let candidateAgentName: unknown;
   let candidateSessionId: unknown;
@@ -443,6 +454,18 @@ async function installActiveExtension(
         }
       }
     },
+    ...(options.onRuntimeStatus === undefined
+      ? {}
+      : {
+          onActivated: ({ policy, toolNames }) => {
+            if (!options.onRuntimeStatus) return;
+            try {
+              options.onRuntimeStatus({ active: true, policy, toolNames });
+            } catch {
+              // Observability consumer failure must not change active behavior.
+            }
+          },
+        }),
   });
   inner(pi);
 }
@@ -450,8 +473,8 @@ async function installActiveExtension(
 /**
  * Create the shared Pi extension factory for a native browser child.
  *
- * Production entry invokes this with no trusted binding and therefore never
- * activates tools or connects. Isolated canaries provide a matching
+ * A null binding never activates tools or connects. Production supplies the
+ * fixed trusted binding; isolated canaries provide a matching
  * `{ agentName, sessionId, connect }` binding via object or resolver; the
  * resolver receives the exact Pi session ID from `ctx.sessionManager` at
  * `session_start` and must return that same agent/session pair.

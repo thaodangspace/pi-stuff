@@ -531,6 +531,7 @@ class ActionContentToolDriver extends FakeToolDriver {
     "click",
     "type",
     "select",
+    "press",
     "wait",
     "scroll",
     "screenshot",
@@ -1671,8 +1672,86 @@ test("action/content tools allow explicitly granted wait and ref scroll and reje
       allowedOrigins: ["https://*.fixture.invalid"],
       enforcementMode: "action-content",
     });
-    assert.equal(pressPolicy.ok, false);
-    if (!pressPolicy.ok) assert.equal(pressPolicy.code, "unsupported_capability");
+    assert.equal(pressPolicy.ok, true);
+    if (pressPolicy.ok) assert.deepEqual(pressPolicy.policy.capabilities, ["navigate", "press"]);
+  } finally {
+    await session.close();
+    engine.dispose();
+  }
+});
+
+test("action/content press accepts only safe scroll keys on fresh snapshot state and revalidates origins", async () => {
+  const { engine, session, page } = await actionToolSession({
+    capabilities: ["navigate", "frames", "snapshot", "press"],
+  });
+  try {
+    const tools = toolRegistry(session);
+    await call(tools, "browser_open", { url: "https://www.fixture.invalid/form" });
+    const snap = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const ref = refOnLine(
+      (snap.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    const pressed = await call(tools, "browser_press", { key: "PageDown" });
+    assert.equal(pressed.isError, undefined);
+    assert.deepEqual(page.pageKeys, ["PageDown"]);
+    assert.equal((pressed.details as NativeToolDetails).operation, "browser_press");
+    assert.equal((pressed.details as NativeToolDetails).key, "PageDown");
+    assert.equal(page.locatorPresses.length, 0, "page-level press never reaches a locator");
+    await expectToolError(call(tools, "browser_press", { key: "PageDown" }), "stale_ref");
+    assert.deepEqual(page.pageKeys, ["PageDown"], "press invalidation never replays");
+
+    const snap2 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const ref2 = refOnLine(
+      (snap2.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    await expectToolError(call(tools, "browser_press", { ref: ref2, key: "Enter" }), "invalid_configuration");
+    await expectToolError(
+      call(tools, "browser_press", { ref: ref2, key: "Control+PageDown" }),
+      "invalid_configuration",
+    );
+    assert.equal(page.locatorPresses.length, 0);
+    assert.deepEqual(page.pageKeys, ["PageDown"]);
+
+    const refPressed = await call(tools, "browser_press", {
+      ref: ref2,
+      key: "PageUp",
+      timeoutMs: 150,
+    });
+    assert.equal(refPressed.isError, undefined);
+    assert.equal(page.locatorPresses.length, 1);
+    assert.equal(page.locatorPresses[0]?.rawRef, "e1");
+    assert.equal(page.locatorPresses[0]?.key, "PageUp");
+    assert.equal(page.locatorPresses[0]?.options.timeout, 150);
+    assert.deepEqual(page.pageKeys, ["PageDown"]);
+
+    const snap3 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const ref3 = refOnLine(
+      (snap3.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    page.setUrl("https://denied.invalid/race?secret=SECRET_RACE");
+    const denied = await call(tools, "browser_press", { ref: ref3, key: "PageDown" });
+    await expectToolError(denied, "policy_denied");
+    assert.equal(JSON.stringify(denied.details).includes("SECRET"), false);
+    assert.equal(page.locatorPresses.length, 1, "denied origin race never dispatches press");
+    page.setUrl("https://www.fixture.invalid/form");
+
+    const snap4 = await call(tools, "browser_snapshot", { maxBytes: 16_384 });
+    const ref4 = refOnLine(
+      (snap4.details as NativeToolDetails).text ?? "",
+      'button "Duplicate"',
+      0,
+    );
+    await session.pause();
+    await expectToolError(call(tools, "browser_press", { ref: ref4, key: "PageDown" }), "policy_denied");
+    assert.equal(page.locatorPresses.length, 1);
+    await session.resume();
+    await expectToolError(call(tools, "browser_press", { ref: ref4, key: "PageDown" }), "stale_ref");
   } finally {
     await session.close();
     engine.dispose();

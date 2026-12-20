@@ -7,14 +7,17 @@ compatibility: pi with pi-interactive-subagents and a configured pi-browser-suba
 
 # Browser delegation
 
-This skill is for pi with `pi-interactive-subagents` and a configured `pi-browser-subagents` agent. Use
-`interactive_subagent` and `interactive_subagent_control`, or `hc_subagent` and
-`hc_subagent_control` on older installs. If neither pair is available, use the harness's own
+This skill is for pi with `pi-interactive-subagents` and the native-only
+`pi-browser-subagents` extension. Use `interactive_subagent` and
+`interactive_subagent_control`, or `hc_subagent` and `hc_subagent_control` on
+older installs. If neither pair is available, use the harness's own
 browser/subagent tool or tell the user this skill needs pi-interactive-subagents.
 
-The main agent is the orchestrator. It does not drive Chrome itself. It delegates web work to a
-browser subagent running in a child pi session with Playwright MCP attached to the user's real
-Chrome profile.
+The main agent is the orchestrator. It does not drive Chrome itself. It delegates
+web work to a browser subagent running in a child pi session with native
+Playwright tools attached to the Chrome inside the `browser` OrbStack VM through
+a private authenticated SSH tunnel to loopback CDP. There is no Playwright MCP,
+bridge extension, token file or MCP fallback.
 
 ## Route the task first
 
@@ -40,21 +43,28 @@ using curl and switch to a browser subagent.
 Look at the `<interactive-subagents-agents>` catalog (or the available agent list) for an agent whose
 description mentions browser, Chrome, Playwright, or a specific site.
 
-- The pi-stuff examples are `reddit`, `x` (X.com/Twitter), `threads` (Threads /
-  Meta), `appstoreconnect`, and `browser-vm` (general browsing) after
-  `./setup.sh`, installed at `~/.pi/agent/agents/<name>/index.md`.
-- `browser-vm`, `reddit`, `x`, `threads` and `appstoreconnect` all drive the
-  Chrome inside the `browser` OrbStack machine (real Chrome stable + Playwright
-  Extension, its own profile), through `~/.local/bin/pw-mcp-browser`. Nothing
-  here touches the user's Mac Chrome profile: logins in it are separate, and a
-  captcha is solved by the user in the VM over VNC.
-- A user agent in `~/.pi/agent/agents/<name>/index.md` needs no extra scope.
-- A project agent in `.pi/agents/<name>/index.md` needs `agentScope: "project"` or `"both"`, a
-  trusted project, and confirmation.
+- **`browser-vm`** — general public HTTPS browsing (`https://*`), interactive sites, visual checks, human takeover.
+- **`engineering`** — read-only public HTTPS research over curated engineering sources.
+- **`reddit`** — Reddit research restricted to `reddit.com` / `*.reddit.com`.
+- **`threads`** — Threads research restricted to Threads/Meta domains configured in the agent.
+- **`slack`** — bounded Slack web reads after manual login, restricted to `slack.com` / `*.slack.com`.
+- **`appstoreconnect`** — App Store Connect work restricted to the configured Apple domains.
+
+All six drive Google Chrome (stable, headed) inside the `browser` OrbStack
+machine through the native Playwright connection. They keep the VM's own profile
+(`/home/dt/.config/pi-browser-native`), cookies and logins; nothing touches the
+user's Mac Chrome profile. Logins are completed by the user in the VM over VNC,
+and captchas/2FA/Cloudflare/SSO are human handoffs. Specialized agents fail
+closed outside their configured domain restrictions; `browser-vm` and
+`engineering` are the only public-browsing agents.
+
+A user agent in `~/.pi/agent/agents/<name>/index.md` needs no extra scope.
+A project agent in `.pi/agents/<name>/index.md` needs `agentScope: "project"` or `"both"`, a
+trusted project, and confirmation.
 
 If no browser agent exists, say so and ask the user to install one (`./setup.sh` in pi-stuff) or
-create `~/.pi/agent/agents/<name>/index.md` with a `browser:` block. Do not pretend curl is the
-browser.
+create `~/.pi/agent/agents/<name>/index.md` with a native `browser:` block. Do not pretend curl is
+the browser.
 
 ## Delegate
 
@@ -62,7 +72,7 @@ Single page or short task:
 
 ```json
 {
-  "agent": "<browser-agent>",
+  "agent": "browser-vm",
   "task": "Open <url>. <what to read or do>. Return <format>. Do not post or change anything unless I say so.",
   "verbosity": "summary"
 }
@@ -72,7 +82,7 @@ Long research or multiple steps:
 
 ```json
 {
-  "agent": "<browser-agent>",
+  "agent": "reddit",
   "task": "...",
   "background": true,
   "verbosity": "summary"
@@ -84,16 +94,16 @@ Parallel independent sites:
 ```json
 {
   "tasks": [
-    {"agent": "<browser-agent>", "task": "Open <url-a> ..."},
-    {"agent": "<browser-agent>", "task": "Open <url-b> ..."}
+    {"agent": "browser-vm", "task": "Open <url-a> ..."},
+    {"agent": "engineering", "task": "Open <url-b> ..."}
   ]
 }
 ```
 
-The child keeps its tab and session. For a follow-up on the same tab, use
-`interactive_subagent_control` (or the legacy equivalent) with `action: "send"`, the child `id`,
-and `message`. Do not start a new child
-just to say "click the next page".
+The child owns a fresh browser tab and keeps it live across follow-up turns in
+the same child session. For a follow-up, use `interactive_subagent_control` (or
+the legacy equivalent) with `action: "send"`, the child `id`, and `message`. Do
+not start a new child just to say "click the next page".
 
 ## Write the task like a brief
 
@@ -105,8 +115,16 @@ Give the child enough to act without guessing:
 - the return format: a short list, a table, URLs + quotes, a screenshot path, or a decision;
 - what **not** to do (no posting, no purchases, no account changes, no unrelated links).
 
-Ask for findings and source URLs, not raw HTML or a page dump. The child's browser snapshots are
-large; the handoff must stay compact.
+Ask for findings and source URLs, not raw HTML or a page dump. Native snapshots
+are bounded and may need continuation cursors; require the child to report
+compact findings and final URLs rather than copying full snapshots. Native
+browser tool capabilities are explicit per agent: `browser_open`,
+`browser_snapshot`, `browser_click`, `browser_type`, `browser_select`,
+`browser_press` (scroll keys only), `browser_wait`, `browser_scroll`,
+`browser_screenshot`, and in a separate opt-in read mode
+`browser_read_main_document`. Evaluation, upload/download, hover/dialog,
+history/back, tabs and close are not available; if a task truly needs one,
+report the gap instead of asking for an MCP fallback.
 
 ## Handle the result
 
@@ -115,29 +133,6 @@ large; the handoff must stay compact.
 - If the child returns `blocked`, read the blocking kind and tell the user exactly what to answer or
   do. Never answer a browser/2FA/payment prompt for them.
 - If the result is incomplete, send one focused follow-up to the same live child before spawning a
-  replacement.
+  replacement. After a human VNC takeover, tell the child to take a fresh snapshot rather than
+  replaying a previous action.
 - The parent must not read the child's transcript or session file into its own context.
-
-## Safety
-
-- Never ask for, paste, or store cookies, tokens, passwords, or session headers in the task.
-- The browser agent uses the user's real Chrome profile. Posting, replying, voting, buying, sending
-  messages, or changing account settings needs an explicit user request; otherwise read only.
-- Keep the agent's `allowedOrigins` narrow. If the task needs a different site, ask the user before
-  widening it.
-- If the browser token is missing or the token file is not `0600`, the child reports `blocked`.
-  Tell the user how to fix it; do not fall back to a logged-out curl request and present it as the
-  same result.
-
-## Examples
-
-| User request | Route |
-|---|---|
-| "Đọc trang docs này và tóm tắt" | curl/webfetch |
-| "Tìm package X dùng thế nào" | web search, then curl the best docs |
-| "Vào Reddit của tôi xem inbox" | browser subagent |
-| "Đăng comment này lên thread đó" | browser subagent, only with explicit confirmation |
-| "Xem Threads đang nói gì về X" | `threads` browser agent |
-| "Check trang checkout trông thế nào" | browser subagent with screenshot |
-| "Trang này bị Cloudflare, lấy nội dung giúp" | browser subagent |
-| "Sửa metadata / thêm tester trên App Store Connect" | `appstoreconnect` browser agent |

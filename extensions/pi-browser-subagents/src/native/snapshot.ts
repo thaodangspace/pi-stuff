@@ -1,5 +1,5 @@
 /**
- * Native browser snapshot library (Phase 4, unregistered and offline-testable).
+ * Native browser snapshot library (offline-testable engine primitives).
  *
  * Captures bounded compact ARIA snapshots from public Playwright locator APIs,
  * returns short session-local references bound to session/tab/generation, and

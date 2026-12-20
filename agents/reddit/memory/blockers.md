@@ -1,6 +1,10 @@
 # Blockers
 
-## "Playwright Extension not found"
+> Native runtime note (2026-12-20): the extension/MCP failure below is
+> historical; native browser runtime failures are connection, origin, policy,
+> stale-ref, or login/challenge handoffs.
+
+## Historical: "Playwright Extension not found"
 
 - where: every `browser_*` call, before any navigation (also `browser_close` and
   `browser_tabs`, so there is no tab-level fallback)

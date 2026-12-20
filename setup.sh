@@ -384,6 +384,16 @@ check_environment() {
   if [[ -f "$ROOT_DIR/extensions/pi-interactive-subagents/package.json" ]] && ! command -v hc >/dev/null 2>&1; then
     warn "hc (herdr-core) is not on PATH; pi-interactive-subagents uses it to spawn subagents"
   fi
+  # Browser agents are native-only: Playwright Core on the Mac attaches to the
+  # OrbStack browser VM through an SSH tunnel to loopback CDP. No MCP/token.
+  if [[ -f "$ROOT_DIR/extensions/pi-browser-subagents/package.json" ]]; then
+    if ! command -v orb >/dev/null 2>&1; then
+      warn "orb (OrbStack) is not on PATH; native browser agents need the browser VM"
+    fi
+    if [[ ! -d "$ROOT_DIR/extensions/pi-browser-subagents/node_modules/playwright-core" ]]; then
+      warn "run npm install in extensions/pi-browser-subagents for the native Playwright dependency"
+    fi
+  fi
 }
 
 initialize_submodules

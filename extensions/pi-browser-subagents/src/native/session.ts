@@ -1,5 +1,5 @@
 /**
- * Fail-closed native browser session engine (Phase 3, unregistered).
+ * Fail-closed native browser session engine.
  *
  * Serializes session transitions and operations, creates fresh owned pages,
  * enforces policy before requests/operations through the driver contract,
@@ -22,6 +22,7 @@ import {
   boundOutput,
   checkCapability,
   evaluateDocumentOrigin,
+  NATIVE_ACTION_CONTENT_PRESS_KEYS,
   evaluateFrame,
   evaluateMainDocumentUrl,
   evaluateNavigation,
@@ -397,6 +398,7 @@ function invalidConfiguration(message: string): NativeSessionError {
 
 const KEY_TOKEN = "(?:[A-Za-z0-9]|Backspace|Tab|Delete|Escape|Enter|Arrow(?:Up|Down|Left|Right)|Home|End|Page(?:Up|Down)|Insert|Space|F(?:[1-9]|1[0-2]))";
 const KEY_PATTERN = new RegExp(`^(?:(?:Control|Alt|Shift|Meta)\\+)*${KEY_TOKEN}$`);
+const ACTION_CONTENT_PRESS_KEYS = new Set<string>(NATIVE_ACTION_CONTENT_PRESS_KEYS);
 const WAIT_STATE_SET = new Set<string>(NATIVE_WAIT_STATES);
 
 function validateOptionalTabId(value: unknown): string | undefined {
@@ -475,6 +477,15 @@ function validateKeyValue(value: unknown): string {
     !KEY_PATTERN.test(value)
   ) {
     throw invalidConfiguration("Invalid key");
+  }
+  return value;
+}
+
+function validateActionContentPressKey(value: unknown): string {
+  if (typeof value !== "string" || !ACTION_CONTENT_PRESS_KEYS.has(value)) {
+    throw invalidConfiguration(
+      "Action/content press accepts only PageUp, PageDown, Home, End, ArrowUp or ArrowDown",
+    );
   }
   return value;
 }
@@ -1801,21 +1812,22 @@ class NativeSessionImpl implements NativeSession {
       }
       this.#assertActive();
       this.#requireCapability("press");
-      if (this.#policy.enforcementMode === "action-content") {
-        throw new NativeSessionError(
-          "unsupported_capability",
-          "Keyboard press is not supported in action/content enforcement mode",
-        );
-      }
+      const actionContent = this.#policy.enforcementMode === "action-content";
       const tabId = validateOptionalTabId(input.tabId);
       const ref = input.ref === undefined ? undefined : validateRefValue(input.ref);
-      const key = validateKeyValue(input.key);
+      const key = actionContent
+        ? validateActionContentPressKey(input.key)
+        : validateKeyValue(input.key);
       const timeoutMs = validateActionTimeout(
         input.timeoutMs,
         NATIVE_ACTION_DEFAULTS.actionTimeoutMs,
       );
       const target = this.#resolveTarget(tabId);
       this.#assertFreshSnapshot(target.tabId);
+      const expectedFingerprint = actionContent
+        ? this.#actionContentBefore(target.tabId, target.page, target.source, true)
+        : null;
+      let generation = target.info.generation;
       await this.#dispatchCall(true, target.tabId, signal, async (opSignal) => {
         if (ref !== undefined) {
           const resolved = await this.#snapshots.resolveRef({
@@ -1834,20 +1846,45 @@ class NativeSessionImpl implements NativeSession {
           if (typeof locator.press !== "function") {
             throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
           }
+          if (expectedFingerprint !== null) {
+            this.#revalidateActionContentBeforeDispatch(
+              target.tabId,
+              target.page,
+              target.source,
+              expectedFingerprint,
+            );
+          }
           this.#invalidateSnapshots("mutation", target.tabId);
           await locator.press(key, { timeout: timeoutMs, signal: opSignal });
-          return;
+        } else {
+          if (expectedFingerprint !== null) {
+            this.#revalidateActionContentBeforeDispatch(
+              target.tabId,
+              target.page,
+              target.source,
+              expectedFingerprint,
+            );
+          }
+          const page = target.source as unknown as {
+            keyboard?: { press?: (key: string) => Promise<void> };
+          };
+          if (!page.keyboard || typeof page.keyboard.press !== "function") {
+            throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+          }
+          this.#invalidateSnapshots("mutation", target.tabId);
+          await page.keyboard.press(key);
         }
-        const page = target.source as unknown as {
-          keyboard?: { press?: (key: string) => Promise<void> };
-        };
-        if (!page.keyboard || typeof page.keyboard.press !== "function") {
-          throw new NativeSessionError("unsupported_enforcement", "Required page action is unavailable");
+        if (expectedFingerprint !== null) {
+          const nextGeneration = this.#revalidateActionContentAfterDispatch(
+            target.tabId,
+            target.page,
+            target.source,
+            expectedFingerprint,
+          );
+          if (nextGeneration !== null) generation = nextGeneration;
         }
-        this.#invalidateSnapshots("mutation", target.tabId);
-        await page.keyboard.press(key);
       });
-      return { value: { tabId: target.tabId, generation: target.info.generation } };
+      return { value: { tabId: target.tabId, generation } };
     });
   }
 

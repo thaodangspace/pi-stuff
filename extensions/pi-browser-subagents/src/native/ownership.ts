@@ -1,5 +1,5 @@
 /**
- * Native tab ownership registry (Phase 3, unregistered and fail-closed).
+ * Native tab ownership registry (fail-closed engine primitive).
  *
  * Tracks owned tabs by opaque IDs and verified page identity, never by tab
  * index, title or URL. Only fresh pages and policy-approved popups whose

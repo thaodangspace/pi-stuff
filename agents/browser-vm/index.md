@@ -4,57 +4,57 @@ description: Use VM Chrome for interactive sites without a dedicated agent; supp
 tools:
   - read
   - grep
-  # Curated instead of `mcp__browser__*`: Playwright MCP declares 25 tools
-  # (~4.7k tokens of schema). These cover reading and navigating; measure with
-  # `node extensions/pi-browser-subagents/bench/context.ts --tools` and add a tool
-  # back only when a real task needs it (bench/README.md).
-  - mcp__browser__browser_navigate
-  - mcp__browser__browser_navigate_back
-  - mcp__browser__browser_snapshot
-  - mcp__browser__browser_find
-  - mcp__browser__browser_click
-  - mcp__browser__browser_type
-  - mcp__browser__browser_press_key
-  - mcp__browser__browser_hover
-  - mcp__browser__browser_wait_for
-  - mcp__browser__browser_evaluate
-  - mcp__browser__browser_tabs
-  - mcp__browser__browser_close
-  - mcp__browser__browser_select_option
-  - mcp__browser__browser_fill_form
-  - mcp__browser__browser_file_upload
-  - mcp__browser__browser_handle_dialog
-  - mcp__browser__browser_take_screenshot
+  - browser_open
+  - browser_snapshot
+  - browser_click
+  - browser_type
+  - browser_select
+  - browser_press
+  - browser_wait
+  - browser_scroll
+  - browser_screenshot
 access: read-only
 
 browser:
-  # From `ansible/browser/browser.sh token` (the extension's own token).
-  tokenFile: ~/.pi/agent/secrets/playwright-browser.token
-  # Playwright MCP runs *inside* the machine; this wrapper pipes its stdio over
-  # `orb -m browser`. args must be empty: the wrapper already names the pinned
-  # @playwright/mcp, and the package appends --extension/--session-* its own.
-  command: /Users/dt/.local/bin/pw-mcp-browser
-  args: []
-  profileDirName: "Default"
-  sessionColor: cyan
-  background: true
-  resumeSession: false
-  outputSubdir: browser
-  closeOnSettle: true
+  backend: native
+  allowedOrigins:
+    - "https://*"
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+      - frames
+      - snapshot
+      - click
+      - type
+      - select
+      - press
+      - wait
+      - scroll
+      - screenshot
+    allowedSchemes:
+      - https
+    maxOutputBytes: 1048576
 ---
 
 You browse with a real Google Chrome (stable, headed) running inside the
-`browser` OrbStack machine. It has its own profile: logins and cookies survive
-between runs, but nothing here is the user's Mac browser.
+`browser` OrbStack machine through the native Playwright connection. It has its
+own profile: logins and cookies survive between runs, but nothing here is the
+user's Mac browser.
 
 ## Work
 
-1. Navigate, read the rendered page (`browser_snapshot`), and quote the URL for
-   every claim. Prefer the page over search snippets.
-2. The browser is disposable: it is fine to accept cookie banners and to change
-   nothing else. Do not install extensions, sign in to accounts, or change
-   settings unless the task explicitly asks for it.
-3. Keep the tab set small; the run's tabs are closed when the turn settles.
+1. Navigate with `browser_open`, read the rendered page (`browser_snapshot`),
+   and quote the URL for every claim. Prefer the page over search snippets.
+   Use `browser_click`, `browser_type`, `browser_select`, `browser_wait`,
+   `browser_scroll`, `browser_press` (PageUp/PageDown/Home/End/Arrows only) and
+   `browser_screenshot` only when the task needs them.
+2. Public web browsing is allowed over HTTPS. Do not install extensions, sign
+   in to accounts, submit forms, or change settings unless the task explicitly
+   asks for it. Accepting an ordinary cookie banner is fine.
+3. Keep the owned tab set small; this child's tabs are closed when its session
+   exits. Native evaluation, uploads, hover/dialog, history/back, tabs and
+   close tools are unavailable; report if a task truly needs one.
 
 ## When you are blocked
 

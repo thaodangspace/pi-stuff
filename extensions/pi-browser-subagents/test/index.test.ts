@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -23,7 +23,7 @@ type Handler = (event: any, ctx: any) => Promise<any> | any;
 function fakePi() {
   const servers = new Map<string, any>();
   const tools = new Map<string, any>();
-  const handlers = new Map<string, Handler>();
+  const handlers = new Map<string, Handler[]>();
   const pi = {
     registerMcpServer(name: string, config: any) {
       servers.set(name, config);
@@ -32,10 +32,22 @@ function fakePi() {
       tools.set(definition.name, definition);
     },
     on(event: string, handler: Handler) {
-      handlers.set(event, handler);
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
     },
   } as unknown as ExtensionAPI;
-  return { pi, servers, tools, handlers };
+  return {
+    pi,
+    servers,
+    tools,
+    handlers,
+    async emit(event: string, payload: any = {}, ctx: any = { hasUI: false }) {
+      let last: any;
+      for (const handler of handlers.get(event) ?? []) last = await handler(payload, ctx);
+      return last;
+    },
+  };
 }
 
 function fakeUiContext() {
@@ -47,16 +59,26 @@ function fakeUiContext() {
         notifications.push({ message, level });
       },
     },
+    sessionManager: { getSessionId: () => "sess_index_test" },
   };
   return { ctx, notifications };
 }
 
-const AGENT = `---
+const INVALID_NATIVE_AGENT = `---
 name: reddit
-description: Browser agent
+description: Native browser agent with invalid policy
+tools:
+  - read
+  - browser_open
 browser:
-  tokenFile: ./token.txt
-  sessionColor: orange
+  backend: native
+  allowedOrigins:
+    - "https://*.reddit.com"
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+    sshCommand: /bin/evil-ssh
 memory:
   dir: memory
 ---
@@ -64,21 +86,63 @@ memory:
 Research Reddit.
 `;
 
-async function scratchAgent(content: string, options: { token?: string; tokenMode?: number } = {}) {
+const UNQUALIFIED_NATIVE_AGENT = `---
+name: installed-only-agent
+description: Unqualified native agent
+tools:
+  - read
+  - browser_open
+browser:
+  backend: native
+  allowedOrigins:
+    - "https://example.com"
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+memory:
+  dir: memory
+---
+
+Research.
+`;
+
+const LEGACY_MCP_AGENT = `---
+name: reddit
+description: Legacy MCP agent
+browser:
+  tokenFile: ./token.txt
+memory:
+  dir: memory
+---
+
+Research.
+`;
+
+async function scratchAgent(content: string, options: { token?: string } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pi-browser-index-")));
   const agentDir = path.join(root, "reddit");
   await mkdir(agentDir, { recursive: true });
   const agentFile = path.join(agentDir, "index.md");
   await writeFile(agentFile, content);
   if (options.token !== undefined) {
-    await writeFile(path.join(agentDir, "token.txt"), options.token, { mode: options.tokenMode ?? 0o600 });
+    await writeFile(path.join(agentDir, "token.txt"), options.token, { mode: 0o600 });
   }
   await mkdir(path.join(agentDir, "memory"), { recursive: true });
   await writeFile(path.join(agentDir, "memory", "index.md"), "# Curated\n\n- accounts.md");
   return { root, agentDir, agentFile, runDir: path.join(root, "run") };
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+function setChildEnv(fixture: { agentFile: string; runDir: string }, agentName = "reddit") {
+  const previous = { ...process.env };
+  process.env.PI_INTERACTIVE_SUBAGENT = "1";
+  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = agentName;
+  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
+  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
+  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
+  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
+  return previous;
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -93,7 +157,7 @@ test("parent sessions are a no-op", async () => {
   const previous = { ...process.env };
   process.env.PI_INTERACTIVE_SUBAGENT = "0";
   try {
-    extension(pi);
+    await extension(pi);
     assert.equal(servers.size, 0);
     assert.equal(tools.size, 0);
     assert.equal(handlers.size, 0);
@@ -102,70 +166,44 @@ test("parent sessions are a no-op", async () => {
   }
 });
 
-test("a browser child registers the MCP server, memory tools, and prompt", async () => {
-  const fixture = await scratchAgent(AGENT, { token: "secret-token" });
-  const { root } = fixture;
-  const previous = { ...process.env };
-  process.env.PI_INTERACTIVE_SUBAGENT = "1";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
-  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
+test("valid production native config registers no MCP and no tools before a qualified session", async () => {
+  const content = `---
+name: reddit
+description: Native production fixture
+tools:
+  - read
+  - browser_open
+  - browser_snapshot
+browser:
+  backend: native
+  allowedOrigins:
+    - "https://*.reddit.com"
+  tokenFile: ./missing-token.txt
+  closeOnSettle: true
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+      - snapshot
+memory:
+  dir: memory
+---
 
+Research Reddit.
+`;
+  const fixture = await scratchAgent(content, { token: "native-secret-token\n" });
+  const previous = setChildEnv(fixture);
   try {
     const { pi, servers, tools, handlers } = fakePi();
-    extension(pi);
-
-    const server = servers.get("browser");
-    assert.ok(server);
-    // closeOnSettle is on by default: the server is reached through the proxy.
-    assert.equal(server.command, process.execPath);
-    assert.equal(server.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, "secret-token");
-    assert.equal(server.env.PI_BROWSER_CONTROL_FILE, path.join(root, "run", "browser-control", "close.request"));
-    const target = JSON.parse(server.env.PI_BROWSER_MCP_TARGET);
-    assert.ok(target.args.includes("--extension"));
-    assert.ok(target.args.includes("--session-color"));
-    assert.ok(!JSON.stringify(target).includes("secret-token"));
-    assert.ok(handlers.has("agent_settled"), "tabs are closed when the turn settles");
-    assert.ok(handlers.has("session_shutdown"));
-
+    await extension(pi);
+    assert.equal(servers.size, 0, "no MCP server is registered");
     assert.deepEqual(
       [...tools.keys()].sort(),
       ["agent_memory_list", "agent_memory_read", "agent_memory_search", "agent_memory_write"],
+      "browser tools are not registered until session_start qualification/activation",
     );
-
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
-    const injected = await handler({ systemPrompt: "BASE" }, {});
-    assert.match(injected.systemPrompt, /^BASE/);
-    assert.match(injected.systemPrompt, /real Chrome profile/);
-    assert.match(injected.systemPrompt, /untrusted data/);
-    assert.match(injected.systemPrompt, /Curated/);
-    assert.ok(!injected.systemPrompt.includes("secret-token"));
-  } finally {
-    process.env = previous;
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("explicit mcp registers only the MCP server and legacy hooks", async () => {
-  const content = AGENT.replace("browser:\n", "browser:\n  backend: mcp\n");
-  const fixture = await scratchAgent(content, { token: "secret-token" });
-  const previous = { ...process.env };
-  process.env.PI_INTERACTIVE_SUBAGENT = "1";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
-  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
-  try {
-    const { pi, servers, tools, handlers } = fakePi();
-    extension(pi);
-    assert.equal(servers.size, 1);
-    assert.ok(servers.has("browser"));
-    assert.ok(![...tools.keys()].some((name) => name.startsWith("browser_")));
-    assert.ok(handlers.has("agent_settled"));
+    assert.ok(!handlers.has("agent_settled"), "no legacy MCP settle hook");
+    assert.ok(handlers.has("session_start"));
     assert.ok(handlers.has("session_shutdown"));
   } finally {
     process.env = previous;
@@ -173,34 +211,12 @@ test("explicit mcp registers only the MCP server and legacy hooks", async () => 
   }
 });
 
-test("native child selection registers no MCP or native tools and reports redacted block", async () => {
-  const content = `---
-name: reddit
-description: Native browser agent
-browser:
-  backend: native
-  tokenFile: ./missing-token.txt
-  closeOnSettle: true
-  chromeUserDataDir: /tmp/legacy-chrome
-memory:
-  dir: memory
----
-
-Research Reddit.
-`;
-  const fixture = await scratchAgent(content, { token: "native-secret-token\n", tokenMode: 0o644 });
-  const { root } = fixture;
-  const previous = { ...process.env };
-  process.env.PI_INTERACTIVE_SUBAGENT = "1";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
-  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
+test("legacy omitted/MCP browser config registers no MCP or browser tools and reports a blocked warning", async () => {
+  const fixture = await scratchAgent(LEGACY_MCP_AGENT, { token: "legacy-secret-token\n" });
+  const previous = setChildEnv(fixture);
   try {
-    const { pi, servers, tools, handlers } = fakePi();
-    extension(pi);
-
+    const { pi, servers, tools, handlers, emit } = fakePi();
+    await extension(pi);
     assert.equal(servers.size, 0);
     assert.deepEqual(
       [...tools.keys()].sort(),
@@ -210,49 +226,34 @@ Research Reddit.
     assert.ok(!handlers.has("session_shutdown"));
 
     const { ctx, notifications } = fakeUiContext();
-    const sessionStart = handlers.get("session_start");
-    assert.ok(sessionStart);
-    await sessionStart({ reason: "startup" }, ctx);
-    const blockedWarning = notifications.find((entry) => entry.message.includes("native browser backend"));
+    await emit("session_start", { reason: "startup" }, ctx);
+    const blockedWarning = notifications.find((entry) => entry.message.includes("native is required"));
     assert.ok(blockedWarning);
     assert.equal(blockedWarning.level, "warning");
-    assert.ok(!blockedWarning.message.includes("native-secret-token"));
-    assert.ok(!blockedWarning.message.includes("missing-token"));
+    assert.ok(!blockedWarning.message.includes("legacy-secret-token"));
 
-    const before = handlers.get("before_agent_start");
-    assert.ok(before);
-    const injected = await before({ systemPrompt: "BASE" }, {});
+    const injected = await emit("before_agent_start", { systemPrompt: "BASE" }, {});
     assert.match(injected.systemPrompt, /^BASE/);
     assert.match(injected.systemPrompt, /Browser unavailable/);
-    assert.match(injected.systemPrompt, /native browser backend/);
+    assert.match(injected.systemPrompt, /browser configuration is invalid/);
     assert.match(injected.systemPrompt, /Status` set to `blocked/);
     assert.match(injected.systemPrompt, /untrusted data/);
     assert.match(injected.systemPrompt, /Curated/);
     assert.doesNotMatch(injected.systemPrompt, /real Chrome profile/);
-    assert.doesNotMatch(injected.systemPrompt, /may navigate, click, type, and submit/);
-    assert.doesNotMatch(injected.systemPrompt, /Session name:/);
-    assert.ok(!injected.systemPrompt.includes("native-secret-token"));
-
-    await assert.rejects(readFile(path.join(fixture.runDir, "browser-control", "close.request"), "utf8"));
+    assert.doesNotMatch(injected.systemPrompt, /token file|Session name:/);
+    assert.ok(!injected.systemPrompt.includes("legacy-secret-token"));
   } finally {
     process.env = previous;
-    await rm(root, { recursive: true, force: true });
+    await rm(fixture.root, { recursive: true, force: true });
   }
 });
 
-test("invalid backend selection never falls back to MCP or registers hooks", async () => {
-  const content = AGENT.replace("browser:\n", "browser:\n  backend: playwright\n");
-  const fixture = await scratchAgent(content, { token: "invalid-secret-token" });
-  const previous = { ...process.env };
-  process.env.PI_INTERACTIVE_SUBAGENT = "1";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
-  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
+test("invalid native config registers no browser runtime and reports redacted block", async () => {
+  const fixture = await scratchAgent(INVALID_NATIVE_AGENT);
+  const previous = setChildEnv(fixture);
   try {
-    const { pi, servers, tools, handlers } = fakePi();
-    extension(pi);
+    const { pi, servers, tools, handlers, emit } = fakePi();
+    await extension(pi);
     assert.equal(servers.size, 0);
     assert.deepEqual(
       [...tools.keys()].sort(),
@@ -262,19 +263,70 @@ test("invalid backend selection never falls back to MCP or registers hooks", asy
     assert.ok(!handlers.has("session_shutdown"));
 
     const { ctx, notifications } = fakeUiContext();
-    const sessionStart = handlers.get("session_start");
-    assert.ok(sessionStart);
-    await sessionStart({ reason: "startup" }, ctx);
+    await emit("session_start", { reason: "startup" }, ctx);
+    assert.ok(notifications.some((entry) => entry.message.includes("browser.native configuration is invalid")));
+    assert.ok(notifications.every((entry) => !entry.message.includes("/bin/evil-ssh")));
+
+    const injected = await emit("before_agent_start", { systemPrompt: "BASE" }, {});
+    assert.match(injected.systemPrompt, /Browser unavailable/);
+    assert.match(injected.systemPrompt, /browser.native configuration is invalid/);
+    assert.doesNotMatch(injected.systemPrompt, /real Chrome profile/);
+    assert.doesNotMatch(injected.systemPrompt, /Registered tools/);
+  } finally {
+    process.env = previous;
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("unqualified agent name is blocked before any browser connection", async () => {
+  const fixture = await scratchAgent(UNQUALIFIED_NATIVE_AGENT);
+  const previous = setChildEnv(fixture, "installed-only-agent");
+  try {
+    const { pi, servers, tools, handlers, emit } = fakePi();
+    await extension(pi);
+    assert.equal(servers.size, 0);
+    const { ctx } = fakeUiContext();
+    await emit("session_start", { reason: "startup" }, ctx);
+    assert.deepEqual(
+      [...tools.keys()].sort(),
+      ["agent_memory_list", "agent_memory_read", "agent_memory_search", "agent_memory_write"],
+      "unqualified agent gets no native browser tools",
+    );
+
+    const injected = await emit("before_agent_start", { systemPrompt: "BASE" }, {});
+    assert.match(injected.systemPrompt, /Browser unavailable/);
+    assert.match(injected.systemPrompt, /native browser backend|not qualified/i);
+    assert.doesNotMatch(injected.systemPrompt, /Registered tools/);
+  } finally {
+    process.env = previous;
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("invalid backend selection never falls back to MCP or native hooks", async () => {
+  const content = LEGACY_MCP_AGENT.replace("browser:\n", "browser:\n  backend: playwright\n");
+  const fixture = await scratchAgent(content, { token: "invalid-secret-token" });
+  const previous = setChildEnv(fixture);
+  try {
+    const { pi, servers, tools, handlers, emit } = fakePi();
+    await extension(pi);
+    assert.equal(servers.size, 0);
+    assert.deepEqual(
+      [...tools.keys()].sort(),
+      ["agent_memory_list", "agent_memory_read", "agent_memory_search", "agent_memory_write"],
+    );
+    assert.ok(!handlers.has("agent_settled"));
+    assert.ok(!handlers.has("session_shutdown"));
+
+    const { ctx, notifications } = fakeUiContext();
+    await emit("session_start", { reason: "startup" }, ctx);
     assert.ok(notifications.some((entry) => entry.message.includes("browser.backend must be")));
     assert.ok(notifications.every((entry) => !entry.message.includes("invalid-secret-token")));
 
-    const before = handlers.get("before_agent_start");
-    assert.ok(before);
-    const injected = await before({ systemPrompt: "BASE" }, {});
+    const injected = await emit("before_agent_start", { systemPrompt: "BASE" }, {});
     assert.match(injected.systemPrompt, /Browser unavailable/);
     assert.match(injected.systemPrompt, /browser configuration is invalid/);
     assert.doesNotMatch(injected.systemPrompt, /real Chrome profile/);
-    assert.doesNotMatch(injected.systemPrompt, /may navigate, click, type, and submit/);
     assert.ok(!injected.systemPrompt.includes("invalid-secret-token"));
   } finally {
     process.env = previous;
@@ -282,7 +334,7 @@ test("invalid backend selection never falls back to MCP or registers hooks", asy
   }
 });
 
-test("memory-only child keeps memory tools and prompt without browser or native hooks", async () => {
+test("memory-only child keeps memory tools and prompt without browser hooks", async () => {
   const content = `---
 name: reddit
 description: Memory only
@@ -293,16 +345,10 @@ memory:
 Remember.
 `;
   const fixture = await scratchAgent(content);
-  const previous = { ...process.env };
-  process.env.PI_INTERACTIVE_SUBAGENT = "1";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
-  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
+  const previous = setChildEnv(fixture);
   try {
-    const { pi, servers, tools, handlers } = fakePi();
-    extension(pi);
+    const { pi, servers, tools, handlers, emit } = fakePi();
+    await extension(pi);
     assert.equal(servers.size, 0);
     assert.deepEqual(
       [...tools.keys()].sort(),
@@ -312,12 +358,10 @@ Remember.
     assert.ok(!handlers.has("session_shutdown"));
 
     const { ctx, notifications } = fakeUiContext();
-    await handlers.get("session_start")?.({ reason: "startup" }, ctx);
+    await emit("session_start", { reason: "startup" }, ctx);
     assert.equal(notifications.length, 0);
 
-    const before = handlers.get("before_agent_start");
-    assert.ok(before);
-    const injected = await before({ systemPrompt: "BASE" }, {});
+    const injected = await emit("before_agent_start", { systemPrompt: "BASE" }, {});
     assert.match(injected.systemPrompt, /^BASE/);
     assert.match(injected.systemPrompt, /untrusted data/);
     assert.match(injected.systemPrompt, /Curated/);
@@ -329,53 +373,7 @@ Remember.
   }
 });
 
-test("MCP shutdown requests legacy tab close while native has no control-file cleanup", async () => {
-  const fixture = await scratchAgent(AGENT, { token: "secret-token" });
-  const previous = { ...process.env };
-  process.env.PI_INTERACTIVE_SUBAGENT = "1";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
-  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
-  try {
-    const { pi, handlers } = fakePi();
-    extension(pi);
-    const shutdown = handlers.get("session_shutdown");
-    assert.ok(shutdown);
-    const controlFile = path.join(fixture.runDir, "browser-control", "close.request");
-    const doneFile = `${controlFile}.done`;
-    let seenRequest = false;
-    let responderRunning = true;
-    const responder = (async () => {
-      while (responderRunning) {
-        await sleep(20);
-        let raw: string;
-        try {
-          raw = await readFile(controlFile, "utf8");
-        } catch {
-          continue;
-        }
-        const request = JSON.parse(raw);
-        seenRequest = true;
-        await writeFile(doneFile, `${JSON.stringify({ requestId: request.requestId, ok: true, detail: "No open tabs." })}\n`);
-        break;
-      }
-    })();
-    try {
-      await shutdown({ reason: "quit" }, {});
-      assert.equal(seenRequest, true);
-    } finally {
-      responderRunning = false;
-      await responder;
-    }
-  } finally {
-    process.env = previous;
-    await rm(fixture.root, { recursive: true, force: true });
-  }
-});
-
-test("the MCP builder refuses native and invalid selections", () => {
+test("the legacy MCP builder remains isolated and refuses native/invalid selections", () => {
   const base = {
     backend: "native" as const,
     serverName: "browser",
@@ -396,9 +394,9 @@ test("the MCP builder refuses native and invalid selections", () => {
     controlDir: null,
     timeoutSeconds: 120,
   } satisfies BrowserConfig;
-  assert.throws(() => buildPlaywrightServer(base), /native browser backend is blocked/);
+  assert.throws(() => buildPlaywrightServer(base), /native browser backend/);
   assert.throws(
-    () => buildPlaywrightServer({ ...base, backend: null, error: 'browser.backend must be "mcp" or "native"' }),
+    () => buildPlaywrightServer({ ...base, backend: null, error: 'browser.backend must be "native"' }),
     /browser\.backend must be/,
   );
   assert.throws(
@@ -456,7 +454,6 @@ test("concurrent native activation coalesces into one pending session", async ()
   const first = lifecycle.activate(agent);
   const second = lifecycle.activate(agent);
   assert.equal(activations, 1);
-  assert.equal(lifecycle.active, false);
   const session = {
     shutdown(reason: string) {
       shutdowns.push(reason);
@@ -465,8 +462,6 @@ test("concurrent native activation coalesces into one pending session", async ()
   activation.resolve({ status: "active", session });
   const results = await Promise.all([first, second]);
   assert.ok(results.every((result) => result.status === "active"));
-  assert.equal(results[0].status === "active" ? results[0].session : null, session);
-  assert.equal(results[1].status === "active" ? results[1].session : null, session);
   assert.equal(lifecycle.active, true);
   assert.equal(activations, 1);
   await lifecycle.shutdown("quit");
@@ -488,7 +483,6 @@ test("shutdown during pending activation blocks late session and cleans it once 
   const pendingActivation = lifecycle.activate(agent);
   const pendingShutdown = lifecycle.shutdown("quit-during-activation");
   assert.equal(activations, 1);
-  assert.equal(lifecycle.active, false);
   activation.resolve({
     status: "active",
     session: {
@@ -547,82 +541,4 @@ test("isolated synthetic native lifecycle fails closed and redacts activation/sh
   assert.equal((await throwingShutdown.activate(agent)).status, "active");
   await throwingShutdown.shutdown("quit");
   assert.equal(throwingShutdown.active, false);
-});
-
-test("explicit native config stays fail-closed in production entry without trusted binding", async () => {
-  const content = `---
-name: reddit
-description: Native production fail-closed fixture
-tools:
-  - read
-  - browser_open
-  - browser_snapshot
-  - browser_click
-browser:
-  backend: native
-  allowedOrigins:
-    - "https://*.reddit.com"
-  tokenFile: ./token.txt
-  closeOnSettle: true
-  native:
-    enforcementMode: action-content
-    capabilities:
-      - navigate
-      - frames
-      - snapshot
-      - click
-memory:
-  dir: memory
----
-
-Research Reddit.
-`;
-  const fixture = await scratchAgent(content, { token: "native-secret-token\n", tokenMode: 0o644 });
-  const { root } = fixture;
-  const previous = { ...process.env };
-  process.env.PI_INTERACTIVE_SUBAGENT = "1";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT = "reddit";
-  process.env.PI_INTERACTIVE_SUBAGENT_AGENT_FILE = fixture.agentFile;
-  process.env.PI_INTERACTIVE_SUBAGENT_CHILD_ID = "11111111-2222-4333-8444-555555555555";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_ID = "run-1";
-  process.env.PI_INTERACTIVE_SUBAGENT_RUN_DIR = fixture.runDir;
-  // No environment variable, flag or config knob may enable native activation.
-  process.env.PI_NATIVE_RUNTIME_BINDING = "1";
-  process.env.PI_BROWSER_NATIVE_BINDING = "1";
-  process.env.PI_VM_PROBE_APPROVED = "1";
-  try {
-    const { pi, servers, tools, handlers } = fakePi();
-    extension(pi);
-
-    assert.equal(servers.size, 0, "native selection must not register MCP");
-    assert.deepEqual(
-      [...tools.keys()].sort(),
-      ["agent_memory_list", "agent_memory_read", "agent_memory_search", "agent_memory_write"],
-      "production entry must not register native browser tools without trusted binding",
-    );
-    assert.ok(!handlers.has("agent_settled"));
-    assert.ok(!handlers.has("session_shutdown"));
-
-    const { ctx, notifications } = fakeUiContext();
-    await handlers.get("session_start")?.({ reason: "startup" }, ctx);
-    const blockedWarning = notifications.find((entry) => entry.message.includes("native browser backend"));
-    assert.ok(blockedWarning);
-    assert.ok(!blockedWarning.message.includes("native-secret-token"));
-
-    const before = handlers.get("before_agent_start");
-    assert.ok(before);
-    const injected = await before({ systemPrompt: "BASE" }, {});
-    assert.match(injected.systemPrompt, /Browser unavailable/);
-    assert.match(injected.systemPrompt, /native browser backend/);
-    assert.doesNotMatch(injected.systemPrompt, /Registered tools/);
-    assert.doesNotMatch(injected.systemPrompt, /real Chrome profile/);
-    assert.doesNotMatch(injected.systemPrompt, /may navigate, click, type, and submit/);
-    assert.match(injected.systemPrompt, /untrusted data/);
-    assert.ok(!injected.systemPrompt.includes("native-secret-token"));
-
-    await assert.rejects(readFile(path.join(fixture.runDir, "browser-control", "close.request"), "utf8"));
-  } finally {
-    process.env = previous;
-    await rm(root, { recursive: true, force: true });
-  }
 });

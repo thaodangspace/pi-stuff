@@ -27,12 +27,17 @@ export const SESSION_COLORS = [
 
 export type SessionColor = (typeof SESSION_COLORS)[number];
 
-export const BROWSER_BACKENDS = ["mcp", "native"] as const;
+export const BROWSER_BACKENDS = ["native"] as const;
 
-export type BrowserBackend = (typeof BROWSER_BACKENDS)[number];
+/** Legacy `mcp` is typed only for isolated historical modules; the parser rejects it. */
+export type BrowserBackend = "native" | "mcp";
+
+/** No MCP browser backend is registered; browser agents use native only. */
+export const LEGACY_MCP_BACKEND_REMOVED_REASON =
+  "Playwright MCP backend is not available; browser.backend: native is required";
 
 export const NATIVE_BACKEND_BLOCKED_REASON =
-  "native browser backend is blocked in this local-only phase: live qualification gates have not passed";
+  "native browser backend is blocked: trusted connection or runtime activation is unavailable";
 
 export interface MemoryConfig {
   enabled: boolean;
@@ -265,13 +270,16 @@ function parseBrowserBackend(
   value: unknown,
   present: boolean,
 ): { backend: BrowserBackend | null; error: string | null } {
-  if (!present || value === undefined) return { backend: "mcp", error: null };
-  if (value === "mcp" || value === "native") return { backend: value, error: null };
-  return { backend: null, error: 'browser.backend must be "mcp" or "native"' };
+  if (!present || value === undefined) {
+    return { backend: null, error: LEGACY_MCP_BACKEND_REMOVED_REASON };
+  }
+  if (value === "native") return { backend: "native", error: null };
+  if (value === "mcp") return { backend: null, error: LEGACY_MCP_BACKEND_REMOVED_REASON };
+  return { backend: null, error: 'browser.backend must be "native"' };
 }
 
 export function resolveBrowserBackend(browser: BrowserConfig): BrowserBackend | null {
-  return browser.backend === undefined ? "mcp" : browser.backend;
+  return browser.backend === "native" ? "native" : null;
 }
 
 function parseChromeUserDataDir(value: unknown, warnings: string[]): string | null {
@@ -482,7 +490,6 @@ function parseBrowserConfig(
     Object.prototype.hasOwnProperty.call(value, "backend"),
   );
   const backend = backendSelection.backend;
-  const isMcp = backend === "mcp";
 
   let serverName = stringValue(value.serverName) ?? "browser";
   if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(serverName)) {
@@ -493,33 +500,14 @@ function parseBrowserConfig(
   const configuredArgs = Array.isArray(value.args) ? stringArray(value.args) : null;
   const args = configuredArgs ?? ["-y", "@playwright/mcp@latest"];
 
-  let token: string | null = null;
-  let error: string | null = null;
-  if (isMcp) {
-    if (value.tokenEnv !== undefined) {
-      warnings.push("browser.tokenEnv is not supported; use browser.tokenFile with mode 0600");
-    }
-
-    const rawTokenFile = stringValue(value.tokenFile);
-    if (!rawTokenFile) {
-      error = "browser.tokenFile is required";
-    } else {
-      const expanded = expandHome(rawTokenFile);
-      const tokenFile = path.isAbsolute(expanded) ? expanded : path.resolve(agentDir, expanded);
-      if (isInside(agentDir, tokenFile)) {
-        warnings.push("browser.tokenFile should live outside the agent directory, for example ~/.pi/agent/secrets/");
-      }
-      const read = readTokenFile(tokenFile);
-      if (read.ok) token = read.token;
-      else error = read.error;
-    }
-  } else {
-    error = backend === "native" ? NATIVE_BACKEND_BLOCKED_REASON : backendSelection.error;
-  }
+  // Native config never reads a token file. Legacy MCP fields are ignored on
+  // native selection and rejected without fallback for any other selection.
+  const token: string | null = null;
+  let error: string | null = backendSelection.error;
 
   const profileDirName = oneLine(stringValue(value.profileDirName) ?? "", 64) || null;
-  const chromeUserDataDir = isMcp ? parseChromeUserDataDir(value.chromeUserDataDir, warnings) : null;
-  const resumeSession = isMcp ? booleanValue(value.resumeSession, false) : false;
+  const chromeUserDataDir: string | null = null;
+  const resumeSession = false;
   const defaultSessionName = resumeSession
     ? `pi-ia-${agentName}`
     : `pi-ia-${agentName}${childId ? `-${childId.slice(0, 8)}` : ""}`;
@@ -536,17 +524,8 @@ function parseBrowserConfig(
     }
   }
 
-  if (isMcp && resumeSession) {
-    warnings.push(
-      "browser.resumeSession needs a @playwright/mcp that supports --resume-session; 0.0.86 rejects the flag",
-    );
-  }
-
-  const closeOnSettle = isMcp ? booleanValue(value.closeOnSettle, true) : false;
-  const controlDir = isMcp && runDir ? path.join(runDir, "browser-control") : null;
-  if (isMcp && closeOnSettle && !controlDir) {
-    warnings.push("browser.closeOnSettle needs PI_INTERACTIVE_SUBAGENT_RUN_DIR; tabs are not closed when the turn settles");
-  }
+  const closeOnSettle = false;
+  const controlDir: string | null = null;
 
   const allowedOrigins = stringList(value.allowedOrigins, /[;,]/);
   const blockedOrigins = stringList(value.blockedOrigins, /[;,]/);
@@ -557,18 +536,16 @@ function parseBrowserConfig(
     const forbidden = Object.keys(value).find((key) => NATIVE_FORBIDDEN_BROWSER_KEYS.has(key));
     if (forbidden !== undefined) {
       nativeError = "browser.native configuration cannot set connection, executable, or secret fields";
+    } else if (!Object.prototype.hasOwnProperty.call(value, "native")) {
+      nativeError = "browser.native configuration is required";
     } else {
       const parsedNative = parseBrowserNativeConfig(value.native, { allowedOrigins, blockedOrigins });
       native = parsedNative.config;
       nativeError = parsedNative.error;
     }
-    if (nativeError !== null) {
-      error = nativeError;
-    } else {
-      error = NATIVE_BACKEND_BLOCKED_REASON;
-    }
-  } else if (value.native !== undefined && backend !== null) {
-    warnings.push("browser.native is ignored unless browser.backend is native");
+    error = nativeError;
+  } else if (value.native !== undefined) {
+    warnings.push("browser.native is ignored because browser.backend is not native");
   }
 
   return {
@@ -663,10 +640,8 @@ export function loadAgentConfig(options: LoadAgentOptions = {}): LoadedAgent | n
     if (memory.enabled && !allows("agent_memory_*")) {
       warnings.push("agent tools do not include agent_memory_*; memory tools will be filtered out by --tools");
     }
-    if (browser && resolveBrowserBackend(browser) === "mcp" && !allows(`mcp__${browser.serverName}__*`)) {
-      warnings.push(
-        `agent tools do not include mcp__${browser.serverName}__*; browser tools will be filtered out by --tools`,
-      );
+    if (browser && resolveBrowserBackend(browser) === "native" && toolList.some((tool) => tool.startsWith("mcp__"))) {
+      warnings.push("agent tools include MCP browser tool names; native browser tools use browser_* names");
     }
   }
 

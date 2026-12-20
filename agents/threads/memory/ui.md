@@ -1,5 +1,11 @@
 # UI map
 
+> Native runtime note (2026-12-20): `browser_evaluate`, `browser_run_code_unsafe`
+> and DOM querying tools are unavailable. Use `browser_snapshot` (with
+> continuation for long feeds), `browser_scroll`/`browser_press` (PageUp/PageDown/
+> Home/End/Arrows only), and `browser_open`; the DOM/selector details below are
+> historical hints for interpreting snapshots, not executable JavaScript.
+
 Append only what changes automation: selectors, element locations, language of
 the UI, viewport or scroll behaviour. No post or account content.
 

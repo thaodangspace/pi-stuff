@@ -4,8 +4,8 @@
  * Model-facing adapters over NativeSession. Every action is validated again in
  * trusted session code, stays on public Playwright locator/page APIs, uses
  * bounded timeouts and output, and never implicitly submits, evaluates model
- * JavaScript or transfers files. Registration is not wired into index.ts until
- * the later activation phase.
+ * JavaScript or transfers files. Registration is performed only by the
+ * native-only child runtime for explicitly granted capabilities.
  */
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type TSchema } from "typebox";
@@ -436,7 +436,7 @@ const PressParams = Type.Object({
     }),
   ),
   key: Type.String({
-    description: "Validated key name or modifier combination, for example PageDown (strict/legacy mode only; excluded in action/content mode)",
+    description: "Validated key name; action/content mode accepts only PageUp, PageDown, Home, End, ArrowUp or ArrowDown (no modifiers, text entry, Enter, Tab or Escape). Strict/legacy mode accepts validated key combinations.",
     minLength: 1,
     maxLength: NATIVE_ACTION_DEFAULTS.maxKeyLength,
   }),
@@ -814,7 +814,7 @@ export function createNativeToolDefinitions(session: NativeSession): NativeToolD
       name: "browser_press",
       label: "Browser Press",
       description:
-        "Press one validated key on an owned tab, optionally focusing a current snapshot ref first. Strict/legacy mode only; keyboard press is excluded in action/content mode because focus-changing locator press and global keyboard dispatch are not demonstrably safe.",
+        "Press one validated key on an owned tab, optionally focusing a current snapshot ref first. In action/content mode only the non-editing scroll keys PageUp, PageDown, Home, End, ArrowUp and ArrowDown are accepted on a fresh snapshot state; text entry, Enter, Tab, Escape and modifiers are rejected.",
       parameters: PressParams,
       async execute(_toolCallId, params, signal) {
         try {
@@ -1054,7 +1054,7 @@ export function createNativeToolDefinitions(session: NativeSession): NativeToolD
   return definitions;
 }
 
-/** Register all native tools. Not called from index.ts until Phase 5 activation. */
+/** Register all native tools for a normal action/content session. */
 export function registerNativeTools(pi: ExtensionAPI, session: NativeSession): void {
   for (const definition of createNativeToolDefinitions(session)) {
     pi.registerTool(definition);

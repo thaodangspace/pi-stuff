@@ -1,5 +1,9 @@
 # Flows
 
+> Native runtime note (2026-12-20): use `browser_snapshot` continuations/
+> `browser_scroll` instead of `browser_find`/`browser_evaluate`; DOM/evaluate
+> references below are historical selector hints only.
+
 ## Entry points (verified 2026-12-04, HTTP 200)
 
 - `https://www.anthropic.com/engineering` — post index (card per post)
@@ -26,7 +30,7 @@
   `/academy/evaluate`, `/academy/datasets`, `/academy/experiments`,
   `/academy/monitoring`, `/academy/examples`, `/academy/library`,
   `/academy/japan`, `/academy/examples`
-- module pages are long docs pages; jump with `browser_find` on the heading text
+- module pages are long docs pages; use snapshot continuations/scroll and search the snapshot text for the heading
 
 ## awesome-harness-engineering
 

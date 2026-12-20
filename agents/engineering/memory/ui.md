@@ -1,5 +1,9 @@
 # UI map
 
+> Native runtime note (2026-12-20): `browser_find` and `browser_evaluate` are
+> unavailable. Use `browser_snapshot` (set `maxBytes`/continue the cursor) and
+> `browser_scroll`/`browser_press`; selector/DOM notes below are historical hints.
+
 ## Anthropic engineering (`/engineering`)
 
 - one card per post; the title is an `<a>` whose `href` is `/research/<slug>`
@@ -18,10 +22,10 @@
 ## GitHub awesome list
 
 - rendered README: headings, anchor list, then bullet entries; long page
-- `browser_find` on a section name (e.g. "Evals & Observability") beats
-  scrolling
-- for bulk link extraction, `browser_evaluate` over the README container is
-  cheaper than a full snapshot; read only `##`/`###` sections and their lists
+- search snapshot text for a section name (e.g. "Evals & Observability") or
+  scroll to the heading instead of blind scrolling
+- for links, read the snapshot output and continuation chunks; `browser_evaluate`
+  is not available in native mode
 
 ## EleutherAI papers (`/papers/`)
 

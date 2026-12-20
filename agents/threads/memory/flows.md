@@ -1,5 +1,11 @@
 # Flows
 
+> Native runtime note (2026-12-20): the native tools are `browser_open`,
+> `browser_snapshot` (continuations for long pages), `browser_click`,
+> `browser_type`, `browser_press` (scroll keys only), `browser_wait`, and
+> `browser_scroll`. Historical `browser_evaluate`/`run_code`/DOM notes below are
+> selector hints only and cannot be called in native mode.
+
 ## Search
 
 - entry: `https://www.threads.com/search?q=<urlencoded query>`

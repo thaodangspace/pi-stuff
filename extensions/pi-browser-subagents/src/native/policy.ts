@@ -69,12 +69,13 @@ export const NATIVE_ENFORCEMENT_MODES: readonly EnforcementMode[] = Object.freez
 /**
  * Capabilities the local Playwright action/content driver can enforce on a
  * verified owned page. Individually granted ref actions (`click`, `type`,
- * `select`), bounded ref state `wait`, bounded ref-targeted `scroll` and
- * explicit bounded `screenshot` are supported on verified current refs/pages.
- * History, popups, keyboard `press` (focus-changing locator dispatch or global
- * keyboard), tab management and close stay excluded and fail closed in this
- * mode. Scroll is ref-targeted only and never uses page-global wheel
- * coordinates because those could dispatch into an unknown frame.
+ * `select`), bounded non-editing scroll `press` keys, bounded ref state `wait`,
+ * bounded ref-targeted `scroll` and explicit bounded `screenshot` are supported
+ * on verified current refs/pages. History, popups, tab management and close
+ * stay excluded and fail closed in this mode. Scroll is ref-targeted only and
+ * never uses page-global wheel coordinates because those could dispatch into an
+ * unknown frame. Press is limited to an explicit non-editing scroll key set,
+ * never text entry, Enter, Tab, Escape or modifier combinations.
  */
 export const NATIVE_ACTION_CONTENT_CAPABILITIES = Object.freeze([
   "navigate",
@@ -83,12 +84,23 @@ export const NATIVE_ACTION_CONTENT_CAPABILITIES = Object.freeze([
   "click",
   "type",
   "select",
+  "press",
   "wait",
   "scroll",
   "screenshot",
 ] as const);
 
 export type NativeActionContentCapability = (typeof NATIVE_ACTION_CONTENT_CAPABILITIES)[number];
+
+/** Non-editing navigation keys permitted for action/content `press`. */
+export const NATIVE_ACTION_CONTENT_PRESS_KEYS = Object.freeze([
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  "ArrowUp",
+  "ArrowDown",
+] as const);
 
 /**
  * Explicit opt-in read-only main-document mode. It is never granted implicitly
@@ -254,6 +266,8 @@ export interface RequestPolicyInput {
 interface ParsedOriginPattern {
   scheme: "http" | "https";
   wildcard: boolean;
+  /** Explicit `https://*` public-web wildcard; never matches local/private/IP hosts. */
+  anyPublic: boolean;
   host: string;
   port: number;
 }
@@ -272,6 +286,12 @@ function defaultPort(scheme: "http" | "https"): number {
 
 function parseOriginPattern(raw: unknown): { normalized: string; parsed: ParsedOriginPattern } | null {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 255 || raw !== raw.trim()) return null;
+  if (/^https:\/\/\*\/?$/i.test(raw)) {
+    return {
+      normalized: "https://*",
+      parsed: { scheme: "https", wildcard: false, anyPublic: true, host: "*", port: 443 },
+    };
+  }
   const match = ORIGIN_PATTERN.exec(raw);
   if (!match?.[1] || !match[3]) return null;
   const scheme = match[1].toLowerCase();
@@ -287,7 +307,7 @@ function parseOriginPattern(raw: unknown): { normalized: string; parsed: ParsedO
   }
   const port = explicitPort ?? defaultPort(scheme);
   const normalized = `${scheme}://${wildcard ? "*." : ""}${host}${port === defaultPort(scheme) ? "" : `:${port}`}`;
-  return { normalized, parsed: { scheme, wildcard, host, port } };
+  return { normalized, parsed: { scheme, wildcard, anyPublic: false, host, port } };
 }
 
 function normalizeOriginList(value: unknown): string[] | null {
@@ -523,6 +543,30 @@ function matchesOrigin(pattern: ParsedOriginPattern, url: URL, scheme: "http" | 
   const urlPort = url.port === "" ? defaultPort(scheme) : Number(url.port);
   if (pattern.port !== urlPort) return false;
   const host = url.hostname.toLowerCase();
+  if (pattern.anyPublic) {
+    // Public browsing only: explicit https, default port, public DNS host for
+    // the default/typical port form (the check above already requires 443),
+    // never IP literals or local/private names.
+    if (scheme !== "https" || urlPort !== 443) return false;
+    if (
+      host.length === 0 ||
+      host.length > 253 ||
+      host.includes(":") ||
+      host.startsWith("[") ||
+      IPV4_PATTERN.test(host) ||
+      !host.includes(".") ||
+      !HOST_PATTERN.test(host) ||
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      host.endsWith(".lan") ||
+      host.endsWith(".home.arpa")
+    ) {
+      return false;
+    }
+    return true;
+  }
   if (!pattern.wildcard) return host === pattern.host;
   return host.length > pattern.host.length + 1 && host.endsWith(`.${pattern.host}`);
 }

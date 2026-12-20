@@ -1,5 +1,5 @@
 /**
- * Native Playwright connection transport (Phase 2 feasibility).
+ * Native Playwright connection transport used by the production native runtime.
  *
  * Playwright Core runs on the Mac and attaches to the VM Chrome through the
  * public `ConnectOverCDPTransport` API. One authenticated SSH session per

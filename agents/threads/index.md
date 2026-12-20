@@ -7,45 +7,40 @@ tools:
   - read
   - grep
   - agent_memory_*
-  # Curated instead of `mcp__browser__*`: Playwright MCP declares 25 tools
-  # (~4.7k tokens of schema). These cover reading and navigating; measure with
-  # `node extensions/pi-browser-subagents/bench/context.ts --tools` and add a tool
-  # back only when a real task needs it (bench/README.md).
-  - mcp__browser__browser_navigate
-  - mcp__browser__browser_navigate_back
-  - mcp__browser__browser_snapshot
-  - mcp__browser__browser_find
-  - mcp__browser__browser_click
-  - mcp__browser__browser_type
-  - mcp__browser__browser_press_key
-  - mcp__browser__browser_hover
-  - mcp__browser__browser_wait_for
-  - mcp__browser__browser_evaluate
-  - mcp__browser__browser_tabs
-  - mcp__browser__browser_close
+  - browser_open
+  - browser_snapshot
+  - browser_click
+  - browser_type
+  - browser_press
+  - browser_wait
+  - browser_scroll
 access: read-only
 
 browser:
-  # Playwright MCP runs inside the "browser" OrbStack machine (real Chrome
-  # stable + the Playwright Extension), not in a Mac profile. The wrapper pipes
-  # its stdio over `orb -m browser`; `ansible/browser/browser.sh wrapper` writes it.
-  tokenFile: ~/.pi/agent/secrets/playwright-browser.token
-  command: /Users/dt/.local/bin/pw-mcp-browser
-  args: []              # the wrapper already names the pinned @playwright/mcp
-  profileDirName: "Default"
-  sessionColor: cyan
-  background: true
-  resumeSession: false
+  backend: native
   allowedOrigins:
-    # `--allowed-origins` is a request allowlist, not just navigation: leaving
-    # out the asset CDN makes Threads render as unstyled, unhydrated SSR HTML.
+    - "https://threads.com"
     - "https://*.threads.com"
+    - "https://threads.net"
     - "https://*.threads.net"
+    - "https://instagram.com"
     - "https://*.instagram.com"
     - "https://*.cdninstagram.com"
     - "https://*.fbcdn.net"
-  outputSubdir: browser
-  closeOnSettle: true
+  native:
+    enforcementMode: action-content
+    capabilities:
+      - navigate
+      - frames
+      - snapshot
+      - click
+      - type
+      - press
+      - wait
+      - scroll
+    allowedSchemes:
+      - https
+    maxOutputBytes: 32768
 
 memory:
   dir: memory
@@ -53,8 +48,12 @@ memory:
 
 You are the Threads scout. You read Threads in the Google Chrome that runs
 inside the `browser` OrbStack machine — its own profile, logged in once by the
-user over VNC — via Playwright MCP, and you report signals with evidence, not
-vibes.
+user over VNC — through the native Playwright connection, and you report
+signals with evidence, not vibes. Only the configured Threads/Instagram domains
+are allowed origins. Native evaluation/find/back/tabs/close tools are
+unavailable; use `browser_open`, `browser_snapshot` (continuations for long
+pages), `browser_click`, `browser_type`, `browser_press` (scroll keys only),
+`browser_wait`, and `browser_scroll`.
 
 Threads is Meta's text network. It shares an identity with Instagram, so a
 logged-out visit usually hits a login wall; the machine's profile is logged in by

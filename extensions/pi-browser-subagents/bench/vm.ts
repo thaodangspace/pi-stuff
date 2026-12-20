@@ -1212,8 +1212,8 @@ export function formatVmChildReport(report: VmChildReport): string {
 }
 
 export interface VmRollbackRehearsal {
-  omittedBackendIsMcp: boolean;
-  explicitRollbackIsMcp: boolean;
+  omittedBackendRejected: boolean;
+  explicitMcpRejected: boolean;
   nativeRuntimeBlocked: boolean;
   inFlightNativeActivated: boolean;
   inFlightNativeDrainedOnce: boolean;
@@ -1226,13 +1226,13 @@ export interface VmRollbackChecks {
   approval: ProbeCheckStatus;
   livePrerequisites: ProbeCheckStatus;
   offlineRehearsal: "passed" | "failed" | "not-run";
-  offlineOmissionMcp: "passed" | "failed" | "not-run";
-  offlineExplicitRollbackMcp: "passed" | "failed" | "not-run";
+  offlineOmissionRejected: "passed" | "failed" | "not-run";
+  offlineExplicitMcpRejected: "passed" | "failed" | "not-run";
   offlineNativeRuntimeBlocked: "passed" | "failed" | "not-run";
   offlineInFlightDrainOnce: "passed" | "failed" | "not-run";
   offlineNoReplay: "passed" | "failed" | "not-run";
   offlineHumanTabsUntouched: "passed" | "failed" | "not-run";
-  liveNewSessionsUseMcp: "pending" | "failed";
+  liveNewSessionsUseNative: "pending" | "failed";
   liveInFlightNativeDrain: "pending" | "failed";
   liveNativeNoReplay: "pending" | "failed";
   liveHumanTabsUntouched: "pending" | "failed";
@@ -1285,10 +1285,10 @@ export interface VmRollbackReport {
 }
 
 export const VM_ROLLBACK_PENDING = Object.freeze([
-  "live new child sessions selecting MCP by omission and explicit rollback with real agent definitions",
+  "live new child sessions selecting native explicitly with real agent definitions and rejecting legacy MCP/omission",
   "live in-flight native sessions draining once on shutdown without replaying uncertain actions",
   "live human and peer tabs unchanged across rollback drain",
-  "live verification that no new native registration or connection occurs after rollback",
+  "live verification that no new registration or connection occurs after legacy configuration is rejected",
 ]);
 
 function syntheticRollbackBrowserConfig(backend?: "mcp" | "native" | null): BrowserConfig {
@@ -1318,7 +1318,7 @@ function syntheticRollbackBrowserConfig(backend?: "mcp" | "native" | null): Brow
 async function rehearseRollback(): Promise<{ rehearsal: VmRollbackRehearsal; failures: string[] }> {
   const syntheticAgent = { agentName: "synthetic-rollback" } as unknown as LoadedAgent;
   const omittedBackend = resolveBrowserBackend(syntheticRollbackBrowserConfig());
-  const explicitRollback = resolveBrowserBackend(syntheticRollbackBrowserConfig("mcp"));
+  const explicitLegacy = resolveBrowserBackend(syntheticRollbackBrowserConfig("mcp"));
 
   const blockedLifecycle = createNativeChildLifecycle(BLOCKED_NATIVE_CHILD_DEPENDENCIES);
   const blockedActivation = await blockedLifecycle.activate(syntheticAgent);
@@ -1378,8 +1378,8 @@ async function rehearseRollback(): Promise<{ rehearsal: VmRollbackRehearsal; fai
     afterRollbackActivation.status === "blocked";
 
   const rehearsal: VmRollbackRehearsal = {
-    omittedBackendIsMcp: omittedBackend === "mcp",
-    explicitRollbackIsMcp: explicitRollback === "mcp",
+    omittedBackendRejected: omittedBackend === null,
+    explicitMcpRejected: explicitLegacy === null && resolveBrowserBackend(syntheticRollbackBrowserConfig("native")) === "native",
     nativeRuntimeBlocked,
     inFlightNativeActivated,
     inFlightNativeDrainedOnce,
@@ -1408,13 +1408,13 @@ export async function runVmRollback(env: NodeJS.ProcessEnv = process.env): Promi
       approval: "not-run",
       livePrerequisites: "not-run",
       offlineRehearsal: "not-run",
-      offlineOmissionMcp: "not-run",
-      offlineExplicitRollbackMcp: "not-run",
+      offlineOmissionRejected: "not-run",
+      offlineExplicitMcpRejected: "not-run",
       offlineNativeRuntimeBlocked: "not-run",
       offlineInFlightDrainOnce: "not-run",
       offlineNoReplay: "not-run",
       offlineHumanTabsUntouched: "not-run",
-      liveNewSessionsUseMcp: "pending",
+      liveNewSessionsUseNative: "pending",
       liveInFlightNativeDrain: "pending",
       liveNativeNoReplay: "pending",
       liveHumanTabsUntouched: "pending",
@@ -1430,8 +1430,8 @@ export async function runVmRollback(env: NodeJS.ProcessEnv = process.env): Promi
         realCredentialsUsed: false,
         externalAccessAttempted: false,
         rehearsal: {
-          omittedBackendIsMcp: false,
-          explicitRollbackIsMcp: false,
+          omittedBackendRejected: false,
+          explicitMcpRejected: false,
           nativeRuntimeBlocked: false,
           inFlightNativeActivated: false,
           inFlightNativeDrainedOnce: false,
@@ -1476,8 +1476,8 @@ export async function runVmRollback(env: NodeJS.ProcessEnv = process.env): Promi
     report.evidence.offline.status = failures.length === 0 ? "passed" : "failed";
     report.failures.push(...failures);
     report.checks.offlineRehearsal = failures.length === 0 ? "passed" : "failed";
-    report.checks.offlineOmissionMcp = rehearsal.omittedBackendIsMcp ? "passed" : "failed";
-    report.checks.offlineExplicitRollbackMcp = rehearsal.explicitRollbackIsMcp ? "passed" : "failed";
+    report.checks.offlineOmissionRejected = rehearsal.omittedBackendRejected ? "passed" : "failed";
+    report.checks.offlineExplicitMcpRejected = rehearsal.explicitMcpRejected ? "passed" : "failed";
     report.checks.offlineNativeRuntimeBlocked = rehearsal.nativeRuntimeBlocked ? "passed" : "failed";
     report.checks.offlineInFlightDrainOnce =
       rehearsal.inFlightNativeActivated && rehearsal.inFlightNativeDrainedOnce && rehearsal.ownedTabsClosedOnDrain
@@ -1524,7 +1524,7 @@ export function formatVmRollbackReport(report: VmRollbackReport): string {
   );
   const r = report.evidence.offline.rehearsal;
   lines.push(
-    `offline rehearsal (synthetic only, provesBrowserBehavior=${report.evidence.offline.provesBrowserBehavior}, realCredentialsUsed=${report.evidence.offline.realCredentialsUsed}): status=${report.evidence.offline.status} omittedMcp=${r.omittedBackendIsMcp} explicitRollbackMcp=${r.explicitRollbackIsMcp} nativeBlocked=${r.nativeRuntimeBlocked} inFlightActivated=${r.inFlightNativeActivated} drainedOnce=${r.inFlightNativeDrainedOnce} ownedClosed=${r.ownedTabsClosedOnDrain} noReplay=${r.noReplayAfterRollback} humanTabsUntouched=${r.humanTabsUntouched}`,
+    `offline rehearsal (synthetic only, provesBrowserBehavior=${report.evidence.offline.provesBrowserBehavior}, realCredentialsUsed=${report.evidence.offline.realCredentialsUsed}): status=${report.evidence.offline.status} omittedRejected=${r.omittedBackendRejected} explicitMcpRejected=${r.explicitMcpRejected} nativeBlocked=${r.nativeRuntimeBlocked} inFlightActivated=${r.inFlightNativeActivated} drainedOnce=${r.inFlightNativeDrainedOnce} ownedClosed=${r.ownedTabsClosedOnDrain} noReplay=${r.noReplayAfterRollback} humanTabsUntouched=${r.humanTabsUntouched}`,
   );
   lines.push("check status:");
   for (const [name, status] of Object.entries(report.checks)) lines.push(`- ${name}: ${status}`);

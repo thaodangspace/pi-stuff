@@ -1,7 +1,7 @@
 {
   "name": "pi-browser-subagents",
   "version": "0.1.0",
-  "description": "Browser-capable interactive pi subagents: real Chrome profile via Playwright MCP extension plus per-agent persistent memory",
+  "description": "Browser-capable interactive pi subagents: native Playwright Core over a private SSH-loopback CDP tunnel to the OrbStack browser VM profile plus per-agent persistent memory",
   "type": "module",
   "license": "MIT",
   "engines": {

@@ -1,5 +1,11 @@
 # UI map
 
+> Native runtime note (2026-12-20): `browser_evaluate` and DOM extraction are
+> unavailable. Read rendered text/links through `browser_snapshot` (use the
+> continuation cursor for long pages) and navigate with `browser_open`; treat
+> the selector/attribute recipes below as historical hints for what to look for,
+> not executable tools.
+
 - Reddit renders in **Vietnamese** in this profile; nav and button labels match
   Vietnamese strings (e.g. "Phần bình luận", "giờ trước"), not English ones.
 - Fast extraction: `document.querySelector('shreddit-post')` exposes attributes
@@ -7,8 +13,8 @@
   cheaper and steadier than parsing rendered text.
 - Thread pages render only ~10 top-level comment nodes; `?sort=top` ranks them,
   and scrolling does not reliably lazy-load more.
-- `browser_*` tools require the Playwright extension in the profile the agent
-  pins; the failure is pre-navigation (see `blockers.md`).
+- The old Playwright extension/profile notes above are historical; native
+  turns use the authenticated VM connection and report typed errors instead.
 
 ## 2026-12-04T06:11:26.169Z · run 20261204T060817Z-01e04d
 

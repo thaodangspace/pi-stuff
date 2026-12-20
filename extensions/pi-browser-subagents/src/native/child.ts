@@ -1,8 +1,8 @@
 /**
- * Reusable native child extension integration (Phase 5 local development, unregistered).
+ * Reusable native child extension integration (used by the native-only production runtime).
  *
- * Builds on the existing child activation lifecycle without wiring runtime
- * native registration into `index.ts`. Policy must be an explicit trusted
+ * Builds on the existing child activation lifecycle used by the native-only
+ * runtime. Policy must be an explicit trusted
  * `action-content` policy; strict `pre-request` policies and unsupported
  * capabilities fail closed before any connection/session access. Only tools
  * whose own capability is explicitly granted are registered. Shutdown performs
@@ -56,14 +56,14 @@ const MAX_REASON_LENGTH = 64;
 
 /**
  * Maps each supported native tool to the single explicit capability that must
- * be granted before that tool is registered. Bounded `browser_wait` and
- * ref-targeted `browser_scroll` require their own explicit capabilities.
- * History, popup, keyboard `browser_press` (focus-changing locator dispatch or
- * global keyboard is not demonstrably safe in action/content mode), tab
- * management, close, evaluation, frame fallback and unknown tools are excluded
- * from child registration rather than granted implicitly.
- * `browser_read_main_document` is only present for an explicit main-document-only
- * policy (its sole granted capability) and never alongside interaction tools.
+ * be granted before that tool is registered. Bounded `browser_press` is
+ * restricted to the declared non-editing scroll key set in action/content
+ * mode; bounded `browser_wait` and ref-targeted `browser_scroll` require their
+ * own explicit capabilities. History, popup, tab management, close, evaluation,
+ * frame fallback and unknown tools are excluded from child registration rather
+ * than granted implicitly. `browser_read_main_document` is only present for an
+ * explicit main-document-only policy (its sole granted capability) and never
+ * alongside interaction tools.
  */
 export const NATIVE_CHILD_TOOL_CAPABILITIES = Object.freeze({
   browser_open: "navigate",
@@ -71,6 +71,7 @@ export const NATIVE_CHILD_TOOL_CAPABILITIES = Object.freeze({
   browser_click: "click",
   browser_type: "type",
   browser_select: "select",
+  browser_press: "press",
   browser_wait: "wait",
   browser_scroll: "scroll",
   browser_screenshot: "screenshot",
@@ -790,6 +791,10 @@ export interface NativeChildExtensionOptions {
   readonly detachTimeoutMs?: number;
   readonly onCleanup?: (report: NativeChildShutdownReport) => void;
   readonly onActivationBlocked?: (error: string) => void;
+  readonly onActivated?: (info: {
+    readonly policy: NormalizedNativePolicy;
+    readonly toolNames: readonly string[];
+  }) => void;
 }
 
 function isLoadedAgentLike(value: unknown): value is LoadedAgent {
@@ -811,7 +816,8 @@ export function createNativeChildExtension(options: NativeChildExtensionOptions)
     !isLoadedAgentLike(options.agent) ||
     typeof options.openResources !== "function" ||
     (options.onCleanup !== undefined && typeof options.onCleanup !== "function") ||
-    (options.onActivationBlocked !== undefined && typeof options.onActivationBlocked !== "function")
+    (options.onActivationBlocked !== undefined && typeof options.onActivationBlocked !== "function") ||
+    (options.onActivated !== undefined && typeof options.onActivated !== "function")
   ) {
     throw new NativeSessionError("invalid_configuration", "Invalid native child extension options");
   }
@@ -896,6 +902,17 @@ export function createNativeChildExtension(options: NativeChildExtensionOptions)
           // Lifecycle already redacts shutdown failures.
         }
         reportBlocked("native child tool registration failed", ctx);
+        return;
+      }
+      if (options.onActivated) {
+        try {
+          options.onActivated({
+            policy: validation.policy,
+            toolNames: definitions.map((definition) => definition.name),
+          });
+        } catch {
+          // Observability consumer failure must not change active behavior.
+        }
       }
     });
 

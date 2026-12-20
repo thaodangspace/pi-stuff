@@ -1,5 +1,5 @@
 /**
- * Read-only main-document mode helpers (local-only, unregistered).
+ * Read-only main-document mode helpers (explicit opt-in native capability).
  *
  * Pure, bounded extraction from an approved main document frame using only
  * public Playwright mainFrame locator APIs with fixed CSS selectors. It never

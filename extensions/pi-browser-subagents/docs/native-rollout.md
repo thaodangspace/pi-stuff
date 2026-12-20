@@ -3163,3 +3163,143 @@ per-agent paired qualification/canaries, separate-principal negative probe,
 manual VNC takeover/handback and any default switch remain blocked/pending;
 production registration stays fail-closed and no real agent/MCP/legacy removal
 or fixture change was made.
+
+## Native-only migration and production connection (2026-12-20; base `f494e0b`; no commit)
+
+Status: repository browser runtime, all six agent definitions, browser skill,
+setup/docs and the OrbStack VM Chrome configuration were migrated to the
+native-only path. The production package entry registers native tools only: it
+no longer imports or registers a Playwright MCP server, reads a token file or
+installs legacy close-request hooks. Omitted/`backend: mcp` and invalid backend
+selection fail closed with no MCP fallback; legacy isolated MCP modules remain
+unused by the production entry. `agents/slack/index.md` (untracked) was migrated
+in place with its user-authored prompt body preserved; its frontmatter now uses
+`browser_open`/`browser_snapshot`/`browser_click`/`browser_press` and explicit
+`slack.com`/`*.slack.com` origins. The installed `agents/engineering/index.md`
+copy was replaced by the repository symlink (backup left alongside it); other
+installed agent/index links were already symlinks and installed memory
+directories were left untouched. Earlier sections above are chronological
+historical records.
+
+### Implemented runtime, connection, tools and policies
+
+- `index.ts` is now an async extension factory using
+  `createProductionNativeBindingProvider(agent)` and the shared
+  `createNativeRuntimeExtension`; it passes active policy/tool status to
+  `buildAgentPrompt` through `onRuntimeStatus` after activation. `src/prompt.ts`
+  advertises native policy/tools/capabilities/origins (including safe press and
+  main-document mode) only when active, and never advertises MCP/token details.
+- `src/native/production.ts` owns the trusted fixed connection: target
+  `browser@orb`, loopback port `9222`, `sshCommand: "ssh"`, remote node
+  `/usr/bin/node`. Only the six migrated agent names qualify and each binding
+  must match the exact agent name and Pi session ID; frontmatter cannot supply
+  connection/secret/executable fields and environment variables cannot override
+  the fixed connection. Each connection uses an authenticated per-session SSH
+  tunnel (BatchMode/StrictHostKeyChecking, all forwarding disabled) to an
+  ephemeral remote loopback bridge; there is no local TCP listener, no public
+  CDP binding and no token.
+- `src/config.ts` parses native-only browser configs: explicit
+  `browser.backend: native`, explicit `browser.native` policy and non-empty
+  `allowedOrigins`; omitted/mcp backends are rejected before any token read,
+  legacy MCP fields stay ignored (`token: null`, no control dir/closeOnSettle),
+  and invalid/forbidden config fails closed without echoing secret values.
+- `src/native/policy.ts` adds the explicit `https://*` public-web wildcard:
+  HTTPS/default port only, public DNS hostname required, rejecting localhost,
+  `.local`/`.internal`/`.lan`/`.home.arpa`, IPv4/IPv6 literals and non-default
+  ports. Specialized agents keep explicit domain lists. `press` joins
+  `NATIVE_ACTION_CONTENT_CAPABILITIES` with a closed non-editing key set
+  (`PageUp`, `PageDown`, `Home`, `End`, `ArrowUp`, `ArrowDown`); modifiers,
+  Enter, Tab, Escape, text keys and arbitrary combos fail closed. Safe press is
+  implemented in `session.ts` with fresh snapshot state, pre/post origin
+  revalidation, mutation invalidation and no replay. `browser_press` is mapped
+  in the child tool/capability table; `browser_tabs`/`browser_close`/history/
+  popups/hover/upload/dialog/evaluate remain unavailable.
+- Migrated agents: `browser-vm` and `engineering` use `https://*` public
+  browsing; `reddit` uses `reddit.com`/`*.reddit.com`; `threads` uses Threads/
+  Instagram/CDN configured origins; `slack` uses `slack.com`/`*.slack.com`;
+  `appstoreconnect` uses the five Apple origins. Each has explicit native tools
+  and `browser.native.capabilities`, `enforcementMode: action-content`,
+  `allowedSchemes: [https]` and bounded output (`1048576` for screenshot agents,
+  `32768` for text agents). Skill, setup diagnostics, root/ext package READMEs
+  and agent memory runtime notes were updated; agent definitions no longer
+  advertise MCP tool names or `mcp__browser__*` entries.
+- Offline tests added/updated: `test/production.test.ts` loads all six actual
+  repository agents through the real parser/resolver and checks fixed trusted
+  tunnel/exact qualification/rejection of unqualified agents, invalid configs
+  and env overrides; policy/session/tool/child tests cover public wildcard,
+  safe press and updated capability arrays; config/index/prompt tests cover
+  native-only parsing, no token read/hooks, activation prompt status and legacy
+  rejection. `test/browser-mcp.test.ts` remains an isolated legacy module test
+  with fixture `backend: "mcp"`; production does not call it.
+
+### OrbStack VM configuration and preserved profile state
+
+The operator-owned `/etc/systemd/system/browser-chrome.service.d/65-pi-native-profile.conf`
+drop-in was updated (existing non-default profile path kept) to launch:
+`/usr/bin/google-chrome --password-store=basic --no-first-run
+--no-default-browser-check --noerrdialogs --window-position=0,0
+--window-size=1680,960 --user-data-dir=/home/dt/.config/pi-browser-native
+--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222`.
+`browser-chrome` was restarted once to apply it. The profile directory was not
+copied, moved, inspected or deleted; `/home/dt/.config/pi-browser-native` and
+its `Default` child remain owner `dt:dt` mode `0700` with existing cookies/logins
+in place. Chrome 158 reports `Chrome/158.0.8127.107`; `ss -lnt` shows port 9222
+bound only on `127.0.0.1:9222` (no wildcard/tailnet listener), and the loopback
+`/json/version` WebSocket URL is loopback `/devtools/browser/...`.
+
+### Verification commands and results
+
+All commands from `extensions/pi-browser-subagents` unless noted:
+
+```bash
+npm run typecheck && npm test
+# pass: tsc --noEmit; 207 tests, 0 failures
+cd ../.. && bash -n setup.sh && git diff --check
+# pass: setup syntax OK, whitespace check clean
+PI_AGENT_DIR=$(mktemp -d) PI_STUFF_SKIP_SUBMODULES=1 ./setup.sh
+# pass in temp home: all six agents + skills/browser + extension linked; no repo/home writes
+env -i PATH="$PATH" HOME="$HOME" node bench/vm.ts --rollback
+# exit 2 status=blocked; offline rehearsal passed (legacy omitted/mcp rejected,
+# in-flight native drain once, owned tabs only, human tabs untouched); live pending
+```
+
+Safe live VM checks were run through a temporary harness outside the repo
+(`/tmp/pi-browser-native-production-smoke/run.mjs`, `inspect*.mjs`,
+`tools-smoke.mjs`) using the real production extension entry, real SSH tunnel
+to `browser@orb`, real Chrome loopback CDP and the actual repository agent
+definitions (no MCP server, no token, no accounts, no private page reads):
+
+- All six agents activated, registered their explicit native tool subsets,
+  produced active (not blocked) browser prompt status, and registered zero MCP
+  servers.
+- `browser-vm` and `engineering` public opens (`https://example.com/`)
+  succeeded with bounded snapshots (`bytes=1539`, real public page rendered;
+  the page's current text differs from the older "Example Domain" heading
+  marker). `engineering` also opened `https://www.anthropic.com/engineering`
+  and snapshot succeeded (`status=ok`, `bytes=4094`, 92 lines, truncated with
+  links present, engineering terms present).
+- `reddit`, `threads`, `slack` and `appstoreconnect` denied an external
+  `https://example.com/` navigation pre-dispatch with `policy_denied`.
+- On `browser-vm`, live `browser_press` PageDown, ref-targeted `browser_scroll`,
+  `browser_wait` visible and explicit `browser_screenshot` succeeded
+  (`bytes=88685`, PNG image content); unsafe `Enter` press returned
+  `invalid_configuration`. All owned tabs closed and the SSH tunnel detached.
+- Chrome target list baseline before checks was `5` targets (1 page, 2 iframe,
+  2 browser_ui); after the six-agent smoke and after the tool smoke it remained
+  `5`/same shape, confirming no orphan owned tabs and preserved peer/human tabs.
+
+### Remaining limitations and unverified gates
+
+- Action/content enforcement is not pre-request/network isolation; browser-
+  generated requests, redirects, service workers, subframes and initial popups
+  can reach other origins before checks. The public wildcard excludes local/
+  private/IP-literal hosts and non-HTTPS/non-default ports but is not a DNS-
+  rebinding/network sandbox.
+- No paired MCP/native benchmark comparison or full workflow parity qualification
+  was run (MCP runtime is removed; no parity claim). Specialized agent login
+  state/cookies were preserved in the same profile and never copied/inspected;
+  live Reddit/Threads/Slack/App Store Connect private or account pages were not
+  read, and Slack login/VNC handback was not exercised.
+- Separate macOS-local-principal negative probe and manual VNC takeover/handback
+  attestation remain **NOT RUN / UNVERIFIED**; no security gate was waived or
+  bypassed. No commit was created.

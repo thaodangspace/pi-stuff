@@ -1243,12 +1243,21 @@ if (IS_CHILD_MODE) {
     const invalid = validateNativeChildPolicy({ capabilities: "navigate" });
     assert.equal(invalid.ok, false);
 
-    const pressUnsupported = validateNativeChildPolicy({
+    const pressSupported = validateNativeChildPolicy({
       ...ACTION_CONTENT_POLICY,
       capabilities: ["navigate", "press"],
     });
-    assert.equal(pressUnsupported.ok, false);
-    assert.equal(pressUnsupported.ok ? null : pressUnsupported.code, "unsupported_capability");
+    assert.equal(pressSupported.ok, true);
+    if (pressSupported.ok) {
+      assert.deepEqual([...pressSupported.policy.capabilities], ["navigate", "press"]);
+    }
+    assert.deepEqual(permittedNativeChildToolNames({
+      ...ACTION_CONTENT_POLICY,
+      capabilities: ["snapshot", "press"],
+    }), [
+      "browser_snapshot",
+      "browser_press",
+    ]);
 
     assert.deepEqual(
       permittedNativeChildToolNames(ACTION_CONTENT_POLICY),
@@ -1274,8 +1283,8 @@ if (IS_CHILD_MODE) {
     assert.deepEqual(permittedNativeChildToolNames(strictOmitted), []);
     assert.equal(Object.keys(NATIVE_CHILD_TOOL_CAPABILITIES).includes("browser_back"), false);
     assert.equal(NATIVE_CHILD_TOOL_NAMES.includes("browser_back" as never), false);
-    assert.equal(Object.keys(NATIVE_CHILD_TOOL_CAPABILITIES).includes("browser_press"), false);
-    assert.equal(NATIVE_CHILD_TOOL_NAMES.includes("browser_press" as never), false);
+    assert.equal(Object.keys(NATIVE_CHILD_TOOL_CAPABILITIES).includes("browser_press"), true);
+    assert.equal(NATIVE_CHILD_TOOL_NAMES.includes("browser_press" as never), true);
   });
 
   test("resource dependencies refuse invalid policy before opening and redact activation failures", async () => {

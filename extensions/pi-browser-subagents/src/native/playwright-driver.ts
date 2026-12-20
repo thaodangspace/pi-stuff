@@ -11,7 +11,8 @@
  *   flags;
  * - implements an explicit trusted `action-content` mode for verified owned
  *   pages: bounded direct navigation, read-only snapshots, individually granted
- *   current-ref actions (`click`, `type`, `select`), bounded current-ref
+ *   current-ref actions (`click`, `type`, `select`), bounded non-editing
+ *   scroll-key `press`, bounded current-ref
  *   `wait`, bounded ref-targeted `scroll` (locator.scrollIntoViewIfNeeded
  *   only; never page-global mouse wheel coordinates) and explicit bounded
  *   screenshots, with pre-dispatch target validation and post-navigation /
@@ -19,12 +20,13 @@
  *   action/content enforcement, not network isolation: browser-generated
  *   network traffic (redirects, subframes, service workers, popup initial
  *   requests) can reach other origins before checks run;
- * - fails closed on history, popups, keyboard press (focus-changing locator
- *   dispatch or global keyboard), tab management, close, unknown frames and
- *   unsupported schemes; never uses shared-context hooks, raw CDP, JavaScript
- *   evaluation, arbitrary transfers, page adoption or browser close.
+ * - fails closed on history, popups, text-entry/Enter/Tab/Escape/modifier press
+ *   keys, tab management, close, unknown frames and unsupported schemes; never
+ *   uses shared-context hooks, raw CDP, JavaScript evaluation, arbitrary
+ *   transfers, page adoption or browser close.
  *
- * No production code registers or activates this module.
+ * This module is registered by the native-only production runtime after policy
+ * and trusted binding/session qualification.
  */
 import { randomUUID } from "node:crypto";
 
@@ -104,7 +106,7 @@ export const PLAYWRIGHT_ACTION_CONTENT_ENFORCEMENT: Readonly<ActionContentEnforc
   });
 
 export const PLAYWRIGHT_ACTION_CONTENT_LIMITATION =
-  "Action/content enforcement validates explicit navigation URLs before dispatch, rechecks actual page and relevant frame origins after navigation/redirect, immediately before individually granted ref click/type/select/wait/scroll dispatch and before content reads, screenshot and action output, and invalidates on mutation/navigation. Bounded wait checks a declared element state on a current ref with a timeout; bounded scroll is ref-targeted scrollIntoViewIfNeeded only and never uses page-global mouse wheel coordinates that could target an unknown frame. It is not pre-request or network isolation: browser-generated requests (including redirects, service workers, subframes and popup initial requests) can reach other origins before detection. History destinations, popups, keyboard press (focus-changing locator press or global keyboard), tab management, close, evaluation, transfers and arbitrary actions are excluded and fail closed.";
+  "Action/content enforcement validates explicit navigation URLs before dispatch, rechecks actual page and relevant frame origins after navigation/redirect, immediately before individually granted ref click/type/select/press/wait/scroll dispatch and before content reads, screenshot and action output, and invalidates on mutation/navigation. Bounded press accepts only PageUp, PageDown, Home, End, ArrowUp or ArrowDown without modifiers, text entry, Enter, Tab or Escape; bounded wait checks a declared element state on a current ref with a timeout; bounded scroll is ref-targeted scrollIntoViewIfNeeded only and never uses page-global mouse wheel coordinates that could target an unknown frame. It is not pre-request or network isolation: browser-generated requests (including redirects, service workers, subframes and popup initial requests) can reach other origins before detection. History destinations, popups, text-entry/modifier keyboard press, tab management, close, evaluation, transfers and arbitrary actions are excluded and fail closed.";
 
 export const PLAYWRIGHT_MAIN_DOCUMENT_LIMITATION =
   "Main-document-only read mode uses fixed public mainFrame CSS locators on the exact policy-approved main document URL and never reads child-frame content, evaluates JavaScript, uses raw CDP, captures screenshots or emits interaction refs. Links are filtered by scheme/origin policy with sensitive query parameters stripped, and output is bounded. It is action/content enforcement, not pre-request or network isolation: browser-generated requests and third-party frames can still load before checks, and generic readable-text extraction is limited to fixed heading/paragraph/list/quote/caption selectors rather than arbitrary page structure or model-supplied selectors.";

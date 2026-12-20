@@ -90,9 +90,38 @@ test("normalizes policy defaults and rejects unsupported capabilities or invalid
     assert.equal(rejected.ok, false);
   }
 
+  const publicPolicy = normalizeNativePolicy({
+    capabilities: ["navigate"],
+    allowedOrigins: ["https://*"],
+  });
+  assert.equal(publicPolicy.ok, true, publicPolicy.ok ? "" : publicPolicy.issues.join(","));
+  if (publicPolicy.ok) {
+    assert.deepEqual(publicPolicy.policy.allowedOrigins, ["https://*"]);
+    for (const allowed of [
+      "https://example.com/",
+      "https://www.anthropic.com/engineering",
+      "https://a.b.example.co.uk/path",
+    ]) {
+      assert.equal(evaluateNavigation(publicPolicy.policy, allowed).allowed, true, allowed);
+    }
+    for (const denied of [
+      "http://example.com/",
+      "https://localhost/",
+      "https://foo.localhost/",
+      "https://router.local/",
+      "https://service.internal/",
+      "https://127.0.0.1/",
+      "https://10.0.0.1/",
+      "https://[::1]/",
+      "https://example.com:8443/",
+      "https://singlelabel/",
+    ]) {
+      assert.equal(evaluateNavigation(publicPolicy.policy, denied).allowed, false, denied);
+    }
+  }
+
   for (const allowedOrigins of [
     ["*"],
-    ["https://*"],
     ["https://*.fixture.invalid/path"],
     ["https://user@fixture.invalid"],
     ["https://*.127.0.0.1"],
@@ -302,6 +331,7 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     "click",
     "type",
     "select",
+    "press",
     "wait",
     "scroll",
     "screenshot",
@@ -374,10 +404,9 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     allowedOrigins: ["https://*.fixture.invalid"],
     enforcementMode: "action-content",
   });
-  assert.equal(pressAction.ok, false);
-  if (!pressAction.ok) {
-    assert.equal(pressAction.code, "unsupported_capability");
-    assert.ok(pressAction.issues.some((issue) => /not supported in action\/content/.test(issue)));
+  assert.equal(pressAction.ok, true);
+  if (pressAction.ok) {
+    assert.deepEqual(pressAction.policy.capabilities, ["navigate", "press"]);
   }
 
   const noPreRequest = requiredEnforcement(actionContent.policy);
@@ -415,6 +444,7 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
     "click",
     "type",
     "select",
+    "press",
     "wait",
     "scroll",
     "screenshot",
@@ -434,7 +464,6 @@ test("action/content enforcement mode is explicit, distinct from strict defaults
   for (const capability of [
     "history",
     "popups",
-    "press",
     "tabs",
     "close",
     "evaluate",

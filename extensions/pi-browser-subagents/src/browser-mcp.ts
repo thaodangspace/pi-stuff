@@ -6,7 +6,7 @@
  */
 import { fileURLToPath } from "node:url";
 
-import { resolveBrowserBackend, type BrowserConfig } from "./config.ts";
+import type { BrowserConfig } from "./config.ts";
 
 /** Stdio proxy that can close the run's tabs when the extension asks for it. */
 export const MCP_PROXY_PATH = fileURLToPath(new URL("./mcp-proxy.mjs", import.meta.url));
@@ -34,8 +34,9 @@ function addValue(args: string[], name: string, value: string | null): void {
 }
 
 export function buildPlaywrightServer(browser: BrowserConfig): PlaywrightServerRegistration {
-  const backend = resolveBrowserBackend(browser);
-  if (backend !== "mcp") {
+  // Legacy isolated builder only; the production extension no longer imports or
+  // registers MCP. Config parsing rejects backend mcp/omission fail-closed.
+  if (browser.backend !== "mcp") {
     throw new Error(browser.error ?? 'browser backend must be "mcp" to register Playwright MCP');
   }
   if (!browser.token) {
