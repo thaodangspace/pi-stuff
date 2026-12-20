@@ -1,8 +1,8 @@
 ---
 name: reddit
 description: Research Reddit discussions and community opinions in VM Chrome.
-model: junie/junie-lite
-thinking: high
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools:
   - read
   - grep

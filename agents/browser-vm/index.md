@@ -1,6 +1,8 @@
 ---
 name: browser-vm
 description: Use VM Chrome for interactive sites without a dedicated agent; supports human takeover.
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools:
   - read
   - grep

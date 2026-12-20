@@ -1,6 +1,8 @@
 ---
 name: slack
 description: Read bounded Slack channel or thread messages in VM Chrome after manual login; no posting or exports.
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools:
   - browser_open
   - browser_snapshot

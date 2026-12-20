@@ -1,8 +1,8 @@
 ---
 name: appstoreconnect
 description: Manage App Store Connect builds, metadata, and reviews; public or destructive actions require an explicit request.
-model: opencode-go/deepseek-v4.1-flash
-thinking: high
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools:
   - read
   - grep

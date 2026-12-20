@@ -1,8 +1,8 @@
 ---
 name: threads
 description: Research Threads posts and replies in VM Chrome; no engagement unless explicitly requested.
-model: junie/junie-lite
-thinking: high
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools:
   - read
   - grep

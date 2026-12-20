@@ -1,8 +1,8 @@
 ---
 name: engineering
 description: Research harness design, evals, and tracing from curated engineering sources; read-only.
-model: command-code/deepseek/deepseek-v4.1-flash
-thinking: medium
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools:
   - read
   - grep
