@@ -1,8 +1,8 @@
 ---
 name: scouter
 description: Research unfamiliar repos, libraries, or docs with citations; no project edits or planning.
-model: commandcode/deepseek/deepseek-v4.1-flash
-thinking: medium
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools: read, grep, find, bash
 system-prompt: append
 spawning: false

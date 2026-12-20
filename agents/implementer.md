@@ -2,7 +2,7 @@
 name: implementer
 description: Implement a plan using repo conventions; hand off to test-runner.
 model: commandcode/deepseek/deepseek-v4.1-flash
-thinking: high
+thinking: max
 tools: read, edit, write, grep, find, bash
 system-prompt: append
 spawning: false

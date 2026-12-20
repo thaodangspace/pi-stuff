@@ -1,7 +1,8 @@
 ---
 name: test-runner
 description: Run tests, diagnose failures, and add requested tests; never edit production code.
-model: commandcode/deepseek/deepseek-v4.1-flash
+model: opencode-go/muse-ember-1.1
+thinking: xhigh
 tools: read, edit, write, grep, find, bash
 system-prompt: append
 spawning: false
