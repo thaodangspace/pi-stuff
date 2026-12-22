@@ -300,6 +300,19 @@ if (fs.existsSync(settingsFile)) {
   existed = true;
 }
 
+if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+  throw new Error(`Expected a JSON object in ${settingsFile}`);
+}
+const before = JSON.stringify(settings);
+const defaults = JSON.parse(fs.readFileSync(path.join(extensionsRoot, '..', 'settings.json'), 'utf8'));
+for (const [key, value] of Object.entries(defaults)) {
+  if (!Object.hasOwn(settings, key)) settings[key] = value;
+  else if (['terminal', 'compaction'].includes(key) && settings[key] &&
+           typeof settings[key] === 'object' && !Array.isArray(settings[key])) {
+    settings[key] = { ...value, ...settings[key] };
+  }
+}
+
 const readName = (dir) => {
   try {
     return JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).name;
@@ -363,7 +376,7 @@ const kept = current.filter((entry) => {
 });
 
 const next = [...kept, ...npmSources];
-if (existed && JSON.stringify(current) === JSON.stringify(next)) {
+if (existed && before === JSON.stringify(settings) && JSON.stringify(current) === JSON.stringify(next)) {
   process.exit(0);
 }
 

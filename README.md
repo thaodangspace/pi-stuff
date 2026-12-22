@@ -206,7 +206,7 @@ request, `--allowed-tools=` so Junie cannot touch the repository. See
 | `PI_SKILLS_DIR` | `$PI_AGENT_DIR/skills` | skill install target |
 | `PI_AGENTS_DIR` | `$PI_AGENT_DIR/agents` | agent install target |
 | `PI_EXTENSIONS_DIR` | `$PI_AGENT_DIR/extensions` | extension symlink target |
-| `PI_SETTINGS_FILE` | `$PI_AGENT_DIR/settings.json` | settings file edited for npm `packages` |
+| `PI_SETTINGS_FILE` | `$PI_AGENT_DIR/settings.json` | local settings for setup and backup |
 | `PI_STUFF_NPM_PACKAGES` | `npm:pi-commandcode-provider` | space-separated npm sources to register instead; empty = none |
 | `PI_STUFF_HTTPS` | `0` | `1` = clone submodules over https |
 | `PI_STUFF_SKIP_SUBMODULES` | `0` | `1` = do not touch submodules |
@@ -215,6 +215,12 @@ request, `--allowed-tools=` so Junie cannot touch the repository. See
 Re-running the script is safe: it re-links every extension and prunes package
 entries that point at the old `packages/` layout (or anywhere under
 `extensions/`), so nothing loads twice.
+
+### Pi preferences
+
+Run `node backup-settings.cjs` to refresh the repo's `settings.json` from local settings. Review the diff before committing. Only selected model, UI, compaction, telemetry and disabled built-in extension preferences are copied. Credentials, custom extension paths, runtime state and packages (managed by `NPM_PACKAGES`) are excluded.
+
+`./setup.sh` fills missing preferences, including individual `terminal` and `compaction` fields. Existing local values win, including the entire `extensions` array.
 
 ### Developing an extension
 

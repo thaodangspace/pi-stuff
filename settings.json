@@ -1,0 +1,20 @@
+{
+  "defaultProvider": "opencode-go",
+  "defaultModel": "deepseek-v4.1-flash",
+  "defaultThinkingLevel": "max",
+  "theme": "dark",
+  "tuiMode": "fullscreen",
+  "hideThinkingBlock": true,
+  "enableInstallTelemetry": false,
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 62004,
+    "keepRecentTokens": 4000
+  },
+  "terminal": {
+    "showTerminalProgress": false
+  },
+  "extensions": [
+    "-builtin:codemode"
+  ]
+}
