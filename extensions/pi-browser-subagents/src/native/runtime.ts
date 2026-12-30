@@ -432,8 +432,10 @@ async function installActiveExtension(
         throw new NativeSessionError("invalid_configuration", bindingBlockedReason);
       }
       const binding = resolved.binding;
+      const pacing = options.agent.browser?.native?.pacing;
       return child.openPlaywrightNativeChildResources(normalizedPolicy, {
         connect: binding.connect,
+        ...(pacing === undefined ? {} : { pacing }),
         ...(options.onAudit === undefined ? {} : { onAudit: options.onAudit }),
         ...(options.operationTimeoutMs === undefined ? {} : { operationTimeoutMs: options.operationTimeoutMs }),
         ...(options.cleanupTimeoutMs === undefined ? {} : { cleanupTimeoutMs: options.cleanupTimeoutMs }),

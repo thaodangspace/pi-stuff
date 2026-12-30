@@ -57,6 +57,14 @@ import {
   type SnapshotPage,
   type SnapshotResult,
 } from "./snapshot.ts";
+import {
+  initialPacerState,
+  nextNativePacingDelay,
+  normalizeNativePacingConfig,
+  PACED_NATIVE_OPERATIONS,
+  type NativePacerState,
+  type NativePacingConfig,
+} from "./pacing.ts";
 
 export type SessionState = "connecting" | "active" | "paused" | "disconnected" | "closed";
 
@@ -232,6 +240,8 @@ export interface NativeSessionEngineOptions {
 export interface CreateSessionOptions {
   policy: unknown;
   signal?: AbortSignal;
+  /** Optional human-paced action spacing/cooldown guardrail. */
+  pacing?: NativePacingConfig;
 }
 
 export interface SessionOperationOptions {
@@ -396,6 +406,30 @@ function invalidConfiguration(message: string): NativeSessionError {
   return new NativeSessionError("invalid_configuration", message);
 }
 
+function delayWithSignal(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+  }
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new NativeSessionError("cancelled", "Operation cancelled while pacing"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(new NativeSessionError("cancelled", "Operation cancelled while pacing"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 const KEY_TOKEN = "(?:[A-Za-z0-9]|Backspace|Tab|Delete|Escape|Enter|Arrow(?:Up|Down|Left|Right)|Home|End|Page(?:Up|Down)|Insert|Space|F(?:[1-9]|1[0-2]))";
 const KEY_PATTERN = new RegExp(`^(?:(?:Control|Alt|Shift|Meta)\\+)*${KEY_TOKEN}$`);
 const ACTION_CONTENT_PRESS_KEYS = new Set<string>(NATIVE_ACTION_CONTENT_PRESS_KEYS);
@@ -552,6 +586,8 @@ class NativeSessionImpl implements NativeSession {
   readonly backend = "native" as const;
   readonly #context: EngineContext;
   readonly #policy: NormalizedNativePolicy;
+  readonly #pacing: NativePacingConfig | null;
+  #pacingState: NativePacerState = initialPacerState();
   readonly #snapshots: SnapshotManager;
   readonly #freshSnapshotTabs = new Set<string>();
   readonly #snapshotSources = new WeakMap<object, SnapshotPage>();
@@ -564,9 +600,10 @@ class NativeSessionImpl implements NativeSession {
   #activeController: AbortController | null = null;
   #closeReport: CleanupReport | null = null;
 
-  constructor(context: EngineContext, policy: NormalizedNativePolicy) {
+  constructor(context: EngineContext, policy: NormalizedNativePolicy, pacing?: NativePacingConfig) {
     this.#context = context;
     this.#policy = policy;
+    this.#pacing = pacing ?? null;
     this.#snapshots = new SnapshotManager({ sessionId: this.id, policy });
   }
 
@@ -687,6 +724,9 @@ class NativeSessionImpl implements NativeSession {
         if (signal?.aborted) {
           throw new NativeSessionError("cancelled", "Operation cancelled before start");
         }
+        if (this.#pacing && PACED_NATIVE_OPERATIONS.has(operation)) {
+          await this.#paceAction(this.#pacing, signal);
+        }
         const result = await execute();
         outputBytes = result.outputBytes ?? 0;
         truncated = result.truncated ?? false;
@@ -710,6 +750,20 @@ class NativeSessionImpl implements NativeSession {
         });
       }
     })();
+  }
+
+  async #paceAction(config: NativePacingConfig, signal: AbortSignal | undefined): Promise<void> {
+    const decision = nextNativePacingDelay(config, this.#pacingState, Date.now());
+    if (decision.delayMs > 0) {
+      await delayWithSignal(decision.delayMs, signal);
+    }
+    if (signal?.aborted) {
+      throw new NativeSessionError("cancelled", "Operation cancelled while pacing");
+    }
+    this.#pacingState = Object.freeze({
+      lastActionAt: Date.now(),
+      actions: this.#pacingState.actions + 1,
+    });
   }
 
   #assertActive(): void {
@@ -2725,10 +2779,21 @@ export class NativeSessionEngine {
         );
       }
     }
+    let pacing: NativePacingConfig | undefined;
+    if (options.pacing !== undefined) {
+      const parsedPacing = normalizeNativePacingConfig(options.pacing);
+      if (!parsedPacing.ok) {
+        throw new NativeSessionError(
+          "invalid_configuration",
+          `Invalid native pacing: ${parsedPacing.issue}`,
+        );
+      }
+      pacing = parsedPacing.config;
+    }
     if (options.signal?.aborted) {
       throw new NativeSessionError("cancelled", "Session creation was cancelled");
     }
-    const session = new NativeSessionImpl(this.#context, parsed.policy);
+    const session = new NativeSessionImpl(this.#context, parsed.policy, pacing);
     await session.start();
     this.#sessions.add(session);
     return session;

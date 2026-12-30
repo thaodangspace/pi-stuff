@@ -135,6 +135,45 @@ test("loads explicit native browser config, memory, and tool allowlist without r
   }
 });
 
+test("parses optional native pacing guardrail and fails closed on invalid pacing", async () => {
+  const root = await scratch();
+  try {
+    const pacingBlock = [
+      "    pacing:",
+      "      minIntervalMs: 8000",
+      "      maxIntervalMs: 15000",
+      "      cooldownEvery: 12",
+      "      cooldownMs: 60000",
+    ].join("\n");
+    const { agentFile } = await writeAgent(
+      root,
+      NATIVE_BROWSER_AGENT.replace("    maxOutputBytes: 32768\n", `    maxOutputBytes: 32768\n${pacingBlock}\n`),
+    );
+    const loaded = loadAgentConfig({ env: envFor(agentFile) });
+    assert.ok(loaded?.browser);
+    assert.equal(loaded.browser.nativeError, null);
+    assert.deepEqual(loaded.browser.native?.pacing, {
+      minIntervalMs: 8000,
+      maxIntervalMs: 15000,
+      cooldownEvery: 12,
+      cooldownMs: 60000,
+    });
+
+    const invalidPacing = ["    pacing:", "      minIntervalMs: 9000", "      maxIntervalMs: 8000", "      cooldownEvery: 12", "      cooldownMs: 60000"].join("\n");
+    const { agentFile: invalidFile } = await writeAgent(
+      root,
+      NATIVE_BROWSER_AGENT.replace("    maxOutputBytes: 32768\n", `    maxOutputBytes: 32768\n${invalidPacing}\n`),
+      { name: "invalid-pacing" },
+    );
+    const invalid = loadAgentConfig({ env: envFor(invalidFile, { PI_INTERACTIVE_SUBAGENT_AGENT: "invalid-pacing" }) });
+    assert.ok(invalid?.browser);
+    assert.equal(invalid.browser.native, null);
+    assert.match(invalid.browser.nativeError ?? "", /maxIntervalMs must be >= minIntervalMs/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("public HTTPS wildcard allowedOrigins is accepted for public browsing agents", async () => {
   const root = await scratch();
   try {

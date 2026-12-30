@@ -72,8 +72,8 @@ fail closed.
   general port forwarder. `ssh` runs with `BatchMode=yes`,
   `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, agent/X11 forwarding
   disabled and `ControlMaster=no`.
-- Only the six migrated agents qualify: `browser-vm`, `reddit`, `threads`,
-  `slack`, `appstoreconnect`, `engineering`. The runtime also requires an exact
+- Only the seven migrated agents qualify: `browser-vm`, `reddit`, `threads`,
+  `x`, `slack`, `appstoreconnect`, `engineering`. The runtime also requires an exact
   Pi session ID from `ctx.sessionManager.getSessionId()` and a matching
   `{ agentName, sessionId, connect }` binding. Environment variables, flags and
   frontmatter cannot override or enable another connection.
@@ -99,6 +99,7 @@ allowlist in `tools`).
 | `engineering` | `https://*` (public HTTPS) | open, snapshot, click, press, wait, scroll; memory; read-only |
 | `reddit` | `https://reddit.com`, `https://*.reddit.com` | open, snapshot, click, type, press, wait, scroll; memory |
 | `threads` | threads.com/net, instagram.com and configured CDN wildcards | open, snapshot, click, type, press, wait, scroll; memory |
+| `x` | `https://x.com`, `https://*.x.com`, `https://twitter.com`, `https://*.twitter.com` | open, snapshot, click, type, press, wait, scroll; memory; paced (8–15 s between actions, 60 s cooldown every 12 actions) |
 | `slack` | `https://slack.com`, `https://*.slack.com` | open, snapshot, click, press (no read/grep/memory/type/select) |
 | `appstoreconnect` | App Store Connect / Apple sign-in origins configured in the agent | open, snapshot, click, type, select, press, wait, scroll, screenshot; memory |
 
@@ -107,6 +108,14 @@ the default port with a public DNS name and rejects localhost, `.local`,
 `.internal`, `.lan`, `.home.arpa`, IP literals and non-default ports. It is
 intended for the two public-browsing agents only; specialized agents remain
 domain-restricted. `blockedOrigins` is evaluated before the allowlist.
+
+Optional `browser.native.pacing` adds a runtime pacing/cooldown guardrail
+(`minIntervalMs`, `maxIntervalMs`, `cooldownEvery`, `cooldownMs`). It delays only
+page-affecting operations (`navigate`, `click`, `type`, `select`, `press`,
+`scroll`) inside the session queue; snapshots, waits, screenshots and shutdown
+are never delayed, and pacing never retries or bypasses a rate-limit page. The
+`x` agent configures 8–15 s randomized spacing and a 60 s cooldown after every
+12 paced actions.
 
 ### Native tools
 
@@ -240,7 +249,7 @@ npm test
 
 Offline tests cover policy/public-origin parsing, safe press and ref actions,
 snapshot refs/cursors, ownership and shutdown, native runtime binding and
-production connection selection, all six migrated agent definitions, prompts,
+production connection selection, all seven migrated agent definitions, prompts,
 memory, and isolated Pi SDK child dispatch. No test uses a real account, live
 profile login or public network.
 

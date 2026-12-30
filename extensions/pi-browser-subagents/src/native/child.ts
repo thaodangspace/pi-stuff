@@ -43,6 +43,7 @@ import {
   type NativeToolName,
 } from "./tools.ts";
 import type { LoadedAgent } from "../config.ts";
+import type { NativePacingConfig } from "./pacing.ts";
 
 export const NATIVE_CHILD_DEFAULTS = Object.freeze({
   shutdownTimeoutMs: 10_000,
@@ -641,6 +642,7 @@ export interface NativeChildPlaywrightOptions {
   readonly cleanupTimeoutMs?: number;
   readonly shutdownTimeoutMs?: number;
   readonly detachTimeoutMs?: number;
+  readonly pacing?: NativePacingConfig;
 }
 
 async function cleanupPartialPlaywrightResources(
@@ -744,7 +746,10 @@ export async function openPlaywrightNativeChildResources(
       ...(options.cleanupTimeoutMs === undefined ? {} : { cleanupTimeoutMs: options.cleanupTimeoutMs }),
     });
     partial.engine = engine;
-    const session = await engine.createSession({ policy });
+    const session = await engine.createSession({
+      policy,
+      ...(options.pacing === undefined ? {} : { pacing: options.pacing }),
+    });
     partial.session = session;
     return {
       session,
@@ -935,6 +940,7 @@ export interface NativeChildPlaywrightExtensionOptions
   readonly onAudit?: (record: NativeAuditRecord) => void;
   readonly operationTimeoutMs?: number;
   readonly cleanupTimeoutMs?: number;
+  readonly pacing?: NativePacingConfig;
 }
 
 /** Create the extension factory wired to the real Playwright action/content driver. */
@@ -954,6 +960,7 @@ export function createNativeChildPlaywrightExtension(
         ...(options.cleanupTimeoutMs === undefined ? {} : { cleanupTimeoutMs: options.cleanupTimeoutMs }),
         ...(options.shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs: options.shutdownTimeoutMs }),
         ...(options.detachTimeoutMs === undefined ? {} : { detachTimeoutMs: options.detachTimeoutMs }),
+        ...(options.pacing === undefined ? {} : { pacing: options.pacing }),
       }),
   });
 }

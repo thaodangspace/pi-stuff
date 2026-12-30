@@ -59,6 +59,15 @@ const SUPPORTED_CAPABILITY_SET = new Set<string>(NATIVE_CAPABILITIES);
 const UNSUPPORTED_CAPABILITY_SET = new Set<string>(NATIVE_UNSUPPORTED_CAPABILITIES);
 const MAX_URL_LENGTH = 8_192;
 
+/**
+ * Subframe URLs whose documents inherit their parent's origin (WHATWG HTML).
+ * They add no origin of their own, so allowing them whenever subframes are
+ * allowed cannot widen the policy's origin set. Real sites embed such frames
+ * routinely (X, for example, injects a hidden `<iframe>` with no `src`).
+ * Top-level navigation to these URLs stays denied.
+ */
+const INHERITED_ORIGIN_FRAME_URLS = new Set(["about:blank", "about:srcdoc"]);
+
 export type EnforcementMode = "pre-request" | "action-content";
 
 export const NATIVE_ENFORCEMENT_MODES: readonly EnforcementMode[] = Object.freeze([
@@ -641,6 +650,9 @@ export function evaluateRequest(policy: NormalizedNativePolicy, input: unknown):
   if (kind === "subframe") {
     const capability = checkCapability(policy, "frames");
     if (!capability.allowed) return denied(capability.message);
+    if (typeof url === "string" && INHERITED_ORIGIN_FRAME_URLS.has(url)) {
+      return { allowed: true, normalizedUrl: url, origin: "null" };
+    }
     return allowUrl(policy, url);
   }
   if (kind === "popup-initial") {

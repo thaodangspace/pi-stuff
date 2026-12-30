@@ -47,10 +47,11 @@ description mentions browser, Chrome, Playwright, or a specific site.
 - **`engineering`** — read-only public HTTPS research over curated engineering sources.
 - **`reddit`** — Reddit research restricted to `reddit.com` / `*.reddit.com`.
 - **`threads`** — Threads research restricted to Threads/Meta domains configured in the agent.
+- **`x`** — X research restricted to X/Twitter domains configured in the agent.
 - **`slack`** — bounded Slack web reads after manual login, restricted to `slack.com` / `*.slack.com`.
 - **`appstoreconnect`** — App Store Connect work restricted to the configured Apple domains.
 
-All six drive Google Chrome (stable, headed) inside the `browser` OrbStack
+All seven drive Google Chrome (stable, headed) inside the `browser` OrbStack
 machine through the native Playwright connection. They keep the VM's own profile
 (`/home/dt/.config/pi-browser-native`), cookies and logins; nothing touches the
 user's Mac Chrome profile. Logins are completed by the user in the VM over VNC,

@@ -2145,3 +2145,63 @@ test("action/content wait and scroll reject origin races before/after dispatch a
     scrollFaultEngine.dispose();
   }
 });
+
+test("paces page-affecting actions, honors cooldowns and cancels during a pacing wait", async () => {
+  const driver = new FakeDriver();
+  const engine = makeEngine(driver);
+  const policy = makePolicy({ capabilities: ["navigate"] });
+  const session = await engine.createSession({
+    policy,
+    pacing: {
+      minIntervalMs: 35,
+      maxIntervalMs: 35,
+      cooldownEvery: 2,
+      cooldownMs: 70,
+    },
+  });
+  const tab = session.ownedTabs()[0];
+  assert.ok(tab);
+  try {
+    await session.navigate(tab.id, "https://www.fixture.invalid/one");
+    const afterFirst = Date.now();
+
+    await session.navigate(tab.id, "https://www.fixture.invalid/two");
+    const afterSecond = Date.now();
+    assert.ok(afterSecond - afterFirst >= 25, `second action waited for minInterval: ${afterSecond - afterFirst}ms`);
+
+    await session.navigate(tab.id, "https://www.fixture.invalid/three");
+    const afterThird = Date.now();
+    assert.ok(afterThird - afterSecond >= 55, `third action waited for cooldown: ${afterThird - afterSecond}ms`);
+    assert.equal(driver.navigateCalls, 3);
+  } finally {
+    await session.close();
+    engine.dispose();
+  }
+
+  const abortDriver = new FakeDriver();
+  const abortEngine = makeEngine(abortDriver);
+  const abortSession = await abortEngine.createSession({
+    policy,
+    pacing: {
+      minIntervalMs: 500,
+      maxIntervalMs: 500,
+      cooldownEvery: 0,
+      cooldownMs: 0,
+    },
+  });
+  const abortTab = abortSession.ownedTabs()[0];
+  assert.ok(abortTab);
+  try {
+    await abortSession.navigate(abortTab.id, "https://www.fixture.invalid/one");
+    const controller = new AbortController();
+    const pending = abortSession.navigate(abortTab.id, "https://www.fixture.invalid/two", {
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 25);
+    await expectCode(pending, "cancelled");
+    assert.equal(abortDriver.navigateCalls, 1, "aborted pacing wait never dispatches the action");
+  } finally {
+    await abortSession.close();
+    abortEngine.dispose();
+  }
+});

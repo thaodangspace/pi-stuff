@@ -200,6 +200,11 @@ test("enforces capabilities for navigation, redirects, frames, history and popup
   const frames = policyOf({ capabilities: ["navigate", "frames"] });
   assert.equal(evaluateFrame(frames, "https://www.fixture.invalid/frame").allowed, true);
   assertDenied(evaluateFrame(frames, "https://denied.invalid/frame"));
+  assert.equal(evaluateFrame(frames, "about:blank").allowed, true);
+  assert.equal(evaluateFrame(frames, "about:srcdoc").allowed, true);
+  assertDenied(evaluateFrame(policy, "about:blank"));
+  assertDenied(evaluateFrame(frames, "about:blank?x=1"));
+  assertDenied(evaluateFrame(frames, "javascript:alert(1)"));
 
   const popups = policyOf({ capabilities: ["navigate", "popups"] });
   assert.equal(evaluatePopup(popups, "https://www.fixture.invalid/popup", true).allowed, true);
@@ -529,11 +534,21 @@ test("action/content origin helpers validate actual pages and frames without lea
     frameUrls: ["https://blocked.fixture.invalid/frame"],
   });
   assertDenied(deniedBlockedFrame, ["blocked.fixture.invalid"]);
+  const inheritedOriginFrames = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://www.fixture.invalid/page",
+    frameUrls: ["about:blank", "about:srcdoc"],
+  });
+  assert.equal(inheritedOriginFrames.allowed, true);
   const deniedSchemeFrame = evaluatePageContentOrigins(actionPolicy, {
     url: "https://www.fixture.invalid/page",
-    frameUrls: ["about:blank"],
+    frameUrls: ["data:text/html,frame"],
   });
-  assertDenied(deniedSchemeFrame, ["about:blank"]);
+  assertDenied(deniedSchemeFrame, ["data:"]);
+  const deniedAboutVariant = evaluatePageContentOrigins(actionPolicy, {
+    url: "https://www.fixture.invalid/page",
+    frameUrls: ["about:blank?not=blank"],
+  });
+  assertDenied(deniedAboutVariant, ["about:"]);
   const malformed = evaluatePageContentOrigins(actionPolicy, {
     url: "https://www.fixture.invalid/page",
     frameUrls: "not-an-array",

@@ -31,10 +31,10 @@ function loadRepositoryAgent(name: string): LoadedAgent {
   return loaded;
 }
 
-test("all six migrated repository agents load native-only configs without MCP or token reads", async () => {
+test("all seven migrated repository agents load native-only configs without MCP or token reads", async () => {
   assert.deepEqual(
     [...PRODUCTION_NATIVE_AGENT_NAMES],
-    ["browser-vm", "reddit", "threads", "slack", "appstoreconnect", "engineering"],
+    ["browser-vm", "reddit", "threads", "x", "slack", "appstoreconnect", "engineering"],
   );
   for (const name of PRODUCTION_NATIVE_AGENT_NAMES) {
     assert.equal(isProductionNativeAgent(name), true);
@@ -98,6 +98,18 @@ test("all six migrated repository agents load native-only configs without MCP or
     }
     if (name === "threads") {
       assert.ok(resolution.policy.allowedOrigins.some((origin) => origin.includes("threads.com")));
+    }
+    if (name === "x") {
+      assert.ok(resolution.policy.allowedOrigins.includes("https://x.com"));
+      assert.ok(resolution.policy.allowedOrigins.includes("https://*.x.com"));
+      assert.ok(resolution.policy.allowedOrigins.includes("https://twitter.com"));
+      assert.ok(resolution.policy.allowedOrigins.includes("https://*.twitter.com"));
+      assert.deepEqual(agent.browser?.native?.pacing, {
+        minIntervalMs: 8_000,
+        maxIntervalMs: 15_000,
+        cooldownEvery: 12,
+        cooldownMs: 60_000,
+      });
     }
     if (name === "slack") {
       assert.deepEqual([...resolution.policy.allowedOrigins], [
@@ -194,14 +206,14 @@ test("production binding refuses unqualified agents, mismatches and invalid nati
   assert.equal(provider({ agent, agentName: "installed-only", sessionId: "sess_1" }), null);
   assert.equal(provider({ agent, agentName: "reddit", sessionId: "" }), null);
 
-  const unqualified: LoadedAgent = { ...agent, agentName: "x" };
+  const unqualified: LoadedAgent = { ...agent, agentName: "unqualified-agent" };
   const unqualifiedProvider = createProductionNativeBindingProvider(unqualified, async () => {
     connectCalls += 1;
     throw new Error("must not connect");
   });
   if (typeof unqualifiedProvider === "function") {
     assert.equal(
-      unqualifiedProvider({ agent: unqualified, agentName: "x", sessionId: "sess_1" }),
+      unqualifiedProvider({ agent: unqualified, agentName: "unqualified-agent", sessionId: "sess_1" }),
       null,
     );
   }

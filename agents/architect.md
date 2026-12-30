@@ -1,8 +1,8 @@
 ---
 name: architect
 description: Plan nontrivial changes before implementation; read-only.
-model: openai-codex/gpt-6.3-astra
-thinking: medium
+model: opencode-go/deepseek-v4.1-flash
+thinking: max
 tools: read, grep, find, bash
 system-prompt: append
 spawning: false

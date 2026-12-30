@@ -23,6 +23,7 @@ export const PRODUCTION_NATIVE_AGENT_NAMES = Object.freeze([
   "browser-vm",
   "reddit",
   "threads",
+  "x",
   "slack",
   "appstoreconnect",
   "engineering",

@@ -12,7 +12,10 @@ import path from "node:path";
 
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
+import { normalizeNativePacingConfig, type NativePacingConfig } from "./native/pacing.ts";
 import { normalizeNativePolicy } from "./native/policy.ts";
+
+export type { NativePacingConfig } from "./native/pacing.ts";
 
 export const SESSION_COLORS = [
   "blue",
@@ -61,6 +64,8 @@ export interface BrowserNativeConfig {
   readonly allowedMainDocumentUrls?: readonly string[];
   readonly allowedSchemes?: readonly string[];
   readonly maxOutputBytes?: number;
+  /** Optional human-paced action spacing/cooldown guardrail. */
+  readonly pacing?: NativePacingConfig;
 }
 
 export interface BrowserConfig {
@@ -303,6 +308,7 @@ const NATIVE_CONFIG_KEYS = new Set([
   "allowedMainDocumentUrls",
   "allowedSchemes",
   "maxOutputBytes",
+  "pacing",
 ]);
 
 const NATIVE_FORBIDDEN_BROWSER_KEYS = new Set([
@@ -426,6 +432,18 @@ function parseBrowserNativeConfig(
     maxOutputBytes = raw.maxOutputBytes;
   }
 
+  let pacing: NativePacingConfig | undefined;
+  if (raw.pacing !== undefined) {
+    const parsedPacing = normalizeNativePacingConfig(raw.pacing);
+    if (!parsedPacing.ok) {
+      return {
+        config: null,
+        error: `browser.native configuration is invalid: ${parsedPacing.issue}`,
+      };
+    }
+    pacing = parsedPacing.config;
+  }
+
   if (origins.allowedOrigins.length === 0) {
     return {
       config: null,
@@ -463,6 +481,7 @@ function parseBrowserNativeConfig(
         ? {}
         : { allowedSchemes: Object.freeze([...allowedSchemes]) }),
       ...(maxOutputBytes === undefined ? {} : { maxOutputBytes }),
+      ...(pacing === undefined ? {} : { pacing }),
     }),
     error: null,
   };

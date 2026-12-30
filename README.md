@@ -152,8 +152,8 @@ never gets browser tools; browser agents are spawned with
 for setup, trusted connection, policies, tools and memory.
 
 The installed browser agents are `browser-vm`, `engineering` (public HTTPS
-browsing), `reddit`, `threads`, `slack` and `appstoreconnect` (explicit domain
-restrictions). Agent frontmatter configures only explicit policy (capabilities,
+browsing), `reddit`, `threads`, `x`, `slack` and `appstoreconnect` (explicit
+domain restrictions). Agent frontmatter configures only explicit policy (capabilities,
 origins, output bounds); connection details and secrets are fixed in trusted
 package code and cannot be supplied by an agent definition.
 
@@ -167,7 +167,7 @@ directories:
 ```bash
 ./setup.sh
 # agents/reddit -> ~/.pi/agent/agents/reddit/{index.md,memory}   (one link per member)
-# agents/browser-vm, slack, engineering, threads, appstoreconnect -> ~/.pi/agent/agents/<name>/
+# agents/browser-vm, slack, engineering, threads, x, appstoreconnect -> ~/.pi/agent/agents/<name>/
 # skills/browser -> ~/.pi/agent/skills/browser
 ```
 
